@@ -158,7 +158,8 @@ heights to geometric height using latitude-dependent Earth radius and gravity,
 then adds EGM2008 geoid undulation to express them above the WGS84 ellipsoid.
 The EGM2008 grid is part of the SASKTRAN2 standard database. On first build,
 the builder downloads the grid directly from the public database URL and caches
-it under `~/.local/share/sasktran2/database`. The builder does not
+it under `$SASKTRAN2_DATABASE_ROOT` when set, otherwise under
+`${XDG_DATA_HOME:-~/.local/share}/sasktran2/database`. The builder does not
 need the SASKTRAN2 Python package installed in its build environment.
 
 The tool writes `tropospheric_aerosol_v1.nc` and `build_report_v1.json`. Review
