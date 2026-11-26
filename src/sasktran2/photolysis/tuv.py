@@ -41,7 +41,7 @@ from sasktran2.constants import K_BOLTZMANN
 from sasktran2.database.web import StandardDatabase
 from sasktran2.optical.rayleigh import rayleigh_cross_section_bates
 
-from .flux import EARTH_RADIUS_M, slant_columns
+from .flux import EARTH_RADIUS_M, log_interp, slant_columns
 from .rates import _CK_B, _CK_C_CM2, _CK_D_CM2, _CK_E_CM2
 
 TUVX_V54_DATABASE_KEY = "photolysis/tuvx_v54.nc"
@@ -373,9 +373,7 @@ class TUVActinicFlux:
         def levels(name, at, log=False):
             values = atmosphere[name].to_numpy()
             if log:
-                return np.exp(
-                    np.interp(at, source_altitude, np.log(np.maximum(values, 1e-300)))
-                )
+                return log_interp(at, source_altitude, values)
             return np.interp(at, source_altitude, values)
 
         temperature = levels("temperature_k", z)

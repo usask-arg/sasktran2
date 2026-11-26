@@ -39,6 +39,14 @@ SOLAR_SOURCE = "solar_irradiance_whi2008_hsrs_composite"
 EARTH_RADIUS_M = 6371000.0
 
 
+def log_interp(altitude_m, source_altitude_m, values) -> np.ndarray:
+    """``values`` on ``source_altitude_m`` interpolated to ``altitude_m`` linearly
+    in log space and held constant beyond the ends; zeros become 1e-300."""
+    return np.exp(
+        np.interp(altitude_m, source_altitude_m, np.log(np.maximum(values, 1e-300)))
+    )
+
+
 def slant_columns(
     altitude_m,
     densities_m3,
@@ -123,9 +131,11 @@ def airglow_wavelength_grid(
 #: They are built only for species present in an atmosphere.
 DEFAULT_OPTICAL_PROPERTIES = {
     "O3": sk.optical.O3DBM,
+    # VUVAbsorber("O2") is zero within 0.05 nm of Lyman-alpha; the pseudo-line
+    # spans that window so the line is absorbed across it.
     "O2": lambda: sk.optical.HITRANAbsorber("O2")
     + sk.optical.O2UV()
-    + sk.optical.O2LymanAlpha()
+    + sk.optical.O2LymanAlpha(half_width_nm=0.05)
     + sk.optical.VUVAbsorber("O2"),
     "N2": lambda: sk.optical.VUVAbsorber("N2"),
     "O(3P)": lambda: sk.optical.VUVAbsorber("O"),
@@ -136,6 +146,16 @@ DEFAULT_OPTICAL_PROPERTIES = {
 def default_optical_properties() -> dict:
     """The default cross sections of every absorber, keyed by species id."""
     return {species: make() for species, make in DEFAULT_OPTICAL_PROPERTIES.items()}
+
+
+class _Precomputed(sk.optical.base.OpticalProperty):
+    """Optical quantities already evaluated on the calculation's atmosphere."""
+
+    def __init__(self, quantities):
+        self._quantities = quantities
+
+    def atmosphere_quantities(self, atmo, **kwargs):  # noqa: ARG002
+        return self._quantities
 
 
 class ActinicFlux:
@@ -242,9 +262,7 @@ class ActinicFlux:
         temperature = atmosphere["temperature_k"].to_numpy()
         pressure = atmosphere["pressure_pa"].to_numpy()
         atmo.temperature_k = np.interp(self.altitudes_m, source_altitude, temperature)
-        atmo.pressure_pa = np.exp(
-            np.interp(self.altitudes_m, source_altitude, np.log(pressure))
-        )
+        atmo.pressure_pa = log_interp(self.altitudes_m, source_altitude, pressure)
 
         total_density = pressure / (K_BOLTZMANN * temperature)
         known = [
@@ -256,10 +274,14 @@ class ActinicFlux:
             ),
         ]
         absorbers = [s for s in known if s in atmosphere]
+        # Evaluated once, for the engine and for the cross_section output.
+        quantities = {
+            s: self._optical_property(s).atmosphere_quantities(atmo) for s in absorbers
+        }
         for species in absorbers:
             vmr = atmosphere[species].to_numpy() / total_density
             atmo[species] = sk.constituent.VMRAltitudeAbsorber(
-                self._optical_property(species), source_altitude, vmr
+                _Precomputed(quantities[species]), source_altitude, vmr
             )
         atmo["rayleigh"] = sk.constituent.Rayleigh()
         atmo["surface"] = sk.constituent.LambertianSurface(albedo)
@@ -272,12 +294,7 @@ class ActinicFlux:
 
         scale = 1.0 / earth_sun_distance_au**2
         cross_section = (
-            np.stack(
-                [
-                    self._optical_property(s).atmosphere_quantities(atmo).extinction.T
-                    for s in absorbers
-                ]
-            )
+            np.stack([quantities[s].extinction.T for s in absorbers])
             if absorbers
             else np.zeros((0, self.wavelengths_nm.size, self.altitudes_m.size))
         )
@@ -286,12 +303,8 @@ class ActinicFlux:
             if not absorbers
             else np.array(
                 [
-                    np.exp(
-                        np.interp(
-                            self.altitudes_m,
-                            source_altitude,
-                            np.log(np.maximum(atmosphere[s].to_numpy(), 1e-300)),
-                        )
+                    log_interp(
+                        self.altitudes_m, source_altitude, atmosphere[s].to_numpy()
                     )
                     for s in absorbers
                 ]

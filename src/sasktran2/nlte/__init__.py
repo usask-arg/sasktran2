@@ -81,6 +81,11 @@ class Mechanism:
         return self._inner.rate_inputs
 
     @property
+    def optional_rate_inputs(self) -> list[str]:
+        """Rate inputs that may be omitted from :func:`solve`; they are then zero."""
+        return self._inner.optional_rate_inputs
+
+    @property
     def processes(self) -> list[str]:
         return self._inner.process_ids
 
@@ -115,7 +120,9 @@ def solve(
         Other variables are ignored.
     rates
         Per-molecule rates [s^-1] named by the mechanism's rate inputs, on the
-        same grid as ``atmosphere``.
+        same grid as ``atmosphere``; a ``ValueError`` is raised if their
+        coordinate differs. :attr:`Mechanism.optional_rate_inputs` may be
+        omitted and are then zero.
 
     Returns
     -------
@@ -141,6 +148,20 @@ def solve(
         if name in atmosphere
     }
     rates = {} if rates is None else rates
+    grid = atmosphere[dim].to_numpy() if dim in atmosphere.coords else None
+    for name in mechanism.rate_inputs:
+        values = rates.get(name)
+        if (
+            grid is not None
+            and isinstance(values, xr.DataArray)
+            and dim in values.coords
+            and values[dim].shape == grid.shape
+            and not np.allclose(values[dim].to_numpy(), grid, rtol=0.0, atol=1e-6)
+        ):
+            msg = (
+                f"Rate input {name} is on a different {dim!r} grid than the atmosphere"
+            )
+            raise ValueError(msg)
     rate_inputs = {
         name: profile(rates[name]) for name in mechanism.rate_inputs if name in rates
     }

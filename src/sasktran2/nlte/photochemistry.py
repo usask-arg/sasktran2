@@ -9,6 +9,7 @@ emission constituents of the atmosphere.
 
 from __future__ import annotations
 
+import functools
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -40,9 +41,10 @@ class _Emitter:
     bands: dict[str, Callable[[np.ndarray, np.ndarray], object]] | None = None
     #: Background species for emitters driven directly by the actinic flux.
     absorber: str | None = None
-    #: Atomic lines by mechanism transition id: (vacuum wavelength [nm],
-    #: emitter molar mass [g mol^-1]).
-    lines: dict[str, tuple[float, float]] | None = None
+    #: Atomic lines by mechanism transition id: emitter molar mass
+    #: [g mol^-1]. Each line is at its transition's vacuum wavelength in the
+    #: mechanism.
+    lines: dict[str, float] | None = None
 
 
 class _Combined(sk.constituent.base.Constituent):
@@ -67,6 +69,17 @@ def _o2_band(band: str):
     return make
 
 
+@functools.cache
+def _line_wavelengths_nm(mechanism: str) -> dict[str, float]:
+    """Vacuum wavelengths [nm] of a bundled mechanism's radiative transitions, by id."""
+    inner = Mechanism.bundled(mechanism)._inner
+    ids = inner.process_ids
+    return {ids[index]: wavelength for index, _, _, wavelength in inner.transitions}
+
+
+#: Molar mass of atomic oxygen [g mol^-1].
+O_MOLAR_MASS = 15.999
+
 #: Emitters :func:`add_photochemical_species` can add, by state id.
 PHOTOCHEMICAL_SPECIES = {
     "O2(b)": _Emitter(
@@ -86,7 +99,7 @@ PHOTOCHEMICAL_SPECIES = {
     ),
     "O(1D)": _Emitter(
         mechanism="oxygen",
-        lines={"o1d_630": (630.2046, 15.999), "o1d_636": (636.5535, 15.999)},
+        lines={"o1d_630": O_MOLAR_MASS, "o1d_636": O_MOLAR_MASS},
         description=(
             "The O(1D) red line (630.0 nm) and 636.4 nm line; above about 150 km "
             "they need a supplied ionospheric production"
@@ -94,7 +107,7 @@ PHOTOCHEMICAL_SPECIES = {
     ),
     "O(1S)": _Emitter(
         mechanism="oxygen_green",
-        lines={"o1s_green_line": (557.8888, 15.999), "o1s_297": (297.3159, 15.999)},
+        lines={"o1s_green_line": O_MOLAR_MASS, "o1s_297": O_MOLAR_MASS},
         description=(
             "The O(1S) green line (557.7 nm) and 297.2 nm line, from O2 "
             "photodissociation, the Barth mechanism and a supplied ionospheric "
@@ -223,6 +236,10 @@ def add_photochemical_species(
     ionospheric_o1d_production
         For ``"O(1D)"``: O(1D) volume production [m^-3 s^-1] from ionospheric
         processes, on the photochemistry grid; dominant above about 150 km.
+
+        Either production can instead be given in ``rates`` as ``P_O1S_ION``
+        or ``P_O1D_ION``, divided by [O(3P)]; an explicit argument replaces
+        it. Without either it is zero.
     oh_self_absorption
         For ``"OH(A)"``: also add OH as a HITRAN line absorber (constituent
         ``"OH absorption"``), so the emission and the scattered sunlight are
@@ -257,6 +274,7 @@ def add_photochemical_species(
     The emission is in photon units, so the solar spectrum must be too.
     """
     from sasktran2 import photolysis
+    from sasktran2.photolysis.flux import log_interp
 
     emitters = {_canonical(name): None for name in species}
     requested = {
@@ -286,11 +304,6 @@ def add_photochemical_species(
         if actinic_flux is None
         else np.asarray(actinic_flux.altitudes_m, dtype=float)
     )
-
-    def log_interp(at, source_altitude, values):
-        return np.exp(
-            np.interp(at, source_altitude, np.log(np.maximum(values, 1e-300)))
-        )
 
     temperature = np.interp(altitude, model_altitude, atmosphere.temperature_k)
     pressure = log_interp(altitude, model_altitude, atmosphere.pressure_pa)
@@ -367,34 +380,35 @@ def add_photochemical_species(
         )
     if mechanisms and rates is None:
         rates = xr.merge([_RATE_FUNCTIONS[name](flux) for name in order])
-    if "oxygen" in mechanisms:
-        if "O(1D)" in emitters and ionospheric_o1d_production is None:
-            warnings.warn(
-                "No ionospheric O(1D) production given; the red line is "
-                "underestimated above about 150 km",
-                stacklevel=2,
+    # Ionospheric production enters as an optional rate input, production /
+    # [O(3P)]. An explicit argument replaces one already in `rates`.
+    for mechanism_name, rate_name, production, state, effect in (
+        (
+            "oxygen",
+            "P_O1D_ION",
+            ionospheric_o1d_production,
+            "O(1D)",
+            "the red line is underestimated above about 150 km",
+        ),
+        (
+            "oxygen_green",
+            "P_O1S_ION",
+            ionospheric_o1s_production,
+            "O(1S)",
+            "the green line is underestimated above about 100 km",
+        ),
+    ):
+        if mechanism_name not in mechanisms:
+            continue
+        if production is not None:
+            per_atom = np.asarray(production, dtype=float) / np.maximum(
+                densities["O(3P)"], 1.0
             )
-        production = (
-            np.zeros_like(altitude)
-            if ionospheric_o1d_production is None
-            else np.asarray(ionospheric_o1d_production, dtype=float)
-        )
-        rates = rates.assign(
-            P_O1D_ION=("altitude", production / np.maximum(densities["O(3P)"], 1.0))
-        )
-    if "oxygen_green" in mechanisms:
-        if ionospheric_o1s_production is None:
+            rates = rates.assign({rate_name: ("altitude", per_atom)})
+        elif state in emitters and rate_name not in rates:
             warnings.warn(
-                "No ionospheric O(1S) production given; the green line is "
-                "underestimated above about 100 km",
-                stacklevel=2,
+                f"No ionospheric {state} production given; {effect}", stacklevel=2
             )
-            production = np.zeros_like(altitude)
-        else:
-            production = np.asarray(ionospheric_o1s_production, dtype=float)
-        rates = rates.assign(
-            P_O1S_ION=("altitude", production / np.maximum(densities["O(3P)"], 1.0))
-        )
 
     results = []
     solutions = {}
@@ -472,11 +486,12 @@ def add_photochemical_species(
             )
             for transition, make in (emitter.bands or {}).items()
         }
-        for transition, (wavelength, mass) in (emitter.lines or {}).items():
+        wavelengths = _line_wavelengths_nm(emitter.mechanism)
+        for transition, mass in (emitter.lines or {}).items():
             parts[transition] = sk.constituent.MonochromaticVolumeEmissionRate(
                 altitude,
                 solution["photon_ver"].sel(transition=transition).to_numpy(),
-                wavelength,
+                wavelengths[transition],
                 line_shape="doppler",
                 emitter_molecular_weight_g_per_mol=mass,
             )
@@ -584,8 +599,8 @@ def emission_wavelength_grid(
                 parts.append(
                     np.arange(a, b + band_resolution_nm / 2, band_resolution_nm)
                 )
-        for wavelength, mass in (emitter.lines or {}).values():
-            around([wavelength], mass)
+        for transition, mass in (emitter.lines or {}).items():
+            around([_line_wavelengths_nm(emitter.mechanism)[transition]], mass)
         windows = BAND_WINDOWS_NM.get(name, ())
         for make in (emitter.bands or {}).values():
             # Hot bands (1-1, 2-1) and band tails extend past the windows.

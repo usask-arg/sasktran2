@@ -160,3 +160,52 @@ def test_barth_o2b_matches_mcdade():
     np.testing.assert_allclose(
         budget.sel(process="barth_o2b") * cm, expected, rtol=1e-6
     )
+
+
+def test_optional_rate_inputs_default_to_zero():
+    oxygen = nlte.Mechanism.bundled("oxygen")
+    green = nlte.Mechanism.bundled("oxygen_green")
+    assert oxygen.optional_rate_inputs == ["P_O1D_ION"]
+    assert green.optional_rate_inputs == ["P_O1S_ION"]
+    # The emitted lines are at the transitions' vacuum wavelengths.
+    z = np.array([90e3])
+    column = xr.Dataset(
+        {
+            "temperature_k": ("altitude", [200.0]),
+            "O2": ("altitude", [2e18]),
+            "N2": ("altitude", [8e18]),
+            "O(3P)": ("altitude", [5e17]),
+            "M": ("altitude", [1e19]),
+            "O2(a)": ("altitude", [1e15]),
+        },
+        coords={"altitude": z},
+    )
+    solution = nlte.solve(green, column, {"J_O2_O1S": np.array([1e-9])})
+    wavelength = solution["transition_wavelength_nm"].sel(transition="o1s_green_line")
+    np.testing.assert_allclose(wavelength, 557.8888)
+    with_zero = nlte.solve(
+        green, column, {"J_O2_O1S": np.array([1e-9]), "P_O1S_ION": np.zeros(1)}
+    )
+    xr.testing.assert_identical(solution["density"], with_zero["density"])
+
+
+def test_rates_on_a_different_grid_are_rejected():
+    mechanism = nlte.Mechanism.bundled("oxygen_green")
+    z = np.array([90e3, 95e3])
+    column = xr.Dataset(
+        {
+            "temperature_k": ("altitude", [200.0, 200.0]),
+            "O2": ("altitude", [2e18, 1e18]),
+            "N2": ("altitude", [8e18, 4e18]),
+            "O(3P)": ("altitude", [5e17, 5e17]),
+            "M": ("altitude", [1e19, 5e18]),
+            "O2(a)": ("altitude", [1e15, 1e15]),
+        },
+        coords={"altitude": z},
+    )
+    shifted = xr.Dataset(
+        {"J_O2_O1S": ("altitude", [1e-9, 2e-9])}, coords={"altitude": z + 5e3}
+    )
+    with pytest.raises(ValueError, match="different 'altitude' grid"):
+        nlte.solve(mechanism, column, shifted)
+    nlte.solve(mechanism, column, shifted.assign_coords(altitude=z))

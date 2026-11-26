@@ -245,3 +245,46 @@ def test_direct_beam_flux_is_attenuated_to_the_observer():
             cos_sza * transmission,
             rtol=1e-10,
         )
+
+
+def test_flux_observers_above_the_atmosphere_see_the_top_of_atmosphere_flux():
+    # Observers above the model top must not extrapolate the top layer's
+    # solution: they see the flux at the top of the atmosphere.
+    altitude_grid = np.arange(0.0, 50001.0, 1000.0)
+    observers = np.array([50000.0, 51000.0, 60000.0, 200000.0])
+
+    for ssa in (0.0, 0.6):
+        config = sk.Config()
+        config.single_scatter_source = sk.SingleScatterSource.DiscreteOrdinates
+        config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
+        config.flux_types = [sk.FluxType.Actinic, sk.FluxType.Downwelling]
+        config.num_streams = 4
+        config.num_forced_azimuth = 1
+
+        geometry = sk.Geometry1D(
+            0.6,
+            0.0,
+            6371000.0,
+            altitude_grid,
+            sk.InterpolationMethod.LinearInterpolation,
+            sk.GeometryType.PlaneParallel,
+        )
+        viewing = sk.ViewingGeometry()
+        for altitude in observers:
+            viewing.add_flux_observer(sk.FluxObserverSolar(0.6, altitude))
+
+        atmosphere = sk.Atmosphere(
+            geometry, config, np.array([500.0]), calculate_derivatives=False
+        )
+        # Optically thick top layer, so any extrapolation would be obvious.
+        atmosphere.storage.total_extinction[:] = 1.0e-3
+        atmosphere.storage.ssa[:] = ssa
+        atmosphere.storage.solar_irradiance[:] = 1.0
+        atmosphere.leg_coeff.a1[0] = 1.0
+
+        rad = sk.Engine(config, geometry, viewing).calculate_radiance(atmosphere)
+        for flux in ("actinic_flux", "downwelling_flux"):
+            values = rad[flux].to_numpy()[0]
+            np.testing.assert_allclose(values[1:], values[0], rtol=1e-12)
+        if ssa == 0.0:
+            np.testing.assert_allclose(rad["actinic_flux"].to_numpy()[0], 1.0)

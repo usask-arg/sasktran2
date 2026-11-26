@@ -101,6 +101,7 @@ pub struct Mechanism {
     states: Vec<State>,
     background: Vec<String>,
     rate_inputs: Vec<String>,
+    optional_rate_inputs: Vec<bool>,
     processes: Vec<Process>,
 }
 
@@ -144,6 +145,11 @@ impl Mechanism {
         &self.rate_inputs
     }
 
+    /// Whether the rate input at `index` may be omitted (it is then zero).
+    pub fn rate_input_is_optional(&self, index: usize) -> bool {
+        self.optional_rate_inputs[index]
+    }
+
     pub fn processes(&self) -> &[Process] {
         &self.processes
     }
@@ -164,6 +170,7 @@ struct Builder {
     states: Vec<State>,
     background: Vec<String>,
     rate_inputs: Vec<String>,
+    optional_rate_inputs: Vec<bool>,
     process_ids: HashSet<String>,
     processes: Vec<Process>,
     references: BTreeMap<String, String>,
@@ -230,7 +237,8 @@ impl Builder {
                 let id = substitute(&entry.id, v)?;
                 let reactant = self.resolve(&entry.reactant, v, &id)?;
                 let channels = self.channels(&entry.products, &entry.channels, v, &id)?;
-                let input = self.rate_input(&substitute(&entry.rate_input, v)?, &id)?;
+                let input =
+                    self.rate_input(&substitute(&entry.rate_input, v)?, entry.optional, &id)?;
                 self.push(
                     Process {
                         id,
@@ -293,6 +301,7 @@ impl Builder {
             states: self.states,
             background: self.background,
             rate_inputs: self.rate_inputs,
+            optional_rate_inputs: self.optional_rate_inputs,
             processes: self.processes,
         })
     }
@@ -346,14 +355,18 @@ impl Builder {
         Ok(channels)
     }
 
-    fn rate_input(&mut self, name: &str, process: &str) -> Result<usize> {
+    fn rate_input(&mut self, name: &str, optional: bool, process: &str) -> Result<usize> {
         if name.trim().is_empty() {
             return Err(anyhow!("'{process}' has an empty rate_input"));
         }
+        // An input shared by several processes is optional only if all of
+        // them mark it so.
         if let Some(index) = self.rate_inputs.iter().position(|input| input == name) {
+            self.optional_rate_inputs[index] &= optional;
             return Ok(index);
         }
         self.rate_inputs.push(name.to_string());
+        self.optional_rate_inputs.push(optional);
         Ok(self.rate_inputs.len() - 1)
     }
 

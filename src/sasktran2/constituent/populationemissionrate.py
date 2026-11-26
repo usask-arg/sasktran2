@@ -22,11 +22,12 @@ class PopulationEmissionRate(Constituent):
         Photochemical population-to-emission constituent.
 
         The current implementation supports O2 A-band and B-band emission from
-        population profiles such as the ``density`` output of
-        :func:`sasktran2.nlte.solve`. The population dataset must
-        contain ``altitude`` in meters, ``temperature`` in kelvin, and ``O2(b)``
-        number density in m^-3. ``O2(b, v=1)`` and ``O2(b, v=2)`` are optional
-        m^-3 number-density profiles.
+        population profiles. The population dataset must contain ``altitude``
+        in meters, ``temperature`` in kelvin, and ``O2(b)`` number density in
+        m^-3. ``O2(b, v=1)`` and ``O2(b, v=2)`` are optional m^-3
+        number-density profiles. From :func:`sasktran2.nlte.solve`, use
+        ``solution["density"].to_dataset(dim="state")`` with a ``temperature``
+        variable added.
 
         Internally, populations are multiplied by Einstein-A coefficients to
         obtain photon volume emission rates in photons m^-3 s^-1. The emitted

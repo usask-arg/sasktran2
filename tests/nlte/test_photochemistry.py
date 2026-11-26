@@ -83,7 +83,6 @@ def _rates():
         {name: ("altitude", 1e-5 * shape) for name in mechanism.rate_inputs},
         coords={"altitude": ALTITUDES},
     )
-    # add_photochemical_species sets the ionospheric production itself.
     return rates.assign(P_O1D_ION=("altitude", np.zeros(ALTITUDES.size)))
 
 
@@ -285,4 +284,19 @@ def test_red_line_with_ionospheric_production():
     red = result["photon_ver"].sel(transition="o1d_630")
     np.testing.assert_allclose(
         red, 5.63e-3 * result["density"].sel(state="O(1D)"), rtol=1e-12
+    )
+
+
+@needs_o2_lines
+def test_ionospheric_production_in_rates_is_kept():
+    atmosphere, _, _ = _atmosphere()
+    production = np.full(ALTITUDES.size, 1.0e8)
+    o_density = _background()["O"].to_numpy()
+    rates = _rates().assign(P_O1D_ION=("altitude", production / o_density))
+    result = sk.nlte.add_photochemical_species(
+        atmosphere, ["O2(b)"], cos_sza=COS_SZA, background=_background(), rates=rates
+    )
+    budget = sk.nlte.budget(sk.nlte.Mechanism.bundled("oxygen"), result, "O(1D)")
+    np.testing.assert_allclose(
+        budget.sel(process="ionospheric_o1d"), production, rtol=1e-6
     )

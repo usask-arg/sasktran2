@@ -90,6 +90,10 @@ pub(super) struct PhotoReactionEntry {
     pub channels: Option<Vec<ChannelEntry>>,
     /// Name of the per-molecule rate [s^-1] supplied with the column inputs.
     pub rate_input: String,
+    /// The rate input may be omitted, and is then zero; for optional sources
+    /// such as a supplied ionospheric production.
+    #[serde(default)]
+    pub optional: bool,
     pub reference: String,
     #[serde(default)]
     pub for_v: Option<[u32; 2]>,

@@ -1,4 +1,5 @@
 #include "sasktran2/config.h"
+#include <algorithm>
 #include "sasktran2/do_source.h"
 #include "sasktran2/geometry.h"
 #include "sasktran2/raytracing.h"
@@ -267,11 +268,15 @@ namespace sasktran2 {
                     input_derivatives.numDerivativeLayer(p);
                 const int layer_d_start = input_derivatives.layerStartIndex(p);
 
-                double layer_fraction =
+                // Observers above the top or below the bottom of the
+                // atmosphere see the flux at its boundary, not an
+                // extrapolation of the layer solution.
+                double layer_fraction = std::clamp(
                     (layer.altitude(sasktran_disco::Location::CEILING) -
                      altitude) /
-                    (layer.altitude(sasktran_disco::Location::CEILING) -
-                     layer.altitude(sasktran_disco::Location::FLOOR));
+                        (layer.altitude(sasktran_disco::Location::CEILING) -
+                         layer.altitude(sasktran_disco::Location::FLOOR)),
+                    0.0, 1.0);
                 double x = layer_fraction * layer.dual_thickness().value;
 
                 // For the layer, we need the homogeneous solutions and the BVP

@@ -85,6 +85,17 @@ impl PyMechanism {
     }
 
     #[getter]
+    fn optional_rate_inputs(&self) -> Vec<String> {
+        self.mechanism
+            .rate_inputs()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.mechanism.rate_input_is_optional(*index))
+            .map(|(_, name)| name.clone())
+            .collect()
+    }
+
+    #[getter]
     fn references(&self) -> BTreeMap<String, String> {
         self.mechanism.references().clone()
     }

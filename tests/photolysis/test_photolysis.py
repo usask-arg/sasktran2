@@ -321,3 +321,30 @@ def test_o1d_channels_sum_to_the_total():
     rates = photolysis_rates(flux, reactions)
     parts = sum(rates[f"J_O3_O1D_A{v}"] for v in range(6)) + rates["J_O3_O1D_X"]
     np.testing.assert_allclose(parts, rates["J_O3_O1D"], rtol=1e-12)
+
+
+def test_default_o2_absorbs_across_lyman_alpha():
+    from sasktran2.database.hitran_line import HITRANLineDatabase
+
+    if not (HITRANLineDatabase()._db_root / "O2.data").exists():
+        pytest.skip("HITRAN O2 lines are not available")
+    # The VUV table leaves 0.05 nm either side of the line empty; nothing in
+    # the default O2 cross section may be transparent there.
+    altitudes = np.array([50e3, 60e3])
+    geometry = sk.Geometry1D(
+        0.6,
+        0.0,
+        6371000.0,
+        altitudes,
+        sk.InterpolationMethod.LinearInterpolation,
+        sk.GeometryType.Spherical,
+    )
+    wavelengths = np.round(np.arange(121.45, 121.70, 0.01), 3)
+    atmosphere = sk.Atmosphere(
+        geometry, sk.Config(), wavelengths, calculate_derivatives=False
+    )
+    atmosphere.temperature_k = np.array([250.0, 250.0])
+    atmosphere.pressure_pa = np.array([80.0, 20.0])
+    o2 = sk.photolysis.default_optical_properties()["O2"]
+    xs = o2.atmosphere_quantities(atmosphere).extinction[0]
+    assert np.all(xs > 1e-26)

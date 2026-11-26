@@ -169,12 +169,13 @@ reference = "photolysis"
 
 # Ionospheric O(1D) sources (O2+ + e, N(2D) + O2, photoelectron impact),
 # which dominate the red line above about 150 km, as a supplied volume
-# production divided by [O(3P)].
+# production divided by [O(3P)]; zero when not given.
 [[photo_reaction]]
 id = "ionospheric_o1d"
 reactant = "O(3P)"
 products = ["O(1D)"]
 rate_input = "P_O1D_ION"
+optional = true
 reference = "ionosphere"
 
 # JPL 19-5: O2(b) yield 0.8 +- 0.2, O2(a) 0.2. The O2(b) part is split 4:1
@@ -226,12 +227,13 @@ products = ["O(3P)", "O(3P)"]
 rate = { law = "constant", value = 2.2e-11, units = "cm3 s-1" }
 reference = "ym2019"
 
+# Vacuum wavelengths; the emitted lines are placed there.
 [[transition]]
 id = "o1d_630"
 upper = "O(1D)"
 lower = "O(3P)"
 einstein_a_s = 5.63e-3
-wavelength_nm = 630.0
+wavelength_nm = 630.2046
 reference = "nist"
 
 [[transition]]
@@ -239,7 +241,7 @@ id = "o1d_636"
 upper = "O(1D)"
 lower = "O(3P)"
 einstein_a_s = 1.82e-3
-wavelength_nm = 636.4
+wavelength_nm = 636.5535
 reference = "nist"
 
 

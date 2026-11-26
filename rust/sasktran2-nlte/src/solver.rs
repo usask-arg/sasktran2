@@ -14,7 +14,8 @@ pub struct Column<'a> {
     pub pressure_pa: Option<ArrayView1<'a, f64>>,
     /// Number densities [m^-3] of the mechanism's background species.
     pub densities_m3: HashMap<String, ArrayView1<'a, f64>>,
-    /// The mechanism's rate inputs [s^-1], e.g. photolysis rates.
+    /// The mechanism's rate inputs [s^-1], e.g. photolysis rates. Optional
+    /// inputs that are missing are zero.
     pub rates_per_s: HashMap<String, ArrayView1<'a, f64>>,
 }
 
@@ -189,16 +190,19 @@ fn background_profiles(
     Ok(profiles)
 }
 
-fn rate_input_profiles<'a>(
+fn rate_input_profiles(
     mechanism: &Mechanism,
-    column: &Column<'a>,
+    column: &Column,
     n_levels: usize,
-) -> Result<Vec<ArrayView1<'a, f64>>> {
+) -> Result<Vec<Array1<f64>>> {
     let missing: Vec<&str> = mechanism
         .rate_inputs()
         .iter()
-        .filter(|name| !column.rates_per_s.contains_key(*name))
-        .map(String::as_str)
+        .enumerate()
+        .filter(|(index, name)| {
+            !column.rates_per_s.contains_key(*name) && !mechanism.rate_input_is_optional(*index)
+        })
+        .map(|(_, name)| name.as_str())
         .collect();
     if !missing.is_empty() {
         return Err(anyhow!(
@@ -211,14 +215,16 @@ fn rate_input_profiles<'a>(
         .rate_inputs()
         .iter()
         .map(|name| {
-            let profile = column.rates_per_s[name];
+            let Some(profile) = column.rates_per_s.get(name) else {
+                return Ok(Array1::zeros(n_levels));
+            };
             check_len(name, profile.len(), n_levels)?;
             if let Some(bad) = profile.iter().find(|r| !(r.is_finite() && **r >= 0.0)) {
                 return Err(anyhow!(
                     "Rate input {name} must be non-negative and finite, got {bad}"
                 ));
             }
-            Ok(profile)
+            Ok(profile.to_owned())
         })
         .collect()
 }
@@ -444,6 +450,46 @@ reference = "ref"
             .unwrap()
             .to_string();
         assert!(err.contains("O2, O(3P), M"), "{err}");
+    }
+
+    #[test]
+    fn missing_optional_rate_inputs_are_zero() {
+        let text = format!(
+            "{CHAIN}\n[[photo_reaction]]\nid = \"extra\"\nreactant = \"O(3P)\"\n\
+             products = [\"O(1D)\"]\nrate_input = \"P_EXTRA\"\noptional = true\n\
+             reference = \"ref\"\n"
+        );
+        let mechanism = Mechanism::from_toml_str(&text).unwrap();
+        let (t, o2, o3p, j, p) = (
+            array![200.0],
+            array![1.0e12],
+            array![1.0e10],
+            array![1.0],
+            array![1.0],
+        );
+        let with_optional = solve_steady_state(&mechanism, &column(&t, &o2, &o3p, &j, &p)).unwrap();
+        let without = solve_steady_state(
+            &Mechanism::from_toml_str(CHAIN).unwrap(),
+            &column(&t, &o2, &o3p, &j, &p),
+        )
+        .unwrap();
+        // The omitted optional input is zero, so the extra process adds nothing.
+        assert_eq!(with_optional.state_density_m3, without.state_density_m3);
+
+        // A required input is still reported.
+        let empty = HashMap::new();
+        let column = Column {
+            rates_per_s: empty,
+            ..column(&t, &o2, &o3p, &j, &p)
+        };
+        let err = solve_steady_state(&mechanism, &column)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("not given: J") && !err.contains("P_EXTRA"),
+            "{err}"
+        );
     }
 
     #[test]

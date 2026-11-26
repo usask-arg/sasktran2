@@ -89,8 +89,10 @@ print("rate inputs:", mechanism.rate_inputs)
 
 The rates come from an actinic flux calculation;
 {py:func}`sasktran2.photolysis.presets.oxygen_photolysis` gives exactly the rates this
-mechanism needs. {py:func}`sasktran2.nlte.solve` then gives the steady-state
-densities, every process rate, and the photon VER of each radiative transition.
+mechanism needs. The ionospheric O(1D) production, `P_O1D_ION`, is one of the
+mechanism's `optional_rate_inputs` and is zero when not given.
+{py:func}`sasktran2.nlte.solve` then gives the steady-state densities, every process
+rate, and the photon VER of each radiative transition.
 
 ```{code-cell} ipython3
 altitudes = np.arange(0.0, 150_001.0, 5_000.0)
@@ -98,7 +100,6 @@ flux = sk.photolysis.ActinicFlux(altitudes).calculate(chemistry, cos_sza=COS_SZA
 rates = sk.photolysis.photolysis_rates(
     flux, sk.photolysis.presets.oxygen_photolysis()
 )
-rates["P_O1D_ION"] = xr.zeros_like(rates["J_O2_SRC"])  # no ionospheric source here
 
 solution = sk.nlte.solve(mechanism, chemistry.interp(altitude=altitudes), rates)
 

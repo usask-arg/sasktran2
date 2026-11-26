@@ -275,9 +275,10 @@ class VUVAbsorber(database.OpticalDatabaseGenericAbsorber):
         From the Leiden photodissociation database (Heays, Bosman and van Dishoeck 2017,
         A&A 602, A105, and the original sources it lists), temperature independent:
 
-        - ``"O2"``: 80-130.1 nm (Holland et al. 1993 below 103 nm, Ogawa and Ogawa 1975
+        - ``"O2"``: 80-130.0 nm (Holland et al. 1993 below 103 nm, Ogawa and Ogawa 1975
           above 108.7 nm), zero within 0.05 nm of Lyman-alpha (see :class:`O2LymanAlpha`).
-          Combine with :class:`O2UV` above 130 nm.
+          Combine with :class:`O2UV`, which starts at 130.1 nm; neither table covers
+          130.0-130.1 nm.
         - ``"N2"``: 80-100 nm, averaged into 0.005 nm bins.
         - ``"O"``: 80-91 nm, the ionisation continuum.
 
