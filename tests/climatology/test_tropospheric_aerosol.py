@@ -2794,12 +2794,32 @@ class _FakeDownload:
         yield self.body
 
 
+def _patch_downloads(monkeypatch, get):
+    """Route granule downloads through ``get``; return the sessions created."""
+    sessions = []
+
+    class _Session:
+        def __init__(self):
+            self.closed = False
+            sessions.append(self)
+
+        def get(self, url, **kwargs):
+            return get(url, **kwargs)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(build, "_DOWNLOAD_SESSIONS", {})
+    monkeypatch.setattr(build.requests, "Session", _Session)
+    return sessions
+
+
 @pytest.mark.parametrize("status", [401, 403, 503])
 def test_download_retries_authentication_and_server_errors(
     tmp_path, monkeypatch, status
 ):
     responses = [_FakeDownload(status), _FakeDownload(200)]
-    monkeypatch.setattr(build.requests, "get", lambda *_a, **_k: responses.pop(0))
+    sessions = _patch_downloads(monkeypatch, lambda *_a, **_k: responses.pop(0))
     monkeypatch.setattr(build.time, "sleep", lambda _seconds: None)
     destination = tmp_path / "granule.nc4"
 
@@ -2807,6 +2827,148 @@ def test_download_retries_authentication_and_server_errors(
 
     assert destination.read_bytes() == b"granule"
     assert not responses
+    if status in (401, 403):
+        # A rejected session is dropped, so the retry logs in again.
+        assert len(sessions) == 2
+        assert sessions[0].closed
+    else:
+        assert len(sessions) == 1
+
+
+def test_downloads_in_one_process_share_a_session(tmp_path, monkeypatch):
+    sessions = _patch_downloads(monkeypatch, lambda *_a, **_k: _FakeDownload(200))
+
+    build._download_granule("https://example.test/a.nc4", tmp_path / "a.nc4")
+    build._download_granule("https://example.test/b.nc4", tmp_path / "b.nc4")
+    assert len(sessions) == 1
+
+    # A process with another id (such as a forked child) gets its own session.
+    monkeypatch.setattr(build.os, "getpid", lambda: -1)
+    build._download_granule("https://example.test/c.nc4", tmp_path / "c.nc4")
+    assert len(sessions) == 2
+
+
+_LOGIN_URL = "https://data.gesdisc.earthdata.nasa.gov/login?code=SECRET-CODE&state=x"
+
+
+class _FakeRedirect:
+    def __init__(self, url, status_code=302):
+        self.url = url
+        self.status_code = status_code
+
+
+class _FakeLoginRefusal(_FakeDownload):
+    def __init__(self, url=_LOGIN_URL, body=None):
+        if body is None:
+            body = (
+                b"<html><head><title>400</title></head><body><h1>Bad Request</h1>"
+                b"<p>invalid_grant: code expired, see "
+                b"https://urs.earthdata.nasa.gov/oauth?token=SECRET-TOKEN</p>"
+                b"</body></html>"
+            )
+        super().__init__(400, body=body)
+        self.url = url
+        self.reason = "Bad Request"
+        self.history = [
+            _FakeRedirect(
+                "https://data.gesdisc.earthdata.nasa.gov/data/MERRA2/granule.nc4"
+            ),
+            _FakeRedirect(
+                "https://urs.earthdata.nasa.gov/oauth/authorize?client_id=SECRET-ID"
+            ),
+        ]
+
+    def raise_for_status(self):
+        msg = f"400 Client Error: Bad Request for url: {self.url}"
+        raise build.requests.HTTPError(msg, response=self)
+
+
+def test_refused_login_is_retried_with_a_new_session_and_logged(
+    tmp_path, monkeypatch, caplog
+):
+    responses = [_FakeLoginRefusal(), _FakeDownload(200)]
+    sessions = _patch_downloads(monkeypatch, lambda *_a, **_k: responses.pop(0))
+    sleeps = []
+    monkeypatch.setattr(build.time, "sleep", sleeps.append)
+    destination = tmp_path / "granule.nc4"
+
+    with caplog.at_level(logging.WARNING):
+        build._download_granule("https://example.test/granule.nc4", destination)
+
+    assert destination.read_bytes() == b"granule"
+    assert len(sessions) == 2
+    assert sessions[0].closed
+    assert len(sleeps) == 1
+    assert 60 <= sleeps[0] <= 65
+    assert "Earthdata Login refused the download of granule.nc4: 400 Bad Request" in (
+        caplog.text
+    )
+    assert (
+        "redirects: data.gesdisc.earthdata.nasa.gov/data/MERRA2/granule.nc4 (302) "
+        "-> urs.earthdata.nasa.gov/oauth/authorize (302) "
+        "-> data.gesdisc.earthdata.nasa.gov/login (400)"
+    ) in caplog.text
+    assert "Bad Request invalid_grant: code expired" in caplog.text
+    assert "login refusal 1 of 4 allowed" in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_refused_login_gives_up_after_the_long_retries(tmp_path, monkeypatch):
+    calls = []
+
+    def get(*_args, **_kwargs):
+        calls.append(1)
+        return _FakeLoginRefusal()
+
+    _patch_downloads(monkeypatch, get)
+    sleeps = []
+    monkeypatch.setattr(build.time, "sleep", sleeps.append)
+
+    with pytest.raises(build.requests.HTTPError) as error:
+        build._download_granule(
+            "https://example.test/granule.nc4", tmp_path / "granule.nc4"
+        )
+
+    assert len(calls) == len(build._LOGIN_RETRY_DELAYS_S) + 1
+    assert [round(s, -1) for s in sleeps] == [60, 120, 300, 600]
+    assert "SECRET" not in str(error.value)
+    assert error.value.response.status_code == 400
+    assert not list(tmp_path.iterdir())
+
+
+def test_bad_request_outside_the_login_step_is_not_retried(tmp_path, monkeypatch):
+    calls = []
+
+    def get(*_args, **_kwargs):
+        calls.append(1)
+        return _FakeLoginRefusal(
+            url="https://data.gesdisc.earthdata.nasa.gov/data/MERRA2/granule.nc4"
+        )
+
+    _patch_downloads(monkeypatch, get)
+    monkeypatch.setattr(build.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(build.requests.HTTPError):
+        build._download_granule(
+            "https://example.test/granule.nc4", tmp_path / "granule.nc4"
+        )
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://data.gesdisc.earthdata.nasa.gov/login?code=x", True),
+        ("https://data.gesdisc.earthdata.nasa.gov/login/", True),
+        ("https://urs.earthdata.nasa.gov/oauth/authorize?client_id=x", True),
+        ("https://data.gesdisc.earthdata.nasa.gov/data/MERRA2/g.nc4", False),
+        ("https://example.test/login", False),
+        ("https://d123.cloudfront.net/s3-x/g.nc4?Signature=x", False),
+        (None, False),
+    ],
+)
+def test_login_failure_detection(url, expected):
+    assert build._is_login_failure(_FakeRedirect(url, 400)) is expected
 
 
 _SIGNED_URL = (
@@ -2833,20 +2995,41 @@ def test_url_queries_are_redacted():
     assert "https://example.test/plain.nc4." in redacted
 
 
+def test_url_path_queries_are_redacted():
+    # urllib3 connection errors name only the path of a signed CloudFront URL.
+    text = (
+        "HTTPSConnectionPool(host='d123.cloudfront.net', port=443): Max retries "
+        "exceeded with url: /s3-abc/bucket/MERRA2/granule.nc4?A-userid=someone"
+        "&Signature=SECRET~SIG&Key-Pair-Id=KEY (Caused by NewConnectionError)"
+    )
+    redacted = build._redact_url_queries(text)
+    assert "someone" not in redacted
+    assert "SECRET" not in redacted
+    assert "with url: /s3-abc/bucket/MERRA2/granule.nc4?<redacted> (Caused" in (
+        redacted
+    )
+    assert build._redact_url_queries(redacted) == redacted
+    # Full URLs are redacted once, and paths without queries are unchanged.
+    assert build._redact_url_queries(_SIGNED_URL) == (
+        "https://data.example.test/login?<redacted>"
+    )
+    assert build._redact_url_queries("see /tmp/plain.nc4 and a/b?c") == (
+        "see /tmp/plain.nc4 and a/b?c"
+    )
+
+
 def test_download_logs_and_raises_without_url_queries(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(build.time, "sleep", lambda _seconds: None)
     destination = tmp_path / "granule.nc4"
     responses = [_FakeSignedFailure(502), _FakeDownload(200)]
-    monkeypatch.setattr(build.requests, "get", lambda *_a, **_k: responses.pop(0))
+    _patch_downloads(monkeypatch, lambda *_a, **_k: responses.pop(0))
     with caplog.at_level(logging.WARNING):
         build._download_granule("https://example.test/granule.nc4", destination)
     assert "Transient MERRA2 download failure" in caplog.text
     assert "SECRET-CODE" not in caplog.text
     assert "login?<redacted>" in caplog.text
 
-    monkeypatch.setattr(
-        build.requests, "get", lambda *_a, **_k: _FakeSignedFailure(404)
-    )
+    _patch_downloads(monkeypatch, lambda *_a, **_k: _FakeSignedFailure(404))
     with pytest.raises(build.requests.HTTPError) as error:
         build._download_granule("https://example.test/granule.nc4", destination)
     assert "SECRET-CODE" not in str(error.value)
@@ -2862,7 +3045,7 @@ def test_download_does_not_retry_a_missing_granule(tmp_path, monkeypatch):
         calls.append(1)
         return _FakeDownload(404)
 
-    monkeypatch.setattr(build.requests, "get", get)
+    _patch_downloads(monkeypatch, get)
     monkeypatch.setattr(build.time, "sleep", lambda _seconds: None)
 
     with pytest.raises(build.requests.HTTPError):
@@ -2886,7 +3069,7 @@ def test_staged_identity_comes_from_the_download_response(tmp_path, monkeypatch)
         msg = "staging must not make a separate metadata request"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(build.requests, "get", get)
+    _patch_downloads(monkeypatch, get)
     monkeypatch.setattr(build, "_source_identity", no_metadata_request)
     day = build.date(2024, 4, 10)
 

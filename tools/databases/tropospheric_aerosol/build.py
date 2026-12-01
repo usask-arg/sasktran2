@@ -29,6 +29,7 @@ from functools import partial
 from pathlib import Path
 from types import MethodType
 from typing import NamedTuple
+from urllib.parse import urlsplit
 from urllib.request import urlretrieve
 
 import numpy as np
@@ -707,18 +708,118 @@ def _open_granule(location: Path | str, identity_callback=None):
 
 
 _RETRYABLE_DOWNLOAD_STATUS = frozenset({401, 403, 429, 500, 502, 503, 504})
+# A rejected Earthdata session cookie shows up as one of these.
+_AUTHENTICATION_FAILURE_STATUS = frozenset({401, 403})
+
+# One requests session per process, keyed by process id.
+_DOWNLOAD_SESSIONS: dict[int, requests.Session] = {}
 
 
-_URL_QUERY = re.compile(r"(https?://[^\s?#'\"<>]+)[?#][^\s'\"<>]*")
+def _download_session() -> requests.Session:
+    """This process's HTTP session for granule downloads.
+
+    The first download logs in through Earthdata Login, which sets session
+    cookies for GES DISC and URS. Reusing them sends later downloads straight
+    to the signed data URL. Without a shared session, every granule logged in
+    afresh (about 600 logins in one 2024 job), and new logins began failing
+    with 400 after about an hour.
+
+    Each month worker downloads from its stager's single thread, so a session
+    is never used by two threads at once. Keying on the process id keeps a
+    child process from reusing a session copied from its parent.
+    """
+    pid = os.getpid()
+    session = _DOWNLOAD_SESSIONS.get(pid)
+    if session is None:
+        session = requests.Session()
+        _DOWNLOAD_SESSIONS[pid] = session
+    return session
+
+
+def _reset_download_session() -> None:
+    """Drop this process's session and cookies; the next download logs in again."""
+    session = _DOWNLOAD_SESSIONS.pop(os.getpid(), None)
+    if session is not None:
+        session.close()
+
+
+# Waits before each retry after Earthdata Login refuses a download with 400:
+# about 18 minutes in total, long enough to ride out a short login outage.
+# Other months keep running while one waits.
+_LOGIN_RETRY_DELAYS_S = (60.0, 120.0, 300.0, 600.0)
+_LOGIN_FAILURE_BODY_CHARS = 500
+
+
+def _is_login_failure(response) -> bool:
+    """Whether ``response`` came from the Earthdata Login step of a download.
+
+    GES DISC sends a request without a session through URS and back to its own
+    ``/login`` endpoint. A 400 there is a refused login, not a bad request for
+    the granule, so it is worth retrying; a 400 anywhere else is not.
+    """
+    url = urlsplit(getattr(response, "url", None) or "")
+    host = (url.hostname or "").lower()
+    if host == "urs.earthdata.nasa.gov":
+        return True
+    return host.endswith(".earthdata.nasa.gov") and url.path.rstrip("/").endswith(
+        "/login"
+    )
+
+
+def _response_location(response) -> str:
+    """Host and path of ``response``'s URL, without its query."""
+    url = urlsplit(getattr(response, "url", None) or "")
+    return f"{url.hostname}{url.path}" if url.hostname else "unknown URL"
+
+
+def _log_login_failure(location: str, response) -> None:
+    """Log why Earthdata Login refused a download.
+
+    Earthdata's error page usually names the reason, so the start of its text
+    is logged with the redirect chain and any ``Retry-After`` header. URLs
+    lose their queries, and the redacting formatter covers the page text.
+    """
+    chain = [*getattr(response, "history", []), response]
+    redirects = " -> ".join(
+        f"{_response_location(step)} ({step.status_code})" for step in chain
+    )
+    try:
+        head = next(response.iter_content(chunk_size=4096), b"")
+    except (requests.RequestException, OSError):
+        head = b""
+    if isinstance(head, str):
+        head = head.encode()
+    page = re.sub(r"<[^>]+>", " ", head.decode("utf-8", errors="replace"))
+    page = " ".join(page.split())[:_LOGIN_FAILURE_BODY_CHARS]
+    logging.warning(
+        "Earthdata Login refused the download of %s: %s %s; redirects: %s; "
+        "Retry-After: %s; response text: %s",
+        Path(location).name,
+        response.status_code,
+        getattr(response, "reason", "") or "",
+        redirects,
+        response.headers.get("Retry-After", "none"),
+        _redact_url_queries(page) or "(empty)",
+    )
+
+
+# The (?!<redacted>) lookaheads keep redaction idempotent: the redacting
+# formatter sees messages that _redacted_request_error has already redacted.
+_URL_QUERY = re.compile(r"(https?://[^\s?#'\"<>]+)[?#](?!<redacted>)[^\s'\"<>]*")
+# urllib3 names only the path in "Max retries exceeded with url: /path?query",
+# so signed CloudFront queries can appear without a scheme or host. The
+# lookbehind skips paths inside full URLs, which _URL_QUERY already handles.
+_PATH_QUERY = re.compile(r"(?<![\w:/.])(/[^\s?#'\"<>]+)\?(?!<redacted>)[^\s'\"<>]*")
 
 
 def _redact_url_queries(text: str) -> str:
-    """Drop query strings and fragments from URLs in ``text``.
+    """Drop query strings and fragments from URLs and URL paths in ``text``.
 
     Earthdata Login redirects carry one-time authorization codes and signed
     URLs carry access tokens in their query strings; neither belongs in logs.
     """
-    return _URL_QUERY.sub(r"\1?<redacted>", text)
+    text = _URL_QUERY.sub(r"\1?<redacted>", text)
+    return _PATH_QUERY.sub(r"\1?<redacted>", text)
 
 
 class _RedactingFormatter(logging.Formatter):
@@ -770,17 +871,22 @@ def _download_granule(location: str, destination: Path) -> dict:
     """
     temporary_path = destination.with_name(f".{destination.name}.part")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    for attempt in range(5):
+    attempt = 0
+    login_failures = 0
+    while True:
         started = time.monotonic()
         received = 0
         try:
             logging.info("Downloading MERRA2 granule %s", Path(location).name)
-            with requests.get(
+            with _download_session().get(
                 location,
                 headers={"Accept-Encoding": "identity"},
                 stream=True,
                 timeout=(30, 120),
             ) as response:
+                if response.status_code == 400 and _is_login_failure(response):
+                    # Read the error page while the response is still open.
+                    _log_login_failure(location, response)
                 response.raise_for_status()
                 content_length = response.headers.get("Content-Length")
                 expected_size = int(content_length) if content_length else None
@@ -829,35 +935,52 @@ def _download_granule(location: str, destination: Path) -> dict:
             return info
         except requests.RequestException as exc:
             temporary_path.unlink(missing_ok=True)
-            status = (
-                exc.response.status_code
-                if isinstance(exc, requests.HTTPError) and exc.response is not None
-                else None
-            )
-            # 401/403 can come from an expired Earthdata session or signed
-            # redirect; each retry starts a fresh request and authentication.
-            retryable = status in _RETRYABLE_DOWNLOAD_STATUS or status is None
-            if not retryable or attempt == 4:
+            response = exc.response if isinstance(exc, requests.HTTPError) else None
+            status = response.status_code if response is not None else None
+            login_refused = status == 400 and _is_login_failure(response)
+            if login_refused or status in _AUTHENTICATION_FAILURE_STATUS:
+                # A refused login, or an expired Earthdata session or signed
+                # redirect: drop the session and its cookies so the next
+                # attempt logs in again.
+                _reset_download_session()
+            if login_refused:
+                give_up = login_failures == len(_LOGIN_RETRY_DELAYS_S)
+            else:
+                retryable = status in _RETRYABLE_DOWNLOAD_STATUS or status is None
+                give_up = not retryable or attempt == 4
+            if give_up:
                 redacted = _redacted_request_error(exc)
                 if redacted is exc:
                     raise
                 # Drop the original, whose message holds the full URL, from
                 # the traceback as well.
                 raise redacted from None
-            delay = min(2**attempt, 30) + random.uniform(0, 1)
-            logging.warning(
-                "Transient MERRA2 download failure for %s (%s: %s); retrying in %.1f s",
-                Path(location).name,
-                type(exc).__name__,
-                _redact_url_queries(str(exc)),
-                delay,
-            )
+            if login_refused:
+                delay = _LOGIN_RETRY_DELAYS_S[login_failures] + random.uniform(0, 5)
+                login_failures += 1
+                logging.warning(
+                    "Retrying MERRA2 download of %s with a new Earthdata session "
+                    "in %.0f s (login refusal %d of %d allowed)",
+                    Path(location).name,
+                    delay,
+                    login_failures,
+                    len(_LOGIN_RETRY_DELAYS_S),
+                )
+            else:
+                delay = min(2**attempt, 30) + random.uniform(0, 1)
+                attempt += 1
+                logging.warning(
+                    "Transient MERRA2 download failure for %s (%s: %s); "
+                    "retrying in %.1f s",
+                    Path(location).name,
+                    type(exc).__name__,
+                    _redact_url_queries(str(exc)),
+                    delay,
+                )
             time.sleep(delay)
         except OSError:
             temporary_path.unlink(missing_ok=True)
             raise
-    msg = "unreachable: the last download attempt returns or raises"
-    raise AssertionError(msg)
 
 
 def _month_executor(workers: int) -> ProcessPoolExecutor:

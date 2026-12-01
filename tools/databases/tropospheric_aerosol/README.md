@@ -75,10 +75,15 @@ under `~/scratch/output/sasktran/smoke-YYYY-MM-DD` by default. Change
 
 The job uses four concurrent month workers and downloads GES DISC granules
 one day at a time. Transient HTTP failures (429 and common 5xx responses, connection
-errors, and timeouts) get up to five attempts with backoff. If a GES DISC
-range request returns 403, the builder resolves a fresh signed URL and retries
-the range request. Persistent failures stop the job with the original
-exception. The Slurm log includes timestamped startup and input-preparation
+errors, and timeouts) get up to five attempts with backoff. Each month worker
+downloads through one HTTP session, so it logs in to Earthdata once and reuses
+the session cookies. A 401 or 403 discards the session, so the retry logs in
+again. If Earthdata Login refuses a download with 400 (from URS or the GES DISC
+`/login` endpoint), the builder logs the redirect chain and the start of the
+error page, then retries with a new session after 1, 2, 5 and 10 minutes. A 400
+from anywhere else is not retried. If a GES DISC range request returns 403, the
+builder resolves a fresh signed URL and retries the range request. Persistent
+failures stop the job with the original exception. The Slurm log includes timestamped startup and input-preparation
 milestones, month/checkpoint startup, each day started and completed, granule
 opens, checkpoint-validation progress, and timestamp processing progress. After
 each fully processed day, the builder atomically saves the month workers'
