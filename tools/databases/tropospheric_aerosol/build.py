@@ -2006,6 +2006,71 @@ def _save_month_checkpoint(
             temporary_path.unlink(missing_ok=True)
 
 
+def _read_selected_columns(
+    selected: set[tuple[date, tuple[int, int, int]]],
+    month: int,
+    data_root: Path | None,
+    geoid_undulation: xr.DataArray,
+    efficiency_profiles: dict[str, tuple[np.ndarray, np.ndarray]],
+    wavelengths_nm: np.ndarray,
+    *,
+    stage_daily: bool,
+) -> dict[tuple[date, tuple[int, int, int]], _ColumnProfiles]:
+    """Read each selected ``(day, (time, latitude, longitude) index)`` column once.
+
+    Profiles are keyed by the day as well as the indices: the same grid cell
+    at the same time of day can be selected on different days of a month, and
+    keying on the indices alone let a later day's column replace an earlier
+    one's (a 2024 build gave one case another day's profile). Each day's
+    granules are opened once; remote days are staged one ahead when
+    ``stage_daily`` is set.
+    """
+    columns_by_day: dict[date, list[tuple[int, int, int]]] = {}
+    for day, column in sorted(selected):
+        columns_by_day.setdefault(day, []).append(column)
+    selected_days = sorted(columns_by_day)
+    column_stager = (
+        _DayStager(selected_days, checkpointing=False)
+        if stage_daily and data_root is None
+        else None
+    )
+    if data_root is not None:
+        access = ""
+    elif stage_daily:
+        access = " from staged granules"
+    else:
+        access = " with HTTP range requests"
+    columns = {}
+    try:
+        for day in selected_days:
+            day_columns = columns_by_day[day]
+            logging.info(
+                "Reading %d selected MERRA2 column(s) for month %02d from %s%s",
+                len(day_columns),
+                month,
+                day.isoformat(),
+                access,
+            )
+            profiles = _read_column_spectra(
+                day,
+                day_columns,
+                data_root,
+                geoid_undulation,
+                efficiency_profiles,
+                wavelengths_nm,
+                stage_daily=stage_daily,
+                stager=column_stager,
+            )
+            columns.update(
+                ((day, column), profile)
+                for column, profile in zip(day_columns, profiles, strict=True)
+            )
+    finally:
+        if column_stager is not None:
+            column_stager.close()
+    return columns
+
+
 def _month_days(month: int, start_year: int, end_year: int) -> list[date]:
     return [
         date(year, month, day)
@@ -2382,46 +2447,21 @@ def _process_month(
             int(reservoir.longitude_index[index]),
         )
 
-    columns_by_day: dict[str, set[tuple[int, int, int]]] = {}
-    for band, _, _, index, *_, timestamp in selections:
-        columns_by_day.setdefault(timestamp[:10], set()).add(source_column(band, index))
-    selected_days = [date.fromisoformat(text) for text in sorted(columns_by_day)]
-    column_stager = (
-        _DayStager(selected_days, checkpointing=False)
-        if stage_daily and data_root is None
-        else None
+    def selected_column(band: str, index: int, timestamp: str):
+        return date.fromisoformat(timestamp[:10]), source_column(band, index)
+
+    columns = _read_selected_columns(
+        {
+            selected_column(band, index, timestamp)
+            for band, _, _, index, *_, timestamp in selections
+        },
+        month,
+        data_root,
+        geoid_undulation,
+        efficiency_profiles,
+        wavelengths_nm,
+        stage_daily=stage_daily,
     )
-    if data_root is not None:
-        access = ""
-    elif stage_daily:
-        access = " from staged granules"
-    else:
-        access = " with HTTP range requests"
-    columns = {}
-    try:
-        for day in selected_days:
-            day_columns = sorted(columns_by_day[day.isoformat()])
-            logging.info(
-                "Reading %d selected MERRA2 column(s) for month %02d from %s%s",
-                len(day_columns),
-                month,
-                day.isoformat(),
-                access,
-            )
-            profiles = _read_column_spectra(
-                day,
-                day_columns,
-                data_root,
-                geoid_undulation,
-                efficiency_profiles,
-                wavelengths_nm,
-                stage_daily=stage_daily,
-                stager=column_stager,
-            )
-            columns.update(zip(day_columns, profiles, strict=True))
-    finally:
-        if column_stager is not None:
-            column_stager.close()
 
     reference_index = _reference_wavelength_index(wavelengths_nm)
     result = []
@@ -2437,7 +2477,7 @@ def _process_month(
         timestamp,
     ) in selections:
         reservoir = reservoirs[band]
-        column = columns[source_column(band, index)]
+        column = columns[selected_column(band, index, timestamp)]
         species = _TYPE_SPECIES_INDEX[aerosol_type]
         type_species = column.species_extinction_per_m[:, species, :]
         species_550nm = np.zeros(column.species_extinction_per_m.shape[:2])

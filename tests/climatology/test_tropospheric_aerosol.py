@@ -2398,6 +2398,52 @@ def test_month_checkpoint_restores_reservoir_and_skips_completed_days(
         assert stager is None
 
 
+@pytest.mark.parametrize("stage_daily", [True, False])
+def test_same_cell_selected_on_two_days_keeps_each_days_profile(
+    monkeypatch, stage_daily
+):
+    # One grid cell at the same time of day, selected on two days of a month.
+    # Keyed by its indices alone, the later day's column replaced the earlier
+    # one's, so a case got another day's profile (2024 build, April).
+    reads = []
+
+    def read_column_spectra(day, columns, *_args, stage_daily, stager=None):
+        reads.append((day, list(columns), stage_daily, stager))
+        return [
+            _fake_column(np.array([550.0]))._replace(
+                relative_humidity=np.full(
+                    len(build._TARGET_ALTITUDES_M), day.day + index / 10
+                )
+            )
+            for index, _ in enumerate(columns)
+        ]
+
+    monkeypatch.setattr(build, "_read_column_spectra", read_column_spectra)
+    cell, neighbour = (4, 255, 394), (4, 255, 395)
+    early, late = build.date(2024, 4, 4), build.date(2024, 4, 23)
+
+    columns = build._read_selected_columns(
+        {(late, neighbour), (early, cell), (late, cell)},
+        4,
+        None,
+        None,
+        {},
+        np.array([550.0]),
+        stage_daily=stage_daily,
+    )
+
+    # Each day is opened once, in order, with its own columns.
+    assert [(day, day_columns) for day, day_columns, *_ in reads] == [
+        (early, [cell]),
+        (late, [cell, neighbour]),
+    ]
+    assert all(read_staged is stage_daily for _, _, read_staged, _ in reads)
+    assert set(columns) == {(early, cell), (late, cell), (late, neighbour)}
+    assert columns[early, cell].relative_humidity[0] == 4.0
+    assert columns[late, cell].relative_humidity[0] == 23.0
+    assert columns[late, neighbour].relative_humidity[0] == 23.1
+
+
 def test_multi_year_checkpoint_validates_only_days_in_the_month(tmp_path, monkeypatch):
     month = 1
     config = {
