@@ -367,12 +367,80 @@ def _valid_source_levels(
     return (altitudes >= surface) & (_cell_bounds(altitudes)[:-1] < top)
 
 
+def _source_cells(
+    source_altitudes: np.ndarray, surface: float, top: float
+) -> tuple[int, int, np.ndarray] | None:
+    """First and last valid catalogue levels and the bounds of their cells.
+
+    The lowest cell is clipped to the surface; the highest keeps its full
+    extent, even when ``top`` lies inside it. Returns ``None`` when no level
+    is valid.
+    """
+    valid_source = _valid_source_levels(source_altitudes, surface, top)
+    if not valid_source.any():
+        return None
+    first, last = np.flatnonzero(valid_source)[[0, -1]]
+    bounds = _cell_bounds(source_altitudes)[first : last + 2].copy()
+    bounds[0] = min(max(surface, source_altitudes[0]), source_altitudes[first])
+    return int(first), int(last), bounds
+
+
+def _clip_top_cell(case: xr.Dataset, top: float) -> xr.Dataset:
+    """Keep only the part of the top cell's AOD that lies below ``top``.
+
+    The part below ``top`` is what :func:`_conservative_remap` cuts from the
+    cell, found from the same monotone spline of the cumulative AOD, at each
+    wavelength. Species keep their shares of the 550 nm total, so they still
+    sum to it. Afterwards the remap must place the clipped cell's AOD below
+    ``top`` (``top_cell_clipped=True``). Cases whose ``top`` lies on a cell
+    boundary are returned unchanged.
+    """
+    altitudes = case.altitude_m.values
+    cells = _source_cells(altitudes, float(case.surface_altitude_m), top)
+    if cells is None:
+        return case
+    first, last, bounds = cells
+    if not bounds[-1] > top:
+        return case
+    widths = np.diff(_cell_bounds(altitudes))
+
+    def below_top(extinction: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The top cell's AOD below ``top`` and its full AOD, per column."""
+        cell_widths = widths[first : last + 1]
+        aod = extinction[first : last + 1] * cell_widths.reshape(
+            -1, *([1] * (extinction.ndim - 1))
+        )
+        cumulative = np.concatenate(
+            (np.zeros((1, *aod.shape[1:])), np.cumsum(aod, axis=0))
+        )
+        below = PchipInterpolator(bounds, cumulative, axis=0)(top) - cumulative[-2]
+        return np.clip(below, 0.0, aod[-1]), aod[-1]
+
+    case = case.copy()
+    total = case.extinction_per_m.transpose("altitude_m", "wavelength_nm").astype(float)
+    below, full = below_top(total.values)
+    clipped = total.values.copy()
+    clipped[last] = below / widths[last]
+    case["extinction_per_m"] = total.copy(data=clipped).transpose(
+        *case.extinction_per_m.dims
+    )
+    reference = int(np.flatnonzero(total.wavelength_nm.values == 550.0)[0])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        share = np.where(full[reference] > 0, below[reference] / full[reference], 0.0)
+    species = case.species_extinction_550nm_per_m.astype(float)
+    case["species_extinction_550nm_per_m"] = species.where(
+        species.altitude_m != altitudes[last], species * share
+    ).assign_attrs(species.attrs)
+    return case
+
+
 def _conservative_remap(
     source_altitudes: np.ndarray,
     source_extinction: np.ndarray,
     target: np.ndarray,
     surface: float,
     top: float,
+    top_cell_clipped: bool = False,
 ) -> np.ndarray:
     """Remap a catalogue profile to ``target`` via its cumulative AOD.
 
@@ -380,30 +448,32 @@ def _conservative_remap(
     representation). Each valid level's cell AOD is placed in its cell, with
     the lowest cell clipped to the surface, and the cumulative AOD is
     interpolated with a monotone (PCHIP) spline and cut at ``top`` (the
-    tropopause, or the top of the catalogue grid). Each target level receives
-    the AOD in its own trapezoid cell; cells of levels below the surface or
-    above ``top`` fold into the nearest valid level, whose extinction is the
-    cell AOD divided by the cell width.
+    tropopause, or the top of the catalogue grid). With ``top_cell_clipped``
+    the top cell already holds only its AOD below ``top`` (see
+    :func:`_clip_top_cell`), so that AOD is placed between the cell's lower
+    bound and ``top``. Each target level receives the AOD in its own
+    trapezoid cell; cells of levels below the surface or above ``top`` fold
+    into the nearest valid level, whose extinction is the cell AOD divided by
+    the cell width.
 
     The result is zero outside the surface-to-top range, nonnegative, and its
     trapezoid integral equals the catalogue AOD from the surface to ``top``
     within the target's altitude range. On the catalogue grid with ``top`` at
     the top of the grid it reproduces the catalogue.
     """
-    valid_source = _valid_source_levels(source_altitudes, surface, top)
+    cells = _source_cells(source_altitudes, surface, top)
     valid_target = (target >= surface) & (target <= top)
-    if not valid_source.any() or not valid_target.any():
-        grid = "Catalogue" if not valid_source.any() else "altitudes_m"
+    if cells is None or not valid_target.any():
+        grid = "Catalogue" if cells is None else "altitudes_m"
         msg = (
             f"{grid} has no level between the surface ({surface:g} m) and the "
             f"top of the profile ({top:g} m)"
         )
         raise ValueError(msg)
-    first, last = np.flatnonzero(valid_source)[[0, -1]]
-    source_bounds = _cell_bounds(source_altitudes)
-    bounds = source_bounds[first : last + 2].copy()
-    bounds[0] = min(max(surface, source_altitudes[0]), source_altitudes[first])
-    source_aod = source_extinction * np.diff(source_bounds)
+    first, last, bounds = cells
+    if top_cell_clipped:
+        bounds[-1] = min(bounds[-1], top)
+    source_aod = source_extinction * np.diff(_cell_bounds(source_altitudes))
     cumulative = np.concatenate(([0.0], np.cumsum(source_aod[first : last + 1])))
     spline = PchipInterpolator(bounds, cumulative)
     target_bounds = _cell_bounds(target)
@@ -511,7 +581,7 @@ def _prepared_case(
 
     The case's ``profile_top_m`` attribute is where its profile ends: the
     tropopause when ``cut_at_tropopause``, otherwise the top of the catalogue
-    grid.
+    grid. The cell holding it keeps only its AOD below (:func:`_clip_top_cell`).
     """
     selected_month = _validate_month(month)
     code = _resolve_aerosol_type(aerosol_type)
@@ -551,6 +621,8 @@ def _prepared_case(
         if cut_at_tropopause
         else float(case.altitude_m.values[-1])
     )
+    # Clip first, so smoothing moves only the AOD below the top of the profile.
+    case = _clip_top_cell(case, top)
     if fwhm > 0:
         case = _smooth(case, fwhm, top)
     case.attrs.update(
@@ -595,7 +667,7 @@ def _profile(
     surface = float(case.surface_altitude_m)
     top = float(case.attrs["profile_top_m"])
     prepared = _conservative_remap(
-        source_altitudes, source_extinction, target, surface, top
+        source_altitudes, source_extinction, target, surface, top, top_cell_clipped=True
     )
     tropospheric = (
         prepared

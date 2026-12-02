@@ -1600,6 +1600,10 @@ class _WeightedReservoir:
             & np.isfinite(new_tropopause_altitude)
             & np.isfinite(new_species_aod).all(axis=1)
         )
+        # Columns dropped here are not candidates either. Only accepted columns
+        # get this check; valid_columns already requires finite inputs, so it
+        # is a guard that real columns are not expected to fail.
+        dropped = int(np.count_nonzero(~keep))
         new_keys = new_keys[keep]
         new_flat = accepted_flat[keep]
         accepted_lat_index = accepted_lat_index[keep]
@@ -1633,7 +1637,7 @@ class _WeightedReservoir:
         self.keys = combined_keys[selected]
         for name, values in combined_fields.items():
             setattr(self, name, values[selected])
-        self.valid_candidates += flat.size
+        self.valid_candidates += flat.size - dropped
 
     def _window(
         self, quantile: float, half_width: float, aerosol_type: str

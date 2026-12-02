@@ -66,7 +66,7 @@ _OPTICS_SHA256: dict[str, str | None] = {
 _WAVELENGTH_DECIMALS_NM = 2
 
 # Bump when generate() output changes, so stale cached tables are not reused
-_CACHE_FORMAT = 2
+_CACHE_FORMAT = 3
 
 # Order of the scattering matrix elements along the MERRA2 ``nPol`` dimension
 _P11 = 0
@@ -225,7 +225,8 @@ class OpticalDatabaseMERRA2Aerosol(
 
         moments = "all" if max_legendre_moments is None else max_legendre_moments
         identifier = (
-            f"{input_file.stem}_bin{self._radius_bin}_mom{moments}_v{_CACHE_FORMAT}"
+            f"{input_file.stem}_bin{self._radius_bin}_mom{moments}"
+            f"_{self._source_key()}_v{_CACHE_FORMAT}"
         )
 
         CachedDatabase.__init__(
@@ -235,13 +236,43 @@ class OpticalDatabaseMERRA2Aerosol(
 
         OpticalDatabaseGenericScattererRust.__init__(self, self.path())
 
-    def _source_table(self) -> Path:
+    def _local_table(self) -> Path | None:
+        """The local table this database reads, or None for the pinned download."""
         if self._input_file is not None:
             return self._input_file
+        if self._optics_root is not None:
+            return Path(self._optics_root) / self._table_name
+        return None
+
+    def _source_key(self) -> str:
+        """Short key naming the source table, so caches of different tables differ.
+
+        A downloaded table is named by its pinned SHA-256. A local table is
+        named by its resolved path, size and modification time, so another
+        root, or a table replaced in place, gets its own cache entry without
+        hashing the whole table each time.
+        """
+        local = self._local_table()
+        if local is None:
+            checksum = _OPTICS_SHA256.get(self._table_name)
+            return "unpinned" if checksum is None else f"sha{checksum[:16]}"
+        try:
+            stat = local.stat()
+        except OSError as error:
+            msg = f"MERRA2 aerosol optics table not found: {local}"
+            raise FileNotFoundError(msg) from error
+        identity = f"{local.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+        return "local" + hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+    def _source_table(self) -> Path:
+        local = self._local_table()
+        if local is not None:
+            return local
         return merra2_optics_table(self._table_name, self._optics_root)
 
     def generate(self):
-        with xr.open_dataset(self._source_table()) as table:
+        source = self._source_table()
+        with xr.open_dataset(source) as table:
             ds = table.isel(radius=self._radius_bin).load()
 
         p11 = ds["pmom"].isel(nPol=_P11)
@@ -273,6 +304,7 @@ class OpticalDatabaseMERRA2Aerosol(
         out["xs_total"].attrs["units"] = "m2 kg-1"
         out["xs_scattering"].attrs["units"] = "m2 kg-1"
         out.attrs["source_table"] = self._table_name
+        out.attrs["source_path"] = str(source.resolve())
         out.attrs["radius_bin"] = self._radius_bin
 
         temporary = self._data_file.with_suffix(".nc.tmp")

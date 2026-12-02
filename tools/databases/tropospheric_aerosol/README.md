@@ -73,6 +73,11 @@ The smoke job requests one CPU, 8 GB, and 30 minutes. Its output and report go
 under `~/scratch/output/sasktran/smoke-YYYY-MM-DD` by default. Change
 `TEST_DATE` to a date with available MERRA2 inputs.
 
+Before setting up Python, both jobs check that the compute node can reach GES
+DISC over HTTPS. The check tries three times, 20 s apart. If the node has no
+outbound network, the job stops with an error naming the node, instead of every
+download failing. Set `SKIP_NETWORK_CHECK=1` to skip the check.
+
 The job uses four concurrent month workers and downloads GES DISC granules
 one day at a time. Transient HTTP failures (429 and common 5xx responses, connection
 errors, and timeouts) get up to five attempts with backoff. Each month worker

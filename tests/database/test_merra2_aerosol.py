@@ -384,6 +384,59 @@ def test_optics_table_rejects_unknown_filename():
         merra2_aerosol.merra2_optics_table("optics_XX.nc")
 
 
+def _scaled_table(path: Path, factor: float) -> Path:
+    _synthetic_table(path)
+    with xr.open_dataset(path) as source:
+        scaled = source.load()
+    for name in ("bext", "bsca"):
+        attrs = scaled[name].attrs
+        scaled[name] = (scaled[name] * factor).astype(np.float32).assign_attrs(attrs)
+    scaled.to_netcdf(path)
+    return path
+
+
+def _cached_bext(db_root: Path, **kwargs) -> np.ndarray:
+    database = merra2_aerosol.OpticalDatabaseMERRA2Aerosol(
+        "SO4", db_root=db_root, **kwargs
+    )
+    with database.load_ds() as ds:
+        return ds.xs_total.values.copy()
+
+
+def test_cache_keeps_tables_from_different_roots_apart(tmp_path, db_root):
+    # Two optics roots hold different tables under the same file name; each
+    # must get its own cached table, whichever was cached first.
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    _scaled_table(first / "optics_SU.v1_3.nc", 1.0)
+    _scaled_table(second / "optics_SU.v1_3.nc", 2.0)
+    from_first = _cached_bext(db_root, optics_root=first)
+    from_second = _cached_bext(db_root, optics_root=second)
+    assert_allclose(from_second, 2.0 * from_first, rtol=1e-6)
+    assert_allclose(_cached_bext(db_root, optics_root=first), from_first)
+
+
+def test_cache_follows_a_table_replaced_in_place(tmp_path, db_root):
+    root = tmp_path / "optics"
+    root.mkdir()
+    table = _scaled_table(root / "optics_SU.v1_3.nc", 1.0)
+    before = _cached_bext(db_root, optics_root=root)
+    _scaled_table(table, 3.0)
+    assert_allclose(_cached_bext(db_root, optics_root=root), 3.0 * before, rtol=1e-6)
+
+
+def test_cache_records_its_source(optics_root, db_root):
+    database = merra2_aerosol.OpticalDatabaseMERRA2Aerosol(
+        "SO4", optics_root=optics_root, db_root=db_root
+    )
+    with database.load_ds() as ds:
+        assert ds.attrs["source_path"] == str(
+            (optics_root / "optics_SU.v1_3.nc").resolve()
+        )
+
+
 def test_every_species_table_has_checksum_entry():
     filenames = {name for name, _ in merra2_aerosol.MERRA2_AEROSOL_SPECIES.values()}
     assert filenames == set(merra2_aerosol._OPTICS_SHA256)
