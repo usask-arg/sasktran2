@@ -78,6 +78,43 @@ DISC over HTTPS. The check tries three times, 20 s apart. If the node has no
 outbound network, the job stops with an error naming the node, instead of every
 download failing. Set `SKIP_NETWORK_CHECK=1` to skip the check.
 
+### Local granules (compute nodes without network)
+
+If the compute nodes can't reach GES DISC, download the granules first on a
+machine that can, into a directory the nodes can read. The builder needs every
+day of the build period from four products, whole and unmodified (about
+6.9 GB per day, 2.5 TB per year), in one directory per product:
+
+```text
+/path/to/merra2/
+  M2I1NXASM/MERRA2_400.inst1_2d_asm_Nx.20240101.nc4
+  M2I3NVAER/MERRA2_400.inst3_3d_aer_Nv.20240101.nc4
+  M2I3NVASM/MERRA2_400.inst3_3d_asm_Nv.20240101.nc4
+  M2T1NXRAD/MERRA2_400.tavg1_2d_rad_Nx.20240101.nc4
+  ...
+```
+
+Keep the GES DISC file names. They are available under
+`https://data.gesdisc.earthdata.nasa.gov/data/MERRA2/<product>.5.12.4/YYYY/MM/`
+with the same Earthdata Login credentials. The stream number in the name
+(`MERRA2_400` here) depends on the date; the builder expects the names GES DISC
+uses, including `MERRA2_401` for the reprocessed months (September 2020 and
+June to September 2021). A missing day stops the build.
+
+Then submit with `DATA_ROOT` set to that directory:
+
+```bash
+bash tools/databases/tropospheric_aerosol/submit.sh \
+  --export=ALL,OPTICS_ROOT=/path/to/MERRA-2-Versions/v0.0.0,DATA_ROOT=/path/to/merra2,START_YEAR=2024,END_YEAR=2024
+```
+
+With `DATA_ROOT` set, both jobs skip the GES DISC check and `STAGE_DAILY` has
+no effect. The builder also needs the EGM2008 geoid file
+`geodesy/EGM2008/EGM2008_MERRA2.nc` in the sasktran2 database cache
+(`$SASKTRAN2_DATABASE_ROOT`, otherwise `~/.local/share/sasktran2/database`).
+An earlier networked build caches it there; if it is missing, job setup stops
+and prints the URL to fetch it from.
+
 The job uses four concurrent month workers and downloads GES DISC granules
 one day at a time. Transient HTTP failures (429 and common 5xx responses, connection
 errors, and timeouts) get up to five attempts with backoff. Each month worker

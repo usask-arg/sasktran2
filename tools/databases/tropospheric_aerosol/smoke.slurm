@@ -15,8 +15,13 @@ OUTPUT_DIR="${OUTPUT_DIR:-${HOME}/scratch/output/sasktran/smoke-${TEST_DATE}}"
 
 cd "$REPOSITORY"
 source tools/databases/tropospheric_aerosol/setup_job_env.sh
-"$PYTHON" tools/databases/tropospheric_aerosol/build.py \
-    --optics-root "$OPTICS_ROOT" \
-    --output "$OUTPUT_DIR" \
-    --smoke-date "$TEST_DATE" \
+SMOKE_ARGS=(
+    --optics-root "$OPTICS_ROOT"
+    --output "$OUTPUT_DIR"
+    --smoke-date "$TEST_DATE"
     --verbose
+)
+if [[ -n "${DATA_ROOT:-}" ]]; then
+    SMOKE_ARGS+=(--data-root "$DATA_ROOT")
+fi
+"$PYTHON" tools/databases/tropospheric_aerosol/build.py "${SMOKE_ARGS[@]}"

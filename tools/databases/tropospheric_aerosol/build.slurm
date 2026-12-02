@@ -26,6 +26,11 @@ BUILD_ARGS=(
     --workers "$WORKERS"
     --verbose
 )
+# DATA_ROOT: local granules (M2I1NXASM, M2I3NVAER, M2I3NVASM, M2T1NXRAD
+# directories) instead of GES DISC; STAGE_DAILY then has no effect.
+if [[ -n "${DATA_ROOT:-}" ]]; then
+    BUILD_ARGS+=(--data-root "$DATA_ROOT")
+fi
 if [[ "${STAGE_DAILY:-1}" == "1" ]]; then
     BUILD_ARGS+=(--stage-daily)
 else
