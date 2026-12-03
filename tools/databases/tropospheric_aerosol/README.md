@@ -82,15 +82,14 @@ download failing. Set `SKIP_NETWORK_CHECK=1` to skip the check.
 
 If the compute nodes can't reach GES DISC, download the granules first on a
 machine that can, into a directory the nodes can read. The builder needs every
-day of the build period from four products, whole and unmodified (about
-6.9 GB per day, 2.5 TB per year), in one directory per product:
+day of the build period from three products, whole and unmodified (about
+6.6 GB per day, 2.4 TB per year), in one directory per product:
 
 ```text
 /path/to/merra2/
   M2I1NXASM/MERRA2_400.inst1_2d_asm_Nx.20240101.nc4
   M2I3NVAER/MERRA2_400.inst3_3d_aer_Nv.20240101.nc4
   M2I3NVASM/MERRA2_400.inst3_3d_asm_Nv.20240101.nc4
-  M2T1NXRAD/MERRA2_400.tavg1_2d_rad_Nx.20240101.nc4
   ...
 ```
 

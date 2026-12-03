@@ -7,7 +7,7 @@ set -euo pipefail
 # but the EGM2008 geoid file must already be in the database cache (same
 # path rule as build.py _geoid_cache_path).
 if [[ -n "${DATA_ROOT:-}" ]]; then
-    for collection in M2I1NXASM M2I3NVAER M2I3NVASM M2T1NXRAD; do
+    for collection in M2I1NXASM M2I3NVAER M2I3NVASM; do
         if [[ ! -d "${DATA_ROOT}/${collection}" ]]; then
             echo "ERROR: DATA_ROOT ${DATA_ROOT} has no ${collection} directory." >&2
             exit 1
