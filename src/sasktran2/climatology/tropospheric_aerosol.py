@@ -1091,7 +1091,8 @@ def constituent(
       discrete-ordinates single-scatter source uses only
       ``config.num_streams`` moments.
 
-    With 16 streams these settings were within 0.5% of a 64-stream reference.
+    With 16 streams these settings were within 0.3% of a 64-stream reference,
+    except dust in limb geometry (up to 1.2%); 32 streams gave better than 0.1%.
     A warning is raised for each of these settings that is not met.
 
     Passing ``optical_property`` overrides the MERRA2 optics: its spectral
