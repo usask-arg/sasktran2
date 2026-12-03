@@ -696,9 +696,7 @@ def test_load_dataset_caches_each_file_until_it_changes(
 def test_verified_catalogue_is_hashed_once_until_it_changes(
     catalogue, tmp_path, monkeypatch
 ):
-    cache = (
-        tmp_path / "climatology" / "merra2" / "tropospheric_aerosol_scenarios" / "v1"
-    )
+    cache = tmp_path / "merra2" / "tropospheric_aerosol_scenarios" / "v1"
     cache.mkdir(parents=True)
     cached_file = cache / "tropospheric_aerosol_v1.nc"
     catalogue.to_netcdf(cached_file)
@@ -722,7 +720,7 @@ def test_verified_catalogue_is_hashed_once_until_it_changes(
 def test_catalogue_url_mirrors_the_cache_layout(tmp_path):
     assert database.TroposphericAerosolDatabase("v1", tmp_path).url == (
         "https://arg.usask.ca/sasktranfiles/sasktran2_db/v_latest/"
-        "climatology/merra2/tropospheric_aerosol_scenarios/v1/"
+        "merra2/tropospheric_aerosol_scenarios/v1/"
         "tropospheric_aerosol_v1.nc"
     )
 
@@ -743,9 +741,7 @@ def test_catalogue_is_downloaded_once_and_verified(catalogue, tmp_path, monkeypa
     data = aerosol.load_dataset(db_root=cache_root)
     assert data.attrs["source_mode"] == "verified_cache"
     assert requested == [database.TroposphericAerosolDatabase("v1", cache_root).url]
-    cache = (
-        cache_root / "climatology" / "merra2" / "tropospheric_aerosol_scenarios" / "v1"
-    )
+    cache = cache_root / "merra2" / "tropospheric_aerosol_scenarios" / "v1"
     assert sorted(p.name for p in cache.iterdir()) == [source.name]
 
     database.TroposphericAerosolDatabase("v1", cache_root).path()

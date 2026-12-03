@@ -48,16 +48,17 @@ MERRA2_AEROSOL_TYPE_NAMES = {
 
 _STANDARD_DATABASE_PREFIX = "merra2/aerosol_optics/"
 
-# TODO(maintainer): upload the tables to
-# sasktran2_db/v_latest/merra2/aerosol_optics/ on arg.usask.ca and replace each
-# None with the SHA-256 of the uploaded file. Until then, downloads are refused
-# and the tables must be supplied locally through ``optics_root``.
+# SHA-256 of the unmodified MERRA2 tables hosted under
+# sasktran2_db/v_latest/merra2/aerosol_optics/ on arg.usask.ca. These are the
+# tables the v1 tropospheric aerosol catalogue was built with (its build report
+# records the same checksums). A table whose checksum is None can't be
+# downloaded and must be supplied locally through ``optics_root``.
 _OPTICS_SHA256: dict[str, str | None] = {
-    "optics_BC.v1_3.nc": None,
-    "optics_DU.v14_2.nc": None,
-    "optics_OC.v1_3.nc": None,
-    "optics_SS.v3_3.nc": None,
-    "optics_SU.v1_3.nc": None,
+    "optics_BC.v1_3.nc": "c395abf32c5c8aca8a6a1fb9d9e4fbad6edcfef50f54b27e6fa66b58fdecb73b",
+    "optics_DU.v14_2.nc": "575f92392e6f28fbc0a23e61e0a14e27cd594421f063f10d8dd5da835334ae1a",
+    "optics_OC.v1_3.nc": "d3a2a2424e560fecd07ffc5898e1d53bf0c74c8018c7a49ea1711bec64849cdc",
+    "optics_SS.v3_3.nc": "313e1e8e05fabc99de458c9b560ac8733c9b4a5a1b3457cfb9e07b3563edc682",
+    "optics_SU.v1_3.nc": "d41c16bf8703d8c2b841cccc2da5d0f65141034a5b0cb8f831337c24061c96f8",
 }
 
 # The tables store wavelength as float32 metres (e.g. 39999.999 nm for 40 um).

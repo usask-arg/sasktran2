@@ -57,9 +57,7 @@ class TroposphericAerosolDatabase(CachedDatabase):
             raise ValueError(msg)
         self.version = version
         self._filename, self._checksum = _FILES[version]
-        self._rel_path = (
-            Path("climatology/merra2/tropospheric_aerosol_scenarios") / version
-        )
+        self._rel_path = Path("merra2/tropospheric_aerosol_scenarios") / version
         super().__init__(
             None if db_root is None else Path(db_root),
             rel_path=self._rel_path,
