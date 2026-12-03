@@ -294,4 +294,4 @@ For a quick one-day connectivity and calculation check, use
 `TEST_DATE=YYYY-MM-DD`; it processes all aerosol timestamps for one sample
 column and writes an AOD report without attempting to build the climatology.
 The versioned output must be scientifically reviewed and its checksum pinned
-before it is packaged for runtime use.
+before it is published for runtime use.

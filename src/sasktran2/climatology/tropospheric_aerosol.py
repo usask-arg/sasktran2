@@ -93,9 +93,9 @@ def load_dataset(
     path: str | Path | None = None,
     db_root: str | Path | None = None,
 ) -> xr.Dataset:
-    """Load the packaged MERRA2 aerosol catalogue into memory.
+    """Load the MERRA2 aerosol catalogue into memory.
 
-    ``path`` loads an explicit local NetCDF file and bypasses the packaged
+    ``path`` loads an explicit local NetCDF file and bypasses the published
     checksum. ``db_root`` selects the cache directory. These options are
     mutually exclusive.
 

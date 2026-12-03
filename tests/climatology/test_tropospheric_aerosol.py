@@ -696,7 +696,9 @@ def test_load_dataset_caches_each_file_until_it_changes(
 def test_verified_catalogue_is_hashed_once_until_it_changes(
     catalogue, tmp_path, monkeypatch
 ):
-    cache = tmp_path / "climatology" / "tropospheric_aerosol" / "v1"
+    cache = (
+        tmp_path / "climatology" / "merra2" / "tropospheric_aerosol_scenarios" / "v1"
+    )
     cache.mkdir(parents=True)
     cached_file = cache / "tropospheric_aerosol_v1.nc"
     catalogue.to_netcdf(cached_file)
@@ -715,6 +717,66 @@ def test_verified_catalogue_is_hashed_once_until_it_changes(
         stream.write(b"\0")
     with pytest.raises(OSError, match="checksum mismatch"):
         aerosol.load_dataset(db_root=tmp_path)
+
+
+def test_catalogue_url_mirrors_the_cache_layout(tmp_path):
+    assert database.TroposphericAerosolDatabase("v1", tmp_path).url == (
+        "https://arg.usask.ca/sasktranfiles/sasktran2_db/v_latest/"
+        "climatology/merra2/tropospheric_aerosol_scenarios/v1/"
+        "tropospheric_aerosol_v1.nc"
+    )
+
+
+def test_catalogue_is_downloaded_once_and_verified(catalogue, tmp_path, monkeypatch):
+    source = tmp_path / "server.nc"
+    catalogue.to_netcdf(source)
+    checksum = hashlib.sha256(source.read_bytes()).hexdigest()
+    monkeypatch.setattr(database, "_FILES", {"v1": (source.name, checksum)})
+    requested = []
+
+    def fake_download(url, destination):
+        requested.append(url)
+        destination.write_bytes(source.read_bytes())
+
+    monkeypatch.setattr(database, "_download", fake_download)
+    cache_root = tmp_path / "cache"
+    data = aerosol.load_dataset(db_root=cache_root)
+    assert data.attrs["source_mode"] == "verified_cache"
+    assert requested == [database.TroposphericAerosolDatabase("v1", cache_root).url]
+    cache = (
+        cache_root / "climatology" / "merra2" / "tropospheric_aerosol_scenarios" / "v1"
+    )
+    assert sorted(p.name for p in cache.iterdir()) == [source.name]
+
+    database.TroposphericAerosolDatabase("v1", cache_root).path()
+    assert len(requested) == 1
+
+
+def test_corrupt_download_is_not_cached(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "_FILES", {"v1": ("catalogue.nc", "0" * 64)})
+    monkeypatch.setattr(
+        database, "_download", lambda _url, destination: destination.write_bytes(b"x")
+    )
+    db = database.TroposphericAerosolDatabase("v1", tmp_path)
+    with pytest.raises(OSError, match="checksum mismatch"):
+        db.path()
+    assert list(db._db_root.iterdir()) == []
+
+
+def test_failed_download_names_the_url_and_leaves_no_partial_file(
+    tmp_path, monkeypatch
+):
+    def offline(_url, _destination):
+        msg = "network is unreachable"
+        raise OSError(msg)
+
+    monkeypatch.setattr(database, "_download", offline)
+    db = database.TroposphericAerosolDatabase("v1", tmp_path)
+    with pytest.raises(OSError, match="Could not download") as error:
+        db.path()
+    assert db.url in str(error.value)
+    assert "path=" in str(error.value)
+    assert list(db._db_root.iterdir()) == []
 
 
 @pytest.mark.parametrize(

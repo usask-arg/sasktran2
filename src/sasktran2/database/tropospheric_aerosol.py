@@ -1,23 +1,31 @@
-"""Verified cache for the packaged MERRA2 aerosol catalogue."""
+"""Verified cache for the MERRA2 tropospheric aerosol catalogue.
+
+The catalogue is downloaded on first use from the SASKTRAN2 standard
+database server and checked against a pinned SHA-256 checksum.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import shutil
 import tempfile
-from importlib.resources import files
+import urllib.request
 from pathlib import Path
 
 import xarray as xr
 
 from .base import CachedDatabase
 
+_BASE_URL = "https://arg.usask.ca/sasktranfiles/sasktran2_db/v_latest/"
+
 _FILES = {
     "v1": (
         "tropospheric_aerosol_v1.nc",
-        None,
+        "6b69b5c156c975001da81db8194d7ad8a5ce768a8db3964f876f8672dc7391cb",
     )
 }
+
+_DOWNLOAD_TIMEOUT_S = 60
 
 
 def _sha256(path: Path) -> str:
@@ -26,6 +34,15 @@ def _sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _download(url: str, destination: Path):
+    """Write the body of ``url`` to ``destination``."""
+    with (
+        urllib.request.urlopen(url, timeout=_DOWNLOAD_TIMEOUT_S) as response,
+        destination.open("wb") as stream,
+    ):
+        shutil.copyfileobj(response, stream)
 
 
 class TroposphericAerosolDatabase(CachedDatabase):
@@ -40,27 +57,35 @@ class TroposphericAerosolDatabase(CachedDatabase):
             raise ValueError(msg)
         self.version = version
         self._filename, self._checksum = _FILES[version]
+        self._rel_path = (
+            Path("climatology/merra2/tropospheric_aerosol_scenarios") / version
+        )
         super().__init__(
             None if db_root is None else Path(db_root),
-            rel_path=Path("climatology/tropospheric_aerosol") / version,
+            rel_path=self._rel_path,
         )
+
+    @property
+    def url(self) -> str:
+        """Download location of this catalogue version."""
+        return f"{_BASE_URL}{self._rel_path.as_posix()}/{self._filename}"
 
     def _verify(self, path: Path):
         if self._checksum is None:
             msg = (
-                "The packaged tropospheric aerosol catalogue has not been "
-                "generated; run tools/databases/tropospheric_aerosol/build.py"
+                f"Tropospheric aerosol catalogue {self.version} has no published "
+                "checksum; pass path= to load a locally built catalogue"
             )
             raise FileNotFoundError(msg)
         if _sha256(path) != self._checksum:
             msg = (
                 f"Tropospheric aerosol catalogue checksum mismatch for {path}; "
-                "remove the damaged cache entry to restore it"
+                "remove the damaged cache entry to download it again"
             )
             raise OSError(msg)
 
     def path(self, key: str = "", **kwargs) -> Path:
-        """Return the verified catalogue, populating the cache on first use."""
+        """Return the verified catalogue, downloading it on first use."""
         if key not in ("", self._filename):
             msg = f"Catalogue contains only {self._filename}, not {key!r}"
             raise ValueError(msg)
@@ -70,22 +95,25 @@ class TroposphericAerosolDatabase(CachedDatabase):
             return destination
         if self._checksum is None:
             self._verify(destination)
-        resource = files("sasktran2").joinpath(
-            "_data", "tropospheric_aerosol", self._filename
-        )
-        temporary = None
+        self._db_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=self._db_root, suffix=".partial", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
         try:
-            with (
-                resource.open("rb") as source,
-                tempfile.NamedTemporaryFile(dir=self._db_root, delete=False) as stream,
-            ):
-                temporary = Path(stream.name)
-                shutil.copyfileobj(source, stream)
+            try:
+                _download(self.url, temporary)
+            except OSError as error:
+                msg = (
+                    "Could not download the tropospheric aerosol catalogue from "
+                    f"{self.url}: {error}. Save it manually as {destination} "
+                    "or pass path= to load a local copy"
+                )
+                raise OSError(msg) from error
             self._verify(temporary)
             temporary.replace(destination)
         finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
         return destination
 
     def load_ds(self, key: str = "", **kwargs) -> xr.Dataset:

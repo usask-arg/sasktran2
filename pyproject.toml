@@ -99,7 +99,6 @@ python-packages = ["sasktran2"]
 module-name = "sasktran2._core_rust"
 include = [
     { path = "src/sasktran2/_data/stratospheric_aerosol/*", format = ["sdist", "wheel"] },
-    { path = "src/sasktran2/_data/tropospheric_aerosol/*", format = ["sdist", "wheel"] },
     { path = "tools/databases/stratospheric_aerosol/*", format = "sdist" },
     { path = "tools/databases/tropospheric_aerosol/*", format = "sdist" },
     { path = "rust-toolchain.toml", format = "sdist" },
