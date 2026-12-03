@@ -123,7 +123,9 @@ types = {
     "black_carbon": "Black carbon",
     "organic_carbon": "Organic carbon",
 }
-fig, axes = plt.subplots(1, 5, figsize=(16, 5), sharey=True)
+fig, axes = plt.subplots(2, 3, figsize=(10, 8), sharey=True)
+axes = axes.ravel()
+axes[-1].remove()
 for ax, (aerosol_type, title) in zip(axes, types.items()):
     for loading in ["low", "typical", "elevated", "extreme"]:
         profile = aerosol.profile(
@@ -141,8 +143,9 @@ for ax, (aerosol_type, title) in zip(axes, types.items()):
     ax.set(title=f"{title}, tropics, July", xlabel="Extinction at 550 nm [m$^{-1}$]",
            ylim=(0, 18))
     ax.grid(alpha=0.2)
-axes[0].set_ylabel("Altitude above ground [km]")
-axes[-1].legend()
+for ax in axes[::3]:
+    ax.set_ylabel("Altitude above ground [km]")
+axes[0].legend(title="Loading")
 fig.tight_layout()
 ```
 
@@ -185,7 +188,12 @@ for fwhm in (0.0, 1000.0):
         smoothing_fwhm_m=fwhm,
         ground_altitude_m=0.0,
     )
-    plt.plot(smoothed.extinction_per_m, smoothed.altitude_m / 1000, label=f"{fwhm:g} m")
+    troposphere = smoothed.region == 1
+    plt.plot(
+        smoothed.extinction_per_m.where(troposphere),
+        smoothed.altitude_m / 1000,
+        label=f"{fwhm:g} m",
+    )
 plt.xlabel("Extinction at 550 nm [m$^{-1}$]")
 plt.ylabel("Altitude above ground [km]")
 plt.ylim(0, 18)
