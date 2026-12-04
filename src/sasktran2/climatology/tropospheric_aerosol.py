@@ -669,13 +669,16 @@ def _profile(
     prepared = _conservative_remap(
         source_altitudes, source_extinction, target, surface, top, top_cell_clipped=True
     )
-    tropospheric = (
-        prepared
-        if top == tropopause
-        else _conservative_remap(
+    if top == tropopause:
+        tropospheric = prepared
+    elif np.any((target >= surface) & (target <= tropopause)):
+        tropospheric = _conservative_remap(
             source_altitudes, source_extinction, target, surface, tropopause
         )
-    )
+    else:
+        # The grid lies entirely above the tropopause, so none of its levels
+        # carries tropospheric aerosol.
+        tropospheric = np.zeros_like(prepared)
     below = target < surface
     above = target > tropopause
     result = xr.Dataset(
@@ -714,7 +717,8 @@ def _profile(
                         "Part of aod below the tropopause; equal to aod when the "
                         "profile is cut at the tropopause. Equals the catalogue "
                         "tropospheric AOD when altitude_m spans the surface to "
-                        "the tropopause."
+                        "the tropopause, and zero when altitude_m has no level "
+                        "in the troposphere."
                     ),
                 },
             ),

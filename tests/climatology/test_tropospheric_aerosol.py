@@ -416,6 +416,33 @@ def test_cutting_inside_a_cell_keeps_the_catalogue_aod_below_the_tropopause(
         assert_allclose(float(cut.aod), float(uncut.tropospheric_aod), rtol=1e-12)
 
 
+def test_uncut_profile_on_a_grid_above_the_tropopause(offgrid_catalogue_path):
+    # Above the tropopause there is no troposphere to report, but the uncut
+    # profile is still defined; a cut profile there would be empty.
+    options = {"aerosol_type": _TYPE, "month": 4, "path": offgrid_catalogue_path}
+    fine = aerosol.profile(
+        "tropical_typical",
+        altitudes_m=np.arange(0.0, 20001.0, 10.0),
+        cut_at_tropopause=False,
+        **options,
+    )
+    tropopause = float(fine.tropopause_altitude_m)
+    grid = np.arange(tropopause + 1000.0, 20001.0, 500.0)
+    result = aerosol.profile(
+        "tropical_typical", altitudes_m=grid, cut_at_tropopause=False, **options
+    )
+    assert float(result.tropospheric_aod) == 0.0
+    assert not (result.region.values == 1).any()
+    inside = (fine.altitude_m.values >= grid[0]) & (fine.altitude_m.values <= grid[-1])
+    expected = np.trapezoid(
+        fine.extinction_per_m.values[inside], fine.altitude_m.values[inside]
+    )
+    assert expected > 0
+    assert_allclose(float(result.aod), expected, rtol=1e-3)
+    with pytest.raises(ValueError, match="no level between the surface"):
+        aerosol.profile("tropical_typical", altitudes_m=grid, **options)
+
+
 def test_smoothing_keeps_species_summing_to_the_total(offgrid_catalogue):
     case = _case(offgrid_catalogue)
     smooth = aerosol._smooth(case, 3000.0, 11500.0)
