@@ -27,6 +27,8 @@ _G = 0.6
 
 
 def _load_build_module():
+    # The builder needs the merra2-build optional dependencies.
+    pytest.importorskip("requests")
     spec = importlib.util.spec_from_file_location(
         "tropospheric_aerosol_build_merra2_optics", _BUILD_PATH
     )
