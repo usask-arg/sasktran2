@@ -10,7 +10,7 @@ kernelspec:
 # Add tropospheric aerosol
 
 Use `sk.climatology.tropospheric_aerosol` to add aerosol reference scenarios
-from NASA's MERRA-2 reanalysis to an atmosphere, one aerosol type at a time:
+from NASA's MERRA-2 reanalysis to an atmosphere:
 
 ```python
 import sasktran2 as sk
@@ -26,7 +26,8 @@ atmosphere["sulfate"] = aerosol.constituent(
 ```
 
 ````{important}
-Set these options on the `sk.Config` **before** creating the `sk.Atmosphere`:
+These are the recommended options for results that best agree with the MERRA-2
+optics tables:
 
 ```python
 config.num_singlescatter_moments = 751
@@ -270,15 +271,12 @@ result = engine.calculate_radiance(atmosphere)
 result.radiance
 ```
 
-The config settings at the top of the example are required. Set them before
-creating the `sk.Atmosphere`, which sizes its phase-function storage from the
-config:
+The config settings at the top of the example are recommended:
 
 - `num_singlescatter_moments = 751`: coarse dust and sea salt scatter strongly
-  forward and need hundreds of phase-function moments. The constituent keeps all
-  751 MERRA-2 table moments, and the engine must keep them too: truncating sea
-  salt to 128 moments gave radiance errors of tens of percent, or negative
-  radiance, in testing.
+  forward and need hundreds of phase-function moments. The catalogue was
+  generated with all 751 MERRA-2 table moments, and using fewer may result in
+  negative radiances.
 - `delta_m_scaling = True`: without it, sea salt gave negative nadir radiance
   in testing even with all 751 moments, and dust was up to 15% low.
 - Discrete-ordinates multiple scattering with `num_streams = 16`: with the
