@@ -27,7 +27,8 @@ atmosphere["sulfate"] = aerosol.constituent(
 
 ````{important}
 These are the recommended options for results that best agree with the MERRA-2
-optics tables:
+optics tables. Set them on the `sk.Config` **before** creating the
+`sk.Atmosphere`:
 
 ```python
 config.num_singlescatter_moments = 751
@@ -271,12 +272,14 @@ result = engine.calculate_radiance(atmosphere)
 result.radiance
 ```
 
-The config settings at the top of the example are recommended:
+The config settings at the top of the example are recommended. Set them before
+creating the `sk.Atmosphere`, which sizes its phase-function storage from the
+config:
 
 - `num_singlescatter_moments = 751`: coarse dust and sea salt scatter strongly
-  forward and need hundreds of phase-function moments. The catalogue was
-  generated with all 751 MERRA-2 table moments, and using fewer may result in
-  negative radiances.
+  forward and need hundreds of phase-function moments. The constituent keeps
+  every moment in the MERRA-2 optics tables (751; 301 for dust), and using fewer
+  may result in negative radiances.
 - `delta_m_scaling = True`: without it, sea salt gave negative nadir radiance
   in testing even with all 751 moments, and dust was up to 15% low.
 - Discrete-ordinates multiple scattering with `num_streams = 16`: with the
