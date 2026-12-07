@@ -320,10 +320,7 @@ def profile(
     between the surface and the top of the profile, never moves aerosol across
     them, and keeps the AOD there exactly at every wavelength. It acts only on
     the regular 250 m part of the catalogue grid (up to 20 km); an uncut
-    profile is left unsmoothed above that. Unlike the
-    stratospheric climatology, the catalogue is not noisy: its structure
-    (boundary-layer top, elevated dust and smoke layers) comes from MERRA2, so
-    smoothing is optional and widths above a few hundred metres blur it.
+    profile is left unsmoothed above that.
 
     ``ground_altitude_m`` moves the whole profile vertically so that the
     selected column's surface lies at that altitude, for example ``0.0`` for
@@ -772,9 +769,7 @@ class _MERRA2MixedAerosol(
         """Warn about engine settings that misrepresent forward-peaked aerosol.
 
         Coarse dust and sea salt need hundreds of phase-function moments near
-        backscatter. In testing, truncating them to 128 moments, using the
-        discrete-ordinates single-scatter source, or running multiple scatter
-        without delta-M scaling each gave radiance errors of tens of percent.
+        backscatter for best accuracy.
         """
         available = atmo.leg_coeff.a1.shape[0]
         stored = self._database.sizes["legendre"]
@@ -1057,9 +1052,7 @@ def constituent(
     With the default ``altitudes_m=None`` the profile is remapped onto the
     atmosphere's model altitudes when it is added, conserving AOD: the
     trapezoid integral over the model grid equals the catalogue AOD.
-    Plain linear interpolation onto a coarse grid would not; on a 1 km grid
-    it lost a median 24% of the AOD across the catalogue cases. Passing
-    ``altitudes_m`` fixes the grid instead, as in :func:`profile`.
+    Passing ``altitudes_m`` fixes the grid instead, as in :func:`profile`.
     ``smoothing_fwhm_m``, ``ground_altitude_m`` and ``cut_at_tropopause``
     (default ``True``: no aerosol above the tropopause) are described in
     :func:`profile`; smoothing applies to the species mixture as well, so the
@@ -1084,9 +1077,7 @@ def constituent(
     Coarse dust and sea salt are strongly forward-peaked and need hundreds of
     phase-function moments near backscatter, so ``max_legendre_moments``
     defaults to ``None``, keeping every table moment (751 for the MERRA2
-    tables). Truncating sea salt to 128 moments gave radiance errors of tens
-    of percent, or negative radiance, in testing. For accurate radiance,
-    configure the engine with:
+    tables). For accurate radiance, configure the engine with:
 
     - ``config.num_singlescatter_moments`` equal to the number of moments kept
       (751 by default);
@@ -1095,14 +1086,11 @@ def constituent(
       discrete-ordinates single-scatter source uses only
       ``config.num_streams`` moments.
 
-    With 16 streams these settings were within 0.3% of a 64-stream reference,
-    except dust in limb geometry (up to 1.2%); 32 streams gave better than 0.1%.
     A warning is raised for each of these settings that is not met.
 
     Passing ``optical_property`` overrides the MERRA2 optics: its spectral
     shape, scattering and phase function are then used, normalized to the
-    catalogue extinction at ``wavelength_nm``. That may contradict the
-    catalogue's own spectra.
+    catalogue extinction at ``wavelength_nm``.
     """
     data = load_dataset(version, path=path, db_root=db_root)
     case = _prepared_case(

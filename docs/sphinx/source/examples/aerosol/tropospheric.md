@@ -32,28 +32,26 @@ optics tables. Set them on the `sk.Config` **before** creating the
 
 ```python
 config.num_singlescatter_moments = 751
+# If using multiple scattering:
 config.delta_m_scaling = True
-config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
 config.num_streams = 16
 ```
 
-Without them the radiance can be badly wrong. See
-{ref}`_tropospheric_aerosol_radiance` for why.
+See {ref}`_tropospheric_aerosol_radiance` for details.
 ````
 
-Each constituent holds one of the five MERRA-2 aerosol types, taken from an
-actual MERRA-2 column chosen for that type's loading. Build a mixture by adding
+Each constituent holds one of the five MERRA-2 aerosol types.
+Build a mixture by adding
 one constituent per type, under different names, each at its own loading level.
 Each constituent supplies extinction from 250 nm to 40 µm, with
 single-scattering albedo and phase function from the type's MERRA-2 species and
-relative humidity. It supports scalar calculations only (`num_stokes = 1`).
+relative humidity. Currently, it supports scalar calculations only (`num_stokes = 1`).
 
 `constituent()` returns an object to add to an `sk.Atmosphere`. To inspect a
 scenario first, `profile()` returns an xarray Dataset with `extinction_per_m`,
 `aod`, `tropospheric_aod` and the case's metadata.
 
-You can add these constituents alongside your chosen gases and Rayleigh
-scattering. To also include stratospheric aerosol, add
+To also include stratospheric aerosol, add
 {ref}`stratospheric aerosol <_example_stratospheric_aerosol>` created with
 `lower_extension="zero"`. Its default taper extends stratospheric aerosol down
 into the troposphere. The tropospheric cases already include that aerosol, so
@@ -82,11 +80,8 @@ April, July and October):
 | Tropics, 20°S–20°N | `tropical` | `low`, `typical`, `elevated`, `extreme` |
 | Northern midlatitudes, 35–55°N | `nh_midlat` | `low`, `typical`, `elevated`, `extreme` |
 
-There are no scenarios for 20–35° or poleward of 55°. Other months raise an
-error; use the nearest available month.
-
-Start with `typical`, then use the other levels to explore the effect of aerosol
-loading. Each type has its own levels, from area-weighted percentiles of that
+The loading levels are determined individually for each type
+from area-weighted percentiles of that
 type's monthly tropospheric aerosol optical depth (AOD) at 550 nm within each
 latitude band. `typical` is a column near the median for that type, band and
 month; `extreme` is near the top 1%:
@@ -103,11 +98,6 @@ are closest to the window's median, so each case is typical rather than an
 outlier. For dust and sea salt the mix is the size bins; for black and organic
 carbon it is the hydrophilic share. Sulfate has one species, so only its shape
 counts.
-
-Because each type is selected separately, the dust `extreme` column in a band is
-usually a different MERRA-2 column from the sulfate `extreme` one. Adding
-several types combines aerosol from different places and times, each typical for
-its own loading level.
 
 You can list the scenarios and their selected columns in Python.
 `selection_aod_550nm` is the 550 nm AOD of that type in the selected column, and
@@ -176,17 +166,11 @@ fig.tight_layout()
 The catalogue stores the whole MERRA-2 column, from the surface to 84 km,
 including aerosol above the tropopause. Its grid is 250 m apart up to 20 km and
 coarser above. By default (`cut_at_tropopause=True`) profiles stop at the
-tropopause. Extinction is zero below the surface and above the tropopause. The
+tropopause, with zero extinction below the surface and above the tropopause. The
 `region` variable flags those levels as -1 and 0 and marks the troposphere with
-1; the plot uses it to leave out the zero levels. Profile altitudes are
-geometric heights above the WGS84 ellipsoid, converted from MERRA-2
-geopotential heights with the EGM2008 geoid.
+1; the plot uses it to leave out the zero levels.
 
-Pass `altitudes_m` to remap the profile to your own grid. The remap conserves
-optical depth, so `tropospheric_aod` is the same on any grid that spans the
-troposphere. This matters on coarse grids: plain linear interpolation onto a
-1 km grid lost a median 24% of the optical depth across the catalogue cases,
-mostly from the lowest few hundred meters.
+Pass `altitudes_m` to remap the profile to your own grid.
 
 ## Adjust smoothing and ground altitude
 
@@ -196,14 +180,11 @@ The defaults keep the MERRA-2 column as it is:
 | --- | --- | --- |
 | `ground_altitude_m` | `None` | Keeps the column's real terrain height, which can be several hundred meters. Set it to move the whole profile so its surface lies at that altitude, for example `0.0` when the model's ground is at 0 m. |
 | `smoothing_fwhm_m` | `0.0` | Applies a Gaussian of this full width at half maximum between the surface and the top of the profile, preserving optical depth at every wavelength. It acts on the 250 m part of the grid (up to 20 km); an uncut profile is not smoothed above that. |
-| `cut_at_tropopause` | `True` | Stops the profile at the tropopause. Set `False` to keep the whole MERRA-2 column; `aod` is then the whole profile's optical depth and `tropospheric_aod` the part below the tropopause. The aerosol above the tropopause overlaps the stratospheric constituent (mostly sulfate), so don't add both without removing the overlap. |
+| `cut_at_tropopause` | `True` | Stops the profile at the tropopause. Set `False` to keep the whole MERRA-2 column; `aod` is then the whole profile's optical depth and `tropospheric_aod` the part below the tropopause. |
 | `altitudes_m` | `None` | Remaps the constituent onto the atmosphere's model altitudes when it is added. Pass a grid to choose it yourself, for example to edit `extinction_per_m` before the calculation. |
 
-Smoothing is off by default. The stratospheric scenarios are smoothed because
-satellite observations are noisy, but the structure here (boundary-layer top,
-elevated dust and smoke layers) is real model structure, and widths above a few
-hundred meters blur it. The same options work with `profile()`, so you can plot
-a customized profile first:
+Smoothing is disabled by default, but can be applied as for the stratospheric
+aerosol scenarios:
 
 ```{code-cell}
 for fwhm in (0.0, 1000.0):
@@ -280,25 +261,16 @@ config:
   forward and need hundreds of phase-function moments. The constituent keeps
   every moment in the MERRA-2 optics tables (751; 301 for dust), and using fewer
   may result in negative radiances.
-- `delta_m_scaling = True`: without it, sea salt gave negative nadir radiance
-  in testing even with all 751 moments, and dust was up to 15% low.
-- Discrete-ordinates multiple scattering with `num_streams = 16`: with the
-  settings above, this was within 0.3% of a 64-stream reference, except dust in
-  limb geometry (up to 1.2%). Use `num_streams = 32` for better than 0.1%.
-  With fewer streams, errors reached 5% at 8 streams and tens of percent at 2
-  or 4.
-- Keep the default exact single-scatter source; the discrete-ordinates
-  single-scatter source uses only `num_streams` moments.
-
-The constituent warns when the engine settings would misrepresent the aerosol.
+- If you use discrete-ordinates multiple scattering, set
+  `delta_m_scaling = True` and use at least `num_streams = 16`. The coarse dust
+  and sea salt in particular need more streams. Use
+  `num_streams = 32` for better accuracy.
 
 The first use downloads the catalogue (6 MB) and the optics table for each
-aerosol type you add (79 MB each; 199 MB for sea salt). They're cached in the
-SASKTRAN2 database folder and checked against pinned checksums. Pass
+aerosol type you add (79 MB each; 199 MB for sea salt). Pass
 `optics_root` to use local copies of the tables instead. Passing
 `optical_property` replaces the MERRA-2 optics with your own, normalized to the
-catalogue extinction at `wavelength_nm`; its spectral shape may then disagree
-with the catalogue's.
+catalogue extinction at `wavelength_nm`.
 
 ## Rebuild the catalogue
 
