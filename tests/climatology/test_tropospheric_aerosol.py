@@ -14,6 +14,7 @@ from merra2_optics_tables import write_optics_tables as _write_optics_tables
 from numpy.testing import assert_allclose, assert_array_equal
 from sasktran2.climatology import tropospheric_aerosol as aerosol
 from sasktran2.database import tropospheric_aerosol as database
+from sasktran2.database import web
 from sasktran2.optical.base import OpticalProperty, OpticalQuantities
 
 _SPECIES = sk.database.MERRA2_AEROSOL_SPECIES
@@ -719,7 +720,9 @@ def test_verified_catalogue_is_hashed_once_until_it_changes(
 
 
 def test_catalogue_url_mirrors_the_cache_layout(tmp_path):
-    assert database.TroposphericAerosolDatabase("v1", tmp_path).url == (
+    db = database.TroposphericAerosolDatabase("v1", tmp_path)
+    assert isinstance(db, sk.database.StandardDatabase)
+    assert db.url == (
         "https://arg.usask.ca/sasktranfiles/sasktran2_db/v_latest/"
         "merra2/tropospheric_aerosol_scenarios/v1/"
         "tropospheric_aerosol_v1.nc"
@@ -733,11 +736,11 @@ def test_catalogue_is_downloaded_once_and_verified(catalogue, tmp_path, monkeypa
     monkeypatch.setattr(database, "_FILES", {"v1": (source.name, checksum)})
     requested = []
 
-    def fake_download(url, destination):
+    def fake_urlretrieve(url, filename):
         requested.append(url)
-        destination.write_bytes(source.read_bytes())
+        Path(filename).write_bytes(source.read_bytes())
 
-    monkeypatch.setattr(database, "_download", fake_download)
+    monkeypatch.setattr(web.urllib.request, "urlretrieve", fake_urlretrieve)
     cache_root = tmp_path / "cache"
     data = aerosol.load_dataset(db_root=cache_root)
     assert data.attrs["source_mode"] == "verified_cache"
@@ -749,25 +752,24 @@ def test_catalogue_is_downloaded_once_and_verified(catalogue, tmp_path, monkeypa
     assert len(requested) == 1
 
 
-def test_corrupt_download_is_not_cached(tmp_path, monkeypatch):
+def test_corrupt_download_is_rejected(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "_FILES", {"v1": ("catalogue.nc", "0" * 64)})
     monkeypatch.setattr(
-        database, "_download", lambda _url, destination: destination.write_bytes(b"x")
+        web.urllib.request,
+        "urlretrieve",
+        lambda _url, filename: Path(filename).write_bytes(b"x"),
     )
     db = database.TroposphericAerosolDatabase("v1", tmp_path)
-    with pytest.raises(OSError, match="checksum mismatch"):
+    with pytest.raises(OSError, match="remove the damaged cache entry"):
         db.path()
-    assert list(db._db_root.iterdir()) == []
 
 
-def test_failed_download_names_the_url_and_leaves_no_partial_file(
-    tmp_path, monkeypatch
-):
-    def offline(_url, _destination):
+def test_failed_download_names_the_url(tmp_path, monkeypatch):
+    def offline(_url, **_kwargs):
         msg = "network is unreachable"
         raise OSError(msg)
 
-    monkeypatch.setattr(database, "_download", offline)
+    monkeypatch.setattr(web.urllib.request, "urlretrieve", offline)
     db = database.TroposphericAerosolDatabase("v1", tmp_path)
     with pytest.raises(OSError, match="Could not download") as error:
         db.path()

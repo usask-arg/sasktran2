@@ -6,17 +6,12 @@ database server and checked against a pinned SHA-256 checksum.
 
 from __future__ import annotations
 
-import hashlib
-import shutil
-import tempfile
-import urllib.request
 from pathlib import Path
 
 import xarray as xr
 
-from .base import CachedDatabase
-
-_BASE_URL = "https://arg.usask.ca/sasktranfiles/sasktran2_db/v_latest/"
+from .base import CachedDatabase, _sha256
+from .web import StandardDatabase, WebDatabase
 
 _FILES = {
     "v1": (
@@ -25,28 +20,13 @@ _FILES = {
     )
 }
 
-_DOWNLOAD_TIMEOUT_S = 60
 
+class TroposphericAerosolDatabase(StandardDatabase):
+    """Cache the compact MERRA2-derived aerosol reference catalogue.
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _download(url: str, destination: Path):
-    """Write the body of ``url`` to ``destination``."""
-    with (
-        urllib.request.urlopen(url, timeout=_DOWNLOAD_TIMEOUT_S) as response,
-        destination.open("wb") as stream,
-    ):
-        shutil.copyfileobj(response, stream)
-
-
-class TroposphericAerosolDatabase(CachedDatabase):
-    """Cache the compact MERRA2-derived aerosol reference catalogue."""
+    The catalogue is served from the standard database, but unlike other
+    standard database files it is checked against a pinned checksum.
+    """
 
     def __init__(self, version: str = "v1", db_root: str | Path | None = None):
         if version not in _FILES:
@@ -58,7 +38,11 @@ class TroposphericAerosolDatabase(CachedDatabase):
         self.version = version
         self._filename, self._checksum = _FILES[version]
         self._rel_path = Path("merra2/tropospheric_aerosol_scenarios") / version
-        super().__init__(
+        # StandardDatabase.__init__ sets only the server URL, so set up the
+        # local cache folder separately.
+        StandardDatabase.__init__(self)
+        CachedDatabase.__init__(
+            self,
             None if db_root is None else Path(db_root),
             rel_path=self._rel_path,
         )
@@ -66,7 +50,7 @@ class TroposphericAerosolDatabase(CachedDatabase):
     @property
     def url(self) -> str:
         """Download location of this catalogue version."""
-        return f"{_BASE_URL}{self._rel_path.as_posix()}/{self._filename}"
+        return f"{self._url}{self._rel_path.as_posix()}/{self._filename}"
 
     def _verify(self, path: Path):
         if self._checksum is None:
@@ -88,30 +72,20 @@ class TroposphericAerosolDatabase(CachedDatabase):
             msg = f"Catalogue contains only {self._filename}, not {key!r}"
             raise ValueError(msg)
         destination = self._db_root / self._filename
-        if destination.exists():
-            self._verify(destination)
-            return destination
         if self._checksum is None:
             self._verify(destination)
-        self._db_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            dir=self._db_root, suffix=".partial", delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-        try:
-            try:
-                _download(self.url, temporary)
-            except OSError as error:
-                msg = (
-                    "Could not download the tropospheric aerosol catalogue from "
-                    f"{self.url}: {error}. Save it manually as {destination} "
-                    "or pass path= to load a local copy"
-                )
-                raise OSError(msg) from error
-            self._verify(temporary)
-            temporary.replace(destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        # Download through the same code as StandardDatabase.path, but into
+        # this database's cache folder so that db_root is honoured.
+        web = WebDatabase(self.url, db_root=self._db_root)
+        web.load()
+        if not destination.exists():
+            msg = (
+                "Could not download the tropospheric aerosol catalogue from "
+                f"{self.url}. Save it manually as {destination} or pass path= "
+                "to load a local copy"
+            )
+            raise FileNotFoundError(msg)
+        self._verify(destination)
         return destination
 
     def load_ds(self, key: str = "", **kwargs) -> xr.Dataset:

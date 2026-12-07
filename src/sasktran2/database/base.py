@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import abc
+import hashlib
 from pathlib import Path
 
 import xarray as xr
 
 from sasktran2 import appconfig
+
+
+def _sha256(path: Path) -> str:
+    """Return the hex SHA-256 digest of the file at ``path``."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 class AbstractDatabase(abc.ABC):

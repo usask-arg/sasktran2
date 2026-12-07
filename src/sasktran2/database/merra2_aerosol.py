@@ -12,7 +12,7 @@ from sasktran2.atmosphere import Atmosphere
 from sasktran2.optical.base import OpticalQuantities
 from sasktran2.optical.database import OpticalDatabaseGenericScattererRust
 
-from .base import CachedDatabase
+from .base import CachedDatabase, _sha256
 from .web import StandardDatabase
 
 # MERRA2 species -> (optics table, radius bin); must match the catalogue
@@ -49,8 +49,10 @@ MERRA2_AEROSOL_TYPE_NAMES = {
 _STANDARD_DATABASE_PREFIX = "merra2/aerosol_optics/"
 
 # SHA-256 of the unmodified MERRA2 tables hosted under
-# sasktran2_db/v_latest/merra2/aerosol_optics/ on arg.usask.ca. These are the
-# tables the v1 tropospheric aerosol catalogue was built with (its build report
+# sasktran2_db/v_latest/merra2/aerosol_optics/ on arg.usask.ca, and originally
+# obtained from
+# https://portal.nccs.nasa.gov/datashare/iesa/aerosol/AerosolOptics/MERRA-2-Versions/v0.0.0/
+# These are the tables the v1 tropospheric aerosol catalogue was built with (its build report
 # records the same checksums). A table whose checksum is None can't be
 # downloaded and must be supplied locally through ``optics_root``.
 _OPTICS_SHA256: dict[str, str | None] = {
@@ -61,7 +63,7 @@ _OPTICS_SHA256: dict[str, str | None] = {
     "optics_SU.v1_3.nc": "d41c16bf8703d8c2b841cccc2da5d0f65141034a5b0cb8f831337c24061c96f8",
 }
 
-# The tables store wavelength as float32 metres (e.g. 39999.999 nm for 40 um).
+# The tables store wavelength as float32 metres.
 # Round to the catalogue builder's 0.01 nm grid so catalogue wavelengths fall
 # on table wavelengths; must match _WAVELENGTH_DECIMALS_NM in the builder.
 _WAVELENGTH_DECIMALS_NM = 2
@@ -72,14 +74,6 @@ _CACHE_FORMAT = 3
 # Order of the scattering matrix elements along the MERRA2 ``nPol`` dimension
 _P11 = 0
 _GREEK_ZERO = ("lm_a2", "lm_a3", "lm_a4", "lm_b1", "lm_b2")
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def merra2_optics_table(filename: str, optics_root: str | Path | None = None) -> Path:

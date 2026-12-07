@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import shutil
 import tempfile
 from importlib.resources import files
@@ -10,7 +9,7 @@ from pathlib import Path
 
 import xarray as xr
 
-from .base import CachedDatabase
+from .base import CachedDatabase, _sha256
 
 _FILES = {
     "v1": (
@@ -18,14 +17,6 @@ _FILES = {
         "3c949e2eeaff85318de9dc197cf3bf717d87a1f2bf748a7667cc633a55e6557f",
     )
 }
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 class StratosphericAerosolDatabase(CachedDatabase):
