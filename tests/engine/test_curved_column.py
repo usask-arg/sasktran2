@@ -5,13 +5,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import sasktran2 as sk
 
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[2] / "tools" / "curved_column")
-)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "curved_column"))
 
+import curved_column as cc
 import scenes
 
 
@@ -25,13 +25,20 @@ def _config(num_stokes=1, delta_m_scaling=False):
     return config
 
 
-def _radiance(config, geometry_type=sk.GeometryType.Spherical, derivatives=False):
+def _radiance(
+    config,
+    geometry_type=sk.GeometryType.Spherical,
+    derivatives=False,
+    flux_observer=False,
+):
     geometry = scenes.geometry(0.5, geometry_type)
     viewing = sk.ViewingGeometry()
     # A ground-viewing ray is valid in every geometry type.  A limb ray is
     # rejected in plane-parallel geometry whatever the source, which would
     # let test_rejects_plane_parallel_geometry pass for the wrong reason.
     viewing.add_ray(sk.GroundViewingSolar(0.5, 0.0, 0.8, 200000))
+    if flux_observer:
+        viewing.add_flux_observer(sk.FluxObserverSolar(0.5, 10000.0))
     atmosphere = sk.Atmosphere(
         geometry, config, numwavel=1, calculate_derivatives=derivatives
     )
@@ -66,3 +73,82 @@ def test_rejects_delta_m_scaling():
 def test_rejects_plane_parallel_geometry():
     with pytest.raises(RuntimeError):
         _radiance(_config(), geometry_type=sk.GeometryType.PlaneParallel)
+
+
+def _reference_limb_ms(optics_w, sza_deg, relaz_deg, num_columns=9):
+    """Multiple-scatter limb radiance from the Python reference solver."""
+    col = scenes.column(optics_w)
+    solver = cc.CurvedColumnSolver(col, n_core=16)
+    geometries = [scenes.limb_geometry(sza_deg, relaz_deg, t) for t in scenes.TAN]
+    grid = scenes.sza_grid_for(geometries, num_columns)
+    solutions = [solver.solve(c) for c in grid]
+    return np.array(
+        [scenes.los_ms_radiance(col, solutions, grid, *g) for g in geometries]
+    )
+
+
+def _engine_limb_ms(optics, sza_deg, relaz_deg, num_sza, num_threads=1):
+    c0 = np.cos(np.radians(sza_deg))
+    rays = scenes.limb_rays(sza_deg, relaz_deg)
+    single, _ = scenes.run_engine(optics, c0, rays, "none", num_threads=num_threads)
+    total, _ = scenes.run_engine(
+        optics, c0, rays, "cc", num_sza=num_sza, num_threads=num_threads
+    )
+    return total - single
+
+
+@pytest.mark.parametrize("relaz_deg", [0.0, 90.0, 180.0])
+def test_rayleigh_limb_matches_reference_solver(relaz_deg):
+    optics = scenes.rayleigh_optics([450.0])
+    engine = _engine_limb_ms(optics, 60.0, relaz_deg, num_sza=9)[0]
+    reference = _reference_limb_ms(optics[0], 60.0, relaz_deg)
+    np.testing.assert_allclose(engine, reference, rtol=5e-3)
+
+
+@pytest.mark.parametrize("relaz_deg", [0.0, 180.0])
+def test_aerosol_limb_matches_reference_solver(relaz_deg):
+    # A forward-peaked phase function makes azimuth 0 and 180 very different,
+    # so this fails by several percent if the azimuth convention is wrong.
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]))
+    engine = _engine_limb_ms(optics, 60.0, relaz_deg, num_sza=9)[0]
+    reference = _reference_limb_ms(optics[0], 60.0, relaz_deg)
+    np.testing.assert_allclose(engine, reference, rtol=5e-3)
+
+
+def test_ground_viewing_matches_high_resolution_successive_orders():
+    # Exercises end_of_ray_source: the diffuse surface radiance is a large
+    # part of the multiple-scatter signal for a nadir view over albedo 0.3.
+    optics = scenes.rayleigh_optics([450.0])
+    c0 = 0.5
+    rays = [sk.GroundViewingSolar(c0, 0.0, 0.8, 200000)]
+    single, _ = scenes.run_engine(optics, c0, rays, "none")
+    reference, _ = scenes.run_engine(
+        optics, c0, rays, "so", num_sza=1, num_directions=590
+    )
+    total, _ = scenes.run_engine(optics, c0, rays, "cc", num_sza=1, num_threads=1)
+    ms_reference = reference - single
+    # Measured with the reference solver: -0.12 % against 1202 directions,
+    # while discrete ordinates is off by 1.4 % on this ray.
+    np.testing.assert_allclose(total - single, ms_reference, rtol=5e-3)
+
+
+def test_result_is_independent_of_thread_count():
+    optics = scenes.rayleigh_optics([350.0, 450.0, 600.0])
+    one = _engine_limb_ms(optics, 60.0, 90.0, num_sza=5, num_threads=1)
+    many = _engine_limb_ms(optics, 60.0, 90.0, num_sza=5, num_threads=3)
+    np.testing.assert_allclose(one, many, rtol=1e-12)
+
+
+def test_rejects_derivatives():
+    with pytest.raises(NotImplementedError, match="calculate_derivatives"):
+        _radiance(_config(), derivatives=True)
+
+
+def test_rejects_flux_observers(capfd):
+    # The source computes no flux, so a flux request would otherwise return
+    # fluxes without multiple scattering.  Engine construction fails with a
+    # generic RuntimeError and the C++ reason is only logged.
+    with pytest.raises(RuntimeError, match="Failed to create Engine"):
+        _radiance(_config(), flux_observer=True)
+    captured = capfd.readouterr()
+    assert "does not support flux observers" in captured.out + captured.err

@@ -227,6 +227,17 @@ class Engine:
         elif not isinstance(derivatives, bool | np.bool_):
             msg = "derivatives must be a boolean or None"
             raise TypeError(msg)
+        if (
+            derivatives
+            and self._config.multiple_scatter_source
+            == sk.MultipleScatterSource.CurvedColumn
+        ):
+            msg = (
+                "MultipleScatterSource.CurvedColumn does not support "
+                "derivatives; construct the Atmosphere with "
+                "calculate_derivatives=False or pass derivatives=False"
+            )
+            raise NotImplementedError(msg)
         result, _ = self._calculate_radiance(
             atmosphere, include_derivatives=bool(derivatives)
         )

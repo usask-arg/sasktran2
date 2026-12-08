@@ -63,6 +63,7 @@ add_library(
   successive_orders/source.cpp
   curved_column/ray_set.cpp
   curved_column/column_operator.cpp
+  curved_column/source.cpp
   derivative_mapping/derivative_mapping.cpp
   sktran_disco/sktran_do.cpp
   sktran_disco/sktran_do_geometrylayerarray.cpp
