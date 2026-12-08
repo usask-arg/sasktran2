@@ -288,8 +288,11 @@ class Config:
             (moments whose coefficient is zero at a level, for example where
             there is no aerosol, cost nothing). Measured for a forward-peaked
             aerosol on limb rays: ``num_streams`` = 8 is within 0.03 % of the
-            multiple-scatter signal of using all 16 or 32 moments, at a
-            quarter of the cost or less; 16 matches 32 moments.
+            multiple-scatter signal of using all 16 or 32 moments, at about a
+            quarter (16) or a fourteenth (32) of the cost; 16 matches 32
+            moments. The default of 16 therefore caps runs with more than 16
+            moments; set ``num_streams`` to the number of moments for no cap
+            (it must still be even, and at most 40 in builds without Rust).
 
             Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
             ``delta_m_scaling``, a non-Lambertian or spatially varying surface,
@@ -334,8 +337,11 @@ class Config:
             (moments whose coefficient is zero at a level, for example where
             there is no aerosol, cost nothing). Measured for a forward-peaked
             aerosol on limb rays: ``num_streams`` = 8 is within 0.03 % of the
-            multiple-scatter signal of using all 16 or 32 moments, at a
-            quarter of the cost or less; 16 matches 32 moments.
+            multiple-scatter signal of using all 16 or 32 moments, at about a
+            quarter (16) or a fourteenth (32) of the cost; 16 matches 32
+            moments. The default of 16 therefore caps runs with more than 16
+            moments; set ``num_streams`` to the number of moments for no cap
+            (it must still be even, and at most 40 in builds without Rust).
 
             Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
             ``delta_m_scaling``, a non-Lambertian or spatially varying surface,
@@ -687,7 +693,8 @@ class Config:
         be an even number. Default to 16.
 
         For ``MultipleScatterSource.CurvedColumn`` it is instead the number of Legendre orders
-        that scatter the diffuse field more than once; see ``multiple_scatter_source``.
+        that scatter the diffuse field more than once, so the default caps runs with more than 16
+        moments; see ``multiple_scatter_source``.
         """
         return self._config.num_streams
 

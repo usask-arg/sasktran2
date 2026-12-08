@@ -1,6 +1,6 @@
 # Curved-Column Multiple Scattering for 1D Spherical Atmospheres — Theory and Design
 
-Date: 2026-12-08. Status: theory derived, Python reference solver verified, stage 1 C++ source implemented and measured (section 6).
+Date: 2026-12-08. Status: theory derived, Python reference solver verified, stage 1 C++ source implemented and measured (section 6), then sped up by pruning and capping the moments that scatter (section 6.1).
 Companion plan: `docs/plans/2026-12-08-curved-column-source.md`.
 Reference code: `tools/curved_column/` (see section 10).
 
@@ -54,12 +54,13 @@ error on the same quantity (section 5.4), so the curved-column solver with about
 configuration, not only than discrete ordinates.
 
 **What is not known yet.** Stage 1 C++ exists and its cost is measured
-(section 6); the cost of the two-level iteration is still an estimate. Polarisation, BRDF
-surfaces, derivatives, refraction of the internal rays, and SZA beyond about
-85° are untested. For phase functions with many Legendre moments the dense
-solve used by the reference is too slow for production and the proposed
-iterative replacement has only been characterised by its spectral radius, not
-run (section 4.6).
+(sections 6 and 6.1). Polarisation, BRDF surfaces, derivatives, refraction of
+the internal rays, and SZA beyond about 85° are untested. Phase functions with
+many Legendre moments are handled by capping the orders that scatter more than
+once (`num_streams`): a cap of 8 is within 0.03 % of the multiple-scatter
+signal of no cap for a forward-peaked aerosol with 16 or 32 moments (section
+6.1). The two-level iteration of section 4.6 is not implemented; it is no
+longer needed for these cases.
 
 ---
 
@@ -383,6 +384,21 @@ K = [ A G D     A GB ]          u = [ ψ ]          u₁ = [ A I₁ ]
 applies the inverse to every SZA column's `u₁`. Node radiances, if wanted, are
 `I = I₁ + G D ψ + GB b`.
 
+**Active and inactive moments (C++ only).** A moment whose `D` entry is zero
+(`|ω_j β_{l,j}| ≤ 1e-12`: no aerosol at that level, `β_1 = 0` for Rayleigh, a
+non-scattering level) or whose order is at or above the cap `num_streams` is
+*inactive*: it is not a source, so its column of `K` is zero. With `a` the active
+and `b` the inactive unknowns (the surface unknown is always active),
+
+```
+(I − K_aa) u_a = u₁_a,        u_b = u₁_b + K_ba u_a.
+```
+
+Only `I − K_aa` is factorised. For zero `D` entries this is exact; for the cap
+it is the approximation that orders at or above the cap scatter only once more,
+towards the observer, through `u_b` (they still enter `u₁`). `u_b` is always
+returned, because derivatives need it (section 6.1).
+
 ### 4.6 Solving: dense now, two-level iteration later
 
 The dense solve is exact and is what has been verified. Its cost is set by the
@@ -398,7 +414,11 @@ a few milliseconds, nearly independent of the number of SZA columns. For
 `L = 16` it is about 0.6e9 + 1.8e9 flops: fine as a reference, too slow for
 production. Measured (66 levels, one thread, section 6): for `L = 3` about 6 ms
 per build plus 0.3 ms per added SZA column; for `L = 16` about 300 ms per build
-plus 4.5 ms per column.
+plus 4.5 ms per column. After the changes of section 6.1: about 2.7 ms per build
+for `L = 3`, 163 ms for `L = 16` with every moment active, and much less when
+moments are inactive or capped. With inactive moments, replace `N (L − m)` in
+the LU estimate by the number of active unknowns of mode `m`, and one factor
+`N (L − m)` in the assembly estimate likewise.
 
 **The effective `L` must be detected per wavelength.** The engine stores
 `num_singlescatter_moments` orders (16 by default) even for pure Rayleigh; use
@@ -621,7 +641,8 @@ they agree with it:
 
 - `ColumnOperator` alone (scratch -O3 build): build 6.1 ms and 0.28 ms per SZA
   column solve for N=66, L=3; build 303 ms and 4.5 ms per solve for N=66,
-  L=16 (LU about 150 ms, peak RSS 76 MB); N=101, L=16 about 1.0 s per build and
+  L=16 (LU about 150 ms, peak RSS 76 MB; the LU figure is wrong, see section
+  6.1: the LU takes about 77 ms of the build); N=101, L=16 about 1.0 s per build and
   about 122 MB of LU storage per thread. The per-column solve is not negligible
   for Rayleigh (9 columns add about 40 % to the build) because `solve`
   multiplies the dense node response by the weights and re-evaluates `pbar` per
@@ -639,6 +660,127 @@ they agree with it:
 The two-level iteration estimate has not been measured (it is not implemented):
 about 6e7 flops for 16 moments and 5 columns, 20-40 ms.
 **That figure is an estimate.**
+
+### 6.1 Speed-ups after stage 1
+
+**Where the stage 1 time went.** Scratch timing harness linked against the C++
+test build (OpenBLAS, one thread; 66 levels, 16 core rays, 6468 nodes;
+g = 0.7 moments). Each part was measured by removing it and timing the rest:
+
+| Part of `build()` | L = 3 | L = 16 |
+|---|---|---|
+| Rank-1 updates of `K`, one per node | 4.7 ms | 195 ms |
+| LU (Eigen `PartialPivLU`) | 0.3 ms | 81 ms |
+| Sweep: sub-step Legendre recurrences and attenuation | 1.1 ms | 27 ms |
+| Whole build | 6.2 ms | 295 ms |
+
+The LU of the 16 mode matrices alone takes 73-77 ms in Eigen, 75 ms in
+OpenBLAS `dgetrf` and 25 ms in Apple Accelerate `dgetrf` (one thread; the
+earlier "LU about 150 ms" in section 6 was wrong).
+
+**Changes, in order.**
+
+1. Each node's scaled response is stored by level, and each level's rows of
+   `K` are one matrix product (node `pbar` rows times node responses) instead
+   of one rank-1 update per node. `pbar` at the nodes depends on the geometry
+   only and is tabulated once. `solve()` takes all SZA columns and
+   back-substitutes them together. The responses are gathered a block of
+   consecutive sweep visits at a time, at most 16 MiB per block
+   (`set_assembly_bytes`), so the scratch memory does not grow with the grid;
+   build time was the same for blocks of 1 to 64 MiB at 66 levels. The
+   isotropic response `H` of the first-order forcing is its own path integral
+   in the sweep, so it does not depend on which moments are sources.
+2. Inactive moments (section 4.5): zero `ω β` entries are not columns of `K`,
+   only `I − K_aa` is factorised, and the sweep carries only the active
+   moments, evaluating the Legendre recurrence (precomputed coefficients) only
+   up to the highest active order of the layer.
+3. `num_streams` caps the orders that are sources (section 4.5).
+
+Operator only, same harness, build time (ms), and the solve of 5 SZA columns:
+
+| Case | Stage 1 | After 1 | After 2 |
+|---|---|---|---|
+| Rayleigh, L = 3 (`β_1 = 0`) | 6.1 | 3.6 | 2.7 |
+| L = 16, aerosol at every level | 288 | 172 | 163 |
+| L = 16, aerosol on the lowest 20 levels, Rayleigh above | 285 | 168 | 28 |
+| L = 16, aerosol on the lowest 10 levels | not measured | not measured | 14 |
+| Solve, 5 columns, L = 3 / L = 16 | 1.3 / 20 | 0.6 / 7.9 | 0.6 / 7.2 |
+
+Results agree with stage 1 to rounding (the C++ and Python tests are
+unchanged and pass).
+
+**Memory** (same harness, peak RSS of the process, one thread, 16 moments, 201
+levels, 46833 nodes): with aerosol on the lowest 20 levels, 260 MB after the
+build and 340 MB after solving 5 columns; with aerosol at every level, 763 MB
+and 792 MB. The second is mostly the LU factors of the 16 modes, `N² Σ (L−m)²`
+doubles, about 480 MB. Before the block assembly (change 1 as first committed)
+the node-response buffer alone was nodes × (`N L + 1`) doubles, 1.2 GB at this
+size.
+
+Engine (`benchmark_engine.py`, same machine and settings as the tables in
+section 6, default `num_streams` = 16, i.e. no cap for these scenes). The
+errors are unchanged:
+
+| Source | Rayleigh, ms / wavelength | 16-moment aerosol, ms / wavelength |
+|---|---|---|
+| Discrete ordinates, `num_sza=5` | 10.31 | 38.72 |
+| Successive orders, default, `num_sza=5` | 78.29 | 105.38 |
+| Curved column, `num_sza=1` | 2.93 (was 6.23) | 146.55 (was 300.44) |
+| Curved column, `num_sza=5` | 3.28 (was 7.30) | 152.06 (was 320.16) |
+| Curved column, `num_sza=9` | 3.84 (was 8.36) | 151.26 (was 337.65) |
+
+The aerosol of `scenes.add_aerosol` has Gaussian and exponential tails, so it
+is present at almost every level and pruning saves little there; it pays off
+for aerosol confined to some levels (the operator table above).
+
+**The cap** (`gate_cap.py`; limb rays, SZA 60, 4 wavelengths 450-750 nm, 5
+SZA columns, one thread, dev build with Accelerate). Difference of capped from
+uncapped multiple-scatter radiance, largest over the limb rays at relative
+azimuth 0 and 90, in percent of the multiple-scatter signal:
+
+| Cap | 16 moments: ms / wavelength | difference from no cap | 32 moments: ms / wavelength | difference from no cap |
+|---|---|---|---|---|
+| 2 | 9 | 3.0 | | |
+| 4 | 15 | 0.46 | 34-35 | 0.46 |
+| 6 | 24 | 0.086 | | |
+| 8 | 38-41 | 0.028 | 73-74 | 0.027 |
+| 12 | 85-87 | 0.001 | 139-140 | 0.001 |
+| 16 | 152-157 | 0 | 213-225 | < 0.001 |
+| 24 | | | 513-515 | < 0.001 |
+| 32 | | | 1015-1030 | 0 |
+
+Against successive orders with 590 directions the error is 0.86-0.87 % (azimuth
+0) and 0.63 % (azimuth 90) for every cap of 8 or more, i.e. set by the
+independent-column approximation and the reference, not by the cap. A cap of
+8 brings the 16-moment aerosol to the cost of discrete ordinates at 5 SZA (38-41
+against 38.7 ms) at 0.87 % instead of 22 % error. The capped cost still grows
+with the stored moments, because every moment keeps its row (`u_b`) and its
+first-order forcing.
+
+**Not done.** LAPACK `dgetrf` would cut the LU about three times with Apple
+Accelerate and not at all with OpenBLAS (the release wheels), and the LU is a
+small part of the build once moments are capped, so the factorisation stays in
+Eigen. The capped cost could be reduced further by dropping the `u_b` rows of
+orders that no observer needs; that would make the last scattering truncated
+too.
+
+**Derivatives (stage 4).** Each change was checked against what a tangent
+(JVP) or adjoint (VJP) solve needs:
+
+- The factorisation of `I − K_aa` serves the tangent system (`solve`) and the
+  adjoint system (`transpose().solve()` in Eigen, or `dgetrs` with `'T'`).
+  Batching SZA columns applies unchanged to tangent and adjoint right-hand
+  sides.
+- `u_b` is returned for every inactive moment, so the derivative with respect
+  to a coefficient that is zero (aerosol switched on at a level where there is
+  none) has the moment it multiplies. Its column of `A G` is not assembled; an
+  adjoint sweep (the transpose of the node response) gives `λᵀ A G` for every
+  entry at once, so a VJP does not need it. A JVP in such a direction needs a
+  sweep with that source.
+- Orders at or above the cap are not sources by construction of the capped
+  model, so their columns of `dK` are zero in that model and its derivatives
+  are consistent with its radiances.
+- The matrix-product assembly is a forward-only change.
 
 ---
 
@@ -721,7 +863,7 @@ ones and should not be planned in detail before those exist.
 |---|---|---|
 | 0 | Theory, reference solver, gates (this document, `tools/curved_column/`) | done |
 | 1 | Scalar C++ source, dense solve, independent columns, exact-angle forcing | done (`docs/plans/2026-12-08-curved-column-source.md`). Original gate: port equals reference to 1e-8 on the unit case (holds; measured about 1e-15); within 0.2 % of plane-parallel discrete ordinates (holds for the reference solver, section 5.1: -0.015 to +0.088 % Rayleigh, -0.067 to +0.068 % aerosol; not applicable to the engine source, which rejects plane-parallel geometry); within 0.5 % of the reference solver on limb rays (holds: at most 0.12 % Rayleigh over 3 azimuths, 0.31 % aerosol over 2 azimuths, 0.23 % on a non-uniform altitude grid, all with `num_sza=9`, enforced in `tests/engine/test_curved_column.py` at rtol 5e-3); ms per wavelength reported (section 6). Against successive orders with 590 directions on limb rays: 0.46 % of the multiple-scatter signal for Rayleigh and 0.86 % with the 16-moment aerosol at `num_sza=5` (5.45 % and 2.17 % at `num_sza=1`); 590-direction successive orders carries its own error of about 0.15-0.4 % of the multiple-scatter signal (sections 5.2, 5.4). 7.3 ms and 320 ms per wavelength on one thread, against 10.0 ms and 38.4 ms for discrete ordinates at 5 SZA |
-| 2 | Two-level iteration for many moments; delta-M | same answers as dense to 1e-5; measured iterations match section 4.6; cost target a few times discrete ordinates at 5 SZA |
+| 2 | Two-level iteration for many moments; delta-M | superseded for now by pruning and the `num_streams` cap (section 6.1): within 0.03 % of no cap at a cap of 8, 16-moment aerosol 38-41 ms per wavelength against 38.7 ms for discrete ordinates at 5 SZA. The iteration remains the option if a cap of 8-16 proves too coarse (thick cloud, strongly peaked phase functions); delta-M was not needed |
 | 3 | Ladder correction in C++ | reproduces section 5.3; needs a better aerosol reference first (successive orders at ≥ 1202 directions with a direction-convergence check, or Monte Carlo) |
 | 4 | Derivatives | the dense inverse is already held, so adjoint solves are back-substitutions; design after stage 1 fixes the storage layout |
 | 5 | Polarisation and BRDF | needs a trustworthy polarised reference; the ray's meridian plane is invariant along a straight ray (it contains the planet centre), so no Stokes rotation is needed *along* a ray |
@@ -740,9 +882,12 @@ of the `num_sza` cost of successive orders. Not prototyped.
 
 1. **Cost of the two-level iteration is unmeasured.** The dense solver is
    measured (section 6); the iteration is an estimate.
-2. **Many-moment phase functions.** Dense is too slow (1.1 s per wavelength
-   at 24 moments, about 3 GB per thread at 64) and uncapped; the iteration is
-   untested as code. Thick cloud converges slowly even with the coarse solve.
+2. **Many-moment phase functions.** The cost and memory are now set by the
+   `num_streams` cap rather than the moments stored (section 6.1); accuracy of
+   the cap is measured only for one forward-peaked aerosol (g = 0.7) on limb
+   rays, not for cloud or strongly peaked phase functions. Memory still grows
+   with the stored moments through the rows of `u_b` (`N (L − m)` by the active
+   count per mode).
 3. **Aerosol accuracy without the ladder correction** is 1–2 % of the
    multiple-scatter signal in the worst geometries. Whether that is acceptable
    depends on the application; in total radiance it is 0.1–0.9 %.
@@ -760,7 +905,10 @@ of the `num_sza` cost of successive orders. Not prototyped.
    for aerosols.
 8. **Memory.** The per-mode matrices take about 0.5 MB per thread for Rayleigh
    and, measured for 16 moments at 66 levels, about 76 MB peak RSS per thread; at
-   101 levels about 122 MB of LU storage per thread (section 6).
+   101 levels about 122 MB of LU storage per thread (section 6). At 201 levels
+   and 16 moments the peak is 340 MB per thread with aerosol on 20 levels and
+   about 790 MB with aerosol at every level, most of it LU storage (section
+   6.1); the cap is what keeps this bounded for more moments.
 
 Problems found and fixed (or noted) while implementing stage 1:
 
@@ -797,6 +945,8 @@ repository root, for example `pixi run python tools/curved_column/gate_oracle.py
 | `gate_limb.py` | sections 5.2 and 5.3 |
 | `gate_so_convergence.py` | section 5.4 |
 | `gate_rates.py` | section 4.6 |
+| `gate_cap.py` | section 6.1, the `num_streams` cap (engine) |
+| `benchmark_engine.py` | sections 6 and 6.1, engine timing and accuracy |
 | `make_cpp_reference.py` | numbers for the C++ unit tests |
 
 The 1202-direction references with coupled columns need about 10 GB of memory
