@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace sasktran2::curved_column {
     namespace {
@@ -83,6 +84,22 @@ namespace sasktran2::curved_column {
     void ColumnOperator::build(const ColumnOptics& optics) {
         const int n = m_rays.num_levels();
         const int num_nodes = m_rays.num_nodes();
+        if (optics.extinction.size() != n) {
+            throw std::invalid_argument("ColumnOperator::build requires "
+                                        "extinction.size() == num_levels");
+        }
+        if (optics.ssa.size() != n) {
+            throw std::invalid_argument(
+                "ColumnOperator::build requires ssa.size() == num_levels");
+        }
+        if (optics.legendre.rows() < 1) {
+            throw std::invalid_argument(
+                "ColumnOperator::build requires legendre.rows() >= 1");
+        }
+        if (optics.legendre.cols() != n) {
+            throw std::invalid_argument(
+                "ColumnOperator::build requires legendre.cols() == num_levels");
+        }
 
         int num_legendre = 1;
         for (int l = 0; l < optics.legendre.rows(); ++l) {
@@ -185,6 +202,10 @@ namespace sasktran2::curved_column {
         const int n = m_rays.num_levels();
         const int num_nodes = m_rays.num_nodes();
         const int num_legendre = m_num_legendre;
+        if (transmission.size() != n) {
+            throw std::invalid_argument("ColumnOperator::solve requires "
+                                        "transmission.size() == num_levels");
+        }
         const double direct =
             m_albedo / kPi * std::max(cos_sza, 0.0) * transmission(0);
 

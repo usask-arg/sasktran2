@@ -4,6 +4,8 @@
 #include <sasktran2/test_helper.h>
 
 #include <cmath>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 using sasktran2::curved_column::ColumnOperator;
@@ -152,4 +154,77 @@ TEST_CASE("curved column surface reflection only adds radiance",
         REQUIRE(dark.psi[0](j, 0) > 0.0);
         REQUIRE(bright.psi[0](j, 0) > dark.psi[0](j, 0));
     }
+}
+
+// The operator keeps a reference to the RaySet: a temporary must not bind.
+static_assert(std::is_constructible_v<ColumnOperator, const RaySet&>);
+static_assert(!std::is_constructible_v<ColumnOperator, RaySet>);
+static_assert(!std::is_constructible_v<ColumnOperator, RaySet&&>);
+
+TEST_CASE("curved column operator rejects mismatched inputs",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    ColumnOperator op(rays);
+
+    ColumnOptics short_extinction = small_optics(3);
+    short_extinction.extinction.conservativeResize(4);
+    REQUIRE_THROWS_AS(op.build(short_extinction), std::invalid_argument);
+
+    ColumnOptics short_ssa = small_optics(3);
+    short_ssa.ssa.conservativeResize(4);
+    REQUIRE_THROWS_AS(op.build(short_ssa), std::invalid_argument);
+
+    ColumnOptics no_moments = small_optics(3);
+    no_moments.legendre.resize(0, 5);
+    REQUIRE_THROWS_AS(op.build(no_moments), std::invalid_argument);
+
+    ColumnOptics short_legendre = small_optics(3);
+    short_legendre.legendre.conservativeResize(Eigen::NoChange, 4);
+    REQUIRE_THROWS_AS(op.build(short_legendre), std::invalid_argument);
+
+    op.build(small_optics(3));
+    ColumnSolution solution;
+    REQUIRE_THROWS_AS(
+        op.solve(0.6,
+                 Eigen::Map<const Eigen::VectorXd>(kTransmission.data(), 4),
+                 solution),
+        std::invalid_argument);
+}
+
+TEST_CASE("curved column operator can be rebuilt", "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    const Eigen::Map<const Eigen::VectorXd> transmission(kTransmission.data(),
+                                                         5);
+
+    // One operator and one solution reused across builds with a different
+    // number of moments, as the engine does per thread across wavelengths.
+    ColumnOptics five = small_optics(5);
+    five.legendre.row(3).setConstant(0.2);
+    five.legendre.row(4).setConstant(0.1);
+    ColumnOperator op(rays);
+    ColumnSolution solution;
+    op.build(five);
+    REQUIRE(op.num_legendre() == 5);
+    op.solve(0.6, transmission, solution);
+    REQUIRE(solution.psi.size() == 5);
+    op.build(small_optics(3));
+    REQUIRE(op.num_legendre() == 3);
+    op.solve(0.6, transmission, solution);
+
+    ColumnOperator fresh(rays);
+    fresh.build(small_optics(3));
+    REQUIRE(fresh.num_legendre() == 3);
+    ColumnSolution expected;
+    fresh.solve(0.6, transmission, expected);
+
+    REQUIRE(solution.psi.size() == expected.psi.size());
+    for (size_t m = 0; m < expected.psi.size(); ++m) {
+        REQUIRE(solution.psi[m].rows() == expected.psi[m].rows());
+        REQUIRE(solution.psi[m].cols() == expected.psi[m].cols());
+        REQUIRE((solution.psi[m] - expected.psi[m]).cwiseAbs().maxCoeff() <=
+                1e-15);
+    }
+    REQUIRE(solution.ground_radiance_direct == expected.ground_radiance_direct);
+    REQUIRE(std::abs(solution.ground_radiance_diffuse -
+                     expected.ground_radiance_diffuse) <= 1e-15);
 }

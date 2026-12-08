@@ -34,12 +34,21 @@ namespace sasktran2::curved_column {
      *
      *  Port of _substeps, node_response, CurvedColumnSolver.__init__,
      *  first_order and solve_forcing in tools/curved_column/curved_column.py.
+     *
+     *  Lifetime and concurrency: the operator keeps a reference to the
+     *  RaySet, which must outlive it (constructing from a temporary is
+     *  deleted).  solve() is const and may be called concurrently on one
+     *  operator; build() must not overlap solve() on the same operator.
      */
     class ColumnOperator {
       public:
         explicit ColumnOperator(const RaySet& rays, double max_step = 2000.0,
                                 double max_dtau = 0.2);
+        ColumnOperator(const RaySet&&, double = 2000.0, double = 0.2) = delete;
 
+        /** Throws std::invalid_argument if extinction, ssa or the legendre
+         *  columns do not have one entry per level, or legendre has no rows.
+         */
         void build(const ColumnOptics& optics);
 
         /** Number of Legendre orders in use: one more than the highest order
@@ -48,6 +57,7 @@ namespace sasktran2::curved_column {
         int num_legendre() const { return m_num_legendre; }
 
         /** transmission(j): direct-beam transmission to level j, 0 in shadow.
+         *  Throws std::invalid_argument unless it has one entry per level.
          */
         void solve(double cos_sza,
                    const Eigen::Ref<const Eigen::VectorXd>& transmission,
