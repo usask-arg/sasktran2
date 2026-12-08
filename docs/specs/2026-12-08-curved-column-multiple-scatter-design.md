@@ -568,20 +568,70 @@ Measured in NumPy (66 levels, 16 core rays, 6468 nodes, multithreaded BLAS):
 0.23 s to build all modes for 3 moments, 1.2 s for 16 moments. The 3-moment
 figure is dominated by Python loops, not arithmetic.
 
-Estimates for a compiled implementation, from operation counts, per wavelength
-on one thread:
+Measured with the stage 1 C++ source (`tools/curved_column/benchmark_engine.py`;
+Apple M4 Pro, dev build with Apple Accelerate, single thread, no OpenMP; limb
+rays, SZA 60 deg, relative azimuth 0, 66 levels). Time is per wavelength after
+engine construction; error is the largest relative difference of the
+multiple-scatter radiance from successive orders with 590 directions, over the
+limb rays.
 
-| Regime | Work | Estimate | Comparison |
-|---|---|---|---|
-| Rayleigh-like, `L ≤ 3`, dense | ≈ 1e7 flops + 5e4 exponentials | a few ms, independent of the number of columns | discrete ordinates: 2.4 ms **per SZA**; successive orders: 9–154 ms |
-| 16 moments, dense | ≈ 2.4e9 flops | 0.2–0.5 s | reference-grade only |
-| 16 moments, two-level iteration, 5 columns | ≈ 6e7 flops | 20–40 ms | discrete ordinates at 5 SZA: 10 ms |
+Rayleigh (20 wavelengths, 3 moments); 590-direction reference 525 ms:
 
-So the expectation is: faster than discrete ordinates whenever more than two or
-three SZA columns are needed and the phase function has few moments (the
-UV/visible limb case), a few times slower than discrete ordinates for
-many-moment aerosols, and in every case far more accurate in the diffuse field.
-**These are estimates; the first compiled implementation must measure them.**
+| Source | ms / wavelength | max error, % of MS |
+|---|---|---|
+| Discrete ordinates, 16 streams, `num_sza=1` | 2.37 | 19.56 |
+| Discrete ordinates, 16 streams, `num_sza=5` | 9.96 | 19.50 |
+| Successive orders, default (110 directions), `num_sza=5` | 75.83 | 3.32 |
+| Curved column, `num_sza=1` | 6.23 | 5.45 |
+| Curved column, `num_sza=5` | 7.30 | 0.46 |
+| Curved column, `num_sza=9` | 8.36 | 0.47 |
+
+Rayleigh + aerosol (4 wavelengths, 16 moments); 590-direction reference 742 ms:
+
+| Source | ms / wavelength | max error, % of MS |
+|---|---|---|
+| Discrete ordinates, 16 streams, `num_sza=1` | 8.37 | 22.38 |
+| Discrete ordinates, 16 streams, `num_sza=5` | 38.39 | 22.41 |
+| Successive orders, default (110 directions), `num_sza=5` | 104.11 | 2.99 |
+| Curved column, `num_sza=1` | 300.44 | 2.17 |
+| Curved column, `num_sza=5` | 320.16 | 0.86 |
+| Curved column, `num_sza=9` | 337.65 | 0.87 |
+
+Engine construction is 0.00-0.01 s for discrete ordinates and curved column
+and 2.12 s for successive orders.
+
+Reading the table: for Rayleigh the curved column source costs 7.3 ms at five
+SZA columns, against 10.0 ms for discrete ordinates and 75.8 ms for default
+successive orders, and its cost is nearly independent of the number of columns
+(6.2 ms at one, 8.4 ms at nine; each added column costs about 0.3 ms). With 16
+moments it costs 320 ms, about 8 times discrete ordinates at five SZA, which is
+the "reference-grade only" regime of the original estimate. The 0.2-0.5 s
+estimate for 16 moments held; the Rayleigh estimate of a few ms held.
+
+Further measurements, from reviewers' scratch builds and runs on the same
+machine (single thread, 66 levels); where they overlap with the table above
+they agree with it:
+
+- `ColumnOperator` alone (scratch -O3 build): build 6.1 ms and 0.28 ms per SZA
+  column solve for N=66, L=3; build 303 ms and 4.5 ms per solve for N=66,
+  L=16 (LU about 150 ms, peak RSS 76 MB); N=101, L=16 about 1.0 s per build and
+  about 122 MB of LU storage per thread. The per-column solve is not negligible
+  for Rayleigh (9 columns add about 40 % to the build) because `solve`
+  multiplies the dense node response by the weights and re-evaluates `pbar` per
+  node. Tabulating node `pbar` in `build` and batching the columns into one
+  multi-right-hand-side solve are the obvious fixes; neither is done.
+- Engine, per wavelength, 5 SZA columns: about 8 ms for Rayleigh, 319 ms for 16
+  moments, 1.1 s for 24 moments (discrete ordinates with 16 streams: 43 ms).
+  Cost grows roughly as L^4 in the number of Legendre moments. Memory of the
+  dense per-mode LU grows as N^2 * sum over m of (L-m)^2, about 3 GB per thread
+  at L=64 and 66 levels. Stage 1 has no cap on the number of moments; a cap or
+  the two-level iteration is required before many-moment phase functions are
+  usable, because an allocation failure inside the OpenMP wavelength loop would
+  abort the process.
+
+The two-level iteration estimate has not been measured (it is not implemented):
+about 6e7 flops for 16 moments and 5 columns, 20-40 ms.
+**That figure is an estimate.**
 
 ---
 
@@ -663,7 +713,7 @@ ones and should not be planned in detail before those exist.
 | Stage | Content | Gate |
 |---|---|---|
 | 0 | Theory, reference solver, gates (this document, `tools/curved_column/`) | done |
-| 1 | Scalar C++ source, dense solve, independent columns, exact-angle forcing | `docs/plans/2026-12-08-curved-column-source.md`; port equals reference to 1e-8 on the unit case; engine within 0.2 % of plane-parallel discrete ordinates and 0.5 % of the reference solver on limb rays; measured ms per wavelength reported |
+| 1 | Scalar C++ source, dense solve, independent columns, exact-angle forcing | done (`docs/plans/2026-12-08-curved-column-source.md`). Port equals the reference to the tolerance of the plan's unit test; the engine tests (20, `tests/engine/test_curved_column.py`) pass. Measured against successive orders with 590 directions on limb rays: 0.46 % of the multiple-scatter signal for Rayleigh and 0.86 % with the 16-moment aerosol at `num_sza=5` (5.45 % and 2.17 % at `num_sza=1`); 7.3 ms and 320 ms per wavelength on one thread, against 10.0 ms and 38.4 ms for discrete ordinates at 5 SZA (section 6) |
 | 2 | Two-level iteration for many moments; delta-M | same answers as dense to 1e-5; measured iterations match section 4.6; cost target a few times discrete ordinates at 5 SZA |
 | 3 | Ladder correction in C++ | reproduces section 5.3; needs a better aerosol reference first (successive orders at ≥ 1202 directions with a direction-convergence check, or Monte Carlo) |
 | 4 | Derivatives | the dense inverse is already held, so adjoint solves are back-substitutions; design after stage 1 fixes the storage layout |
@@ -681,8 +731,10 @@ of the `num_sza` cost of successive orders. Not prototyped.
 
 ## 9. Risks and open questions
 
-1. **Cost is unmeasured.** Everything in section 6 is an estimate.
-2. **Many-moment phase functions.** Dense is too slow; the iteration is
+1. **Cost of the two-level iteration is unmeasured.** The dense solver is
+   measured (section 6); the iteration is an estimate.
+2. **Many-moment phase functions.** Dense is too slow (1.1 s per wavelength
+   at 24 moments, about 3 GB per thread at 64) and uncapped; the iteration is
    untested as code. Thick cloud converges slowly even with the coarse solve.
 3. **Aerosol accuracy without the ladder correction** is 1–2 % of the
    multiple-scatter signal in the worst geometries. Whether that is acceptable
@@ -701,6 +753,24 @@ of the `num_sza` cost of successive orders. Not prototyped.
    for aerosols.
 8. **Memory.** The per-mode matrices take about 0.5 MB per thread for Rayleigh
    and about 50 MB per thread for 16 moments.
+
+
+Found during stage 1:
+
+- The plan's code interpolated the source on altitude with
+  `gridspacing::constant`, which is wrong on non-uniform grids (errors of
+  3-16 % measured); fixed to `variable`.
+  `cpp/lib/solar/solartransmissiontable.cpp:551` uses the same pattern for its
+  own altitude grid (pre-existing, not verified to cause errors).
+- The surface check in the plan threw inside the OpenMP wavelength loop
+  (process abort in OpenMP builds); moved to `initialize_atmosphere`.
+- A layer azimuth computed as the arithmetic mean of `saz_entrance` and
+  `saz_exit` flips the odd azimuthal modes at relative azimuth exactly pi when
+  `solar_azimuth != 0` (multiple-scatter errors up to 130 % on a ground-viewing
+  ray); fixed with a circular mean. The discrete-ordinates source has the same
+  defect (`cpp/lib/sktran_disco/source_term/do_source_diffuse_storage.cpp:126`,
+  +136 % in the same geometry) and returns NaN for a lone nadir ray with
+  `num_sza > 1`; both are pre-existing and not fixed here.
 
 ---
 
