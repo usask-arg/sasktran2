@@ -40,9 +40,36 @@ namespace sasktran2::curved_column {
             m_slot_half_weight(m_node_slot[node]) =
                 0.5 * rays.node_weight()[node];
         }
+        m_slot_level.resize(rays.num_nodes());
+        for (int level = 0; level < rays.num_levels(); ++level) {
+            std::fill(m_slot_level.begin() + m_level_ptr[level],
+                      m_slot_level.begin() + m_level_ptr[level + 1], level);
+        }
         m_ground_in_slot.resize(rays.num_core());
+        m_slot_ground_in.assign(rays.num_nodes(), -1);
         for (int c = 0; c < rays.num_core(); ++c) {
             m_ground_in_slot[c] = m_node_slot[rays.ground_in()[c]];
+            m_slot_ground_in[m_ground_in_slot[c]] = c;
+        }
+
+        // The order build() stores node responses in: a ray's first node,
+        // then the end of each of its segments.  Each node is on one ray.
+        std::vector<char> visited(rays.num_nodes(), 0);
+        auto visit = [&](int node) {
+            if (visited[node]) {
+                throw std::invalid_argument(
+                    "ColumnOperator requires every node on one ray");
+            }
+            visited[node] = 1;
+            m_visit.push_back(m_node_slot[node]);
+        };
+        int previous = -1;
+        for (int s = 0; s < rays.num_segments(); ++s) {
+            if (rays.seg_from()[s] != previous) {
+                visit(rays.seg_from()[s]);
+            }
+            visit(rays.seg_to()[s]);
+            previous = rays.seg_to()[s];
         }
     }
 
@@ -146,6 +173,7 @@ namespace sasktran2::curved_column {
                 "ColumnOperator::build requires legendre.cols() == num_levels");
         }
 
+        m_built = false; // until every mode is factorised
         int num_legendre = 1;
         for (int l = 0; l < optics.legendre.rows(); ++l) {
             if (optics.legendre.row(l).cwiseAbs().maxCoeff() > 1e-12) {
@@ -173,10 +201,10 @@ namespace sasktran2::curved_column {
             m_recurrence = std::make_unique<PbarRecurrence>(num_legendre);
         }
         std::vector<double> pq(num_legendre);
-        const int max_size = n * num_legendre + 1;
-        m_flat_buffer.resize(static_cast<size_t>(num_nodes) * max_size);
-        m_project_buffer.resize(static_cast<size_t>(num_nodes) * num_legendre);
-        std::vector<char> deposited(num_nodes);
+        const int num_visits = static_cast<int>(m_visit.size());
+        std::vector<int> block_ptr(n + 1);
+        std::vector<int> cursor(n);
+        std::vector<int> block_row;
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
             const int core = n * lm;
@@ -209,58 +237,119 @@ namespace sasktran2::curved_column {
             }
             // Active sources are level-major: those on level j are
             // level_start[j] .. level_start[j + 1] - 1, with orders
-            // m + active_li[k]; isotropic[j] is the l = 0 source of level j
-            // (m = 0 only) or -1.
+            // m + active_li[k].
             Eigen::RowVectorXd active_scale(num_sources);
             std::vector<int> active_li(num_sources);
             std::vector<int> level_start(n + 2, 0);
             std::vector<int> level_max_li(n + 1, -1);
-            std::vector<int> isotropic(n, -1);
             for (int k = 0; k < num_sources; ++k) {
                 const int j = active[k] / lm;
                 active_li[k] = active[k] % lm;
                 active_scale(k) = scale_flat(active[k]);
                 ++level_start[j + 1];
                 level_max_li[j] = std::max(level_max_li[j], active_li[k]);
-                if (m == 0 && active_li[k] == 0) {
-                    isotropic[j] = k;
-                }
             }
             for (int j = 0; j <= n; ++j) {
                 level_start[j + 1] += level_start[j];
             }
 
-            // Row of each node (by slot): its scaled response to the active
-            // sources, then for m = 0 the response to the surface radiance.
-            // project holds -(w / 2) pbar(l, m, mu_node), so project^T flat
-            // summed over the nodes of a level gives that level's rows of
-            // -(A G D).
-            Eigen::Map<RowMatrix> flat(m_flat_buffer.data(), num_nodes,
+            // The sweep stores each node's scaled response to the active
+            // sources (then for m = 0 its response to the surface radiance)
+            // as a row of flat, a block of consecutive visits at a time.
+            // Within a block the rows are grouped by level, and project holds
+            // the matching -(w / 2) pbar(l, m, mu_node), so project^T flat
+            // over a level's rows adds the block's part of that level's rows
+            // of -(A G D).
+            const std::size_t row_bytes = sizeof(double) * num_active;
+            const int capacity = static_cast<int>(std::max<std::size_t>(
+                1, std::min<std::size_t>(m_assembly_bytes / row_bytes,
+                                         num_visits)));
+            const std::size_t flat_size =
+                static_cast<std::size_t>(capacity) * num_active;
+            if (m_flat_buffer.size() < flat_size) {
+                m_flat_buffer.resize(flat_size);
+            }
+            const std::size_t project_size =
+                static_cast<std::size_t>(capacity) * lm;
+            if (m_project_buffer.size() < project_size) {
+                m_project_buffer.resize(project_size);
+            }
+            block_row.resize(capacity);
+            Eigen::Map<RowMatrix> flat(m_flat_buffer.data(), capacity,
                                        num_active);
-            Eigen::Map<RowMatrix> project(m_project_buffer.data(), num_nodes,
+            Eigen::Map<RowMatrix> project(m_project_buffer.data(), capacity,
                                           lm);
-            project.noalias() = -(m_slot_half_weight.asDiagonal() *
-                                  m_node_pbar[m].leftCols(lm));
-            std::fill(deposited.begin(), deposited.end(), 0);
+            const auto node_pbar = m_node_pbar[m].leftCols(lm);
+            // -K for every row and the active columns
+            Eigen::MatrixXd kernel = Eigen::MatrixXd::Zero(size, num_active);
+
+            int visit = 0; // visits so far
+            int block_first = 0;
+            int block_end = 0;
+            auto start_block = [&]() {
+                block_first = visit;
+                block_end = std::min(visit + capacity, num_visits);
+                std::fill(block_ptr.begin(), block_ptr.end(), 0);
+                for (int v = block_first; v < block_end; ++v) {
+                    ++block_ptr[m_slot_level[m_visit[v]] + 1];
+                }
+                for (int j = 0; j < n; ++j) {
+                    block_ptr[j + 1] += block_ptr[j];
+                }
+                std::copy(block_ptr.begin(), block_ptr.end() - 1,
+                          cursor.begin());
+                for (int v = block_first; v < block_end; ++v) {
+                    const int slot = m_visit[v];
+                    const int row = cursor[m_slot_level[slot]]++;
+                    block_row[v - block_first] = row;
+                    project.row(row) =
+                        -m_slot_half_weight(slot) * node_pbar.row(slot);
+                }
+            };
+            auto finish_block = [&]() {
+                for (int level = 0; level < n; ++level) {
+                    const int start = block_ptr[level];
+                    const int count = block_ptr[level + 1] - start;
+                    if (count > 0) {
+                        kernel.middleRows(level * lm, lm).noalias() +=
+                            project.middleRows(start, count).transpose() *
+                            flat.middleRows(start, count);
+                    }
+                }
+            };
 
             // response(k): radiance at the current node per unit active
-            // source coefficient k
+            // source coefficient k; isotropic(j) (m = 0 only): per unit
+            // isotropic source at level j, whatever the active set
             Eigen::RowVectorXd response = Eigen::RowVectorXd::Zero(num_sources);
+            Eigen::RowVectorXd isotropic =
+                Eigen::RowVectorXd::Zero(m == 0 ? n : 0);
             double ground = 0.0;
 
             // Stores the node's scaled response.
             auto deposit = [&](int node) {
                 const int slot = m_node_slot[node];
-                deposited[node] = 1;
-                flat.row(slot).head(num_sources) =
+                eigen_assert(visit < num_visits && m_visit[visit] == slot);
+                if (visit == block_end) {
+                    start_block();
+                }
+                const int row = block_row[visit - block_first];
+                flat.row(row).head(num_sources) =
                     response.cwiseProduct(active_scale);
                 if (m == 0) {
-                    flat(slot, num_sources) = ground;
-                    for (int j = 0; j < n; ++j) {
-                        m_response(slot, j) =
-                            isotropic[j] >= 0 ? response(isotropic[j]) : 0.0;
-                    }
+                    flat(row, num_sources) = ground;
+                    m_response.row(slot) = isotropic;
                     m_ground_response(slot) = ground;
+                    const int c = m_slot_ground_in[slot];
+                    if (c >= 0) { // surface diffuse radiance row
+                        kernel.row(core).head(num_sources) -=
+                            (2.0 * m_albedo * m_rays.core_weight()(c) *
+                             m_rays.core_mu()(c)) *
+                            flat.row(row).head(num_sources);
+                    }
+                }
+                if (++visit == block_end) {
+                    finish_block();
                 }
             };
 
@@ -271,11 +360,20 @@ namespace sasktran2::curved_column {
                 const int j0 = m_rays.seg_layer()[s];
                 if (a != previous) { // a new ray starts at node a
                     response.setZero();
+                    isotropic.setZero();
                     ground = m_is_ground_out[a] ? 1.0 : 0.0;
                     deposit(a);
                 }
-                response *= m_seg_trans[s];
-                ground *= m_seg_trans[s];
+                const double trans = m_seg_trans[s];
+                response *= trans;
+                ground *= trans;
+                if (m == 0) {
+                    isotropic *= trans;
+                    for (int q = m_seg_ptr[s]; q < m_seg_ptr[s + 1]; ++q) {
+                        isotropic(j0) += m_sub_lo[q];
+                        isotropic(j0 + 1) += m_sub_hi[q];
+                    }
+                }
                 const int max_li =
                     std::max(level_max_li[j0], level_max_li[j0 + 1]);
                 if (max_li >= 0) {
@@ -298,31 +396,7 @@ namespace sasktran2::curved_column {
                 deposit(b);
                 previous = b;
             }
-            for (int node = 0; node < num_nodes; ++node) {
-                if (!deposited[node]) { // never reached by a sweep: no radiance
-                    flat.row(m_node_slot[node]).setZero();
-                }
-            }
-
-            // -K for every row and the active columns, one matrix product
-            // per level
-            Eigen::MatrixXd kernel(size, num_active);
-            for (int level = 0; level < n; ++level) {
-                const int start = m_level_ptr[level];
-                const int count = m_level_ptr[level + 1] - start;
-                kernel.middleRows(level * lm, lm).noalias() =
-                    project.middleRows(start, count).transpose() *
-                    flat.middleRows(start, count);
-            }
-            if (m == 0) { // surface diffuse radiance row
-                kernel.row(core).setZero();
-                for (int c = 0; c < m_rays.num_core(); ++c) {
-                    kernel.row(core).head(num_sources) -=
-                        (2.0 * m_albedo * m_rays.core_weight()(c) *
-                         m_rays.core_mu()(c)) *
-                        flat.row(m_ground_in_slot[c]).head(num_sources);
-                }
-            }
+            eigen_assert(visit == num_visits);
 
             if (inactive.empty()) {
                 kernel.diagonal().array() += 1.0;
@@ -340,12 +414,17 @@ namespace sasktran2::curved_column {
                 m_coupling[m].row(k) = kernel.row(inactive[k]);
             }
         }
+        m_built = true;
     }
 
     void
     ColumnOperator::solve(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
                           const Eigen::Ref<const Eigen::MatrixXd>& transmission,
                           std::vector<ColumnSolution>& solutions) const {
+        if (!m_built) {
+            throw std::logic_error(
+                "ColumnOperator::solve requires a successful build()");
+        }
         const int n = m_rays.num_levels();
         const int num_legendre = m_num_legendre;
         const int num_columns = static_cast<int>(cos_sza.size());
@@ -461,6 +540,10 @@ namespace sasktran2::curved_column {
         if (transmission.size() != m_rays.num_levels()) {
             throw std::invalid_argument("ColumnOperator::solve requires "
                                         "transmission.size() == num_levels");
+        }
+        if (!m_built) { // before solution is swapped out
+            throw std::logic_error(
+                "ColumnOperator::solve requires a successful build()");
         }
         std::vector<ColumnSolution> solutions(1);
         std::swap(solutions[0], solution);

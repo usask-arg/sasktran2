@@ -5,6 +5,7 @@
 
 #include <Eigen/Dense>
 
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -54,7 +55,9 @@ namespace sasktran2::curved_column {
         ColumnOperator(const RaySet&&, double = 2000.0, double = 0.2) = delete;
 
         /** Throws std::invalid_argument if extinction, ssa or the legendre
-         *  columns do not have one entry per level, or legendre has no rows.
+         *  columns do not have one entry per level, or legendre has no rows;
+         *  the previous build then stays in use.  If build() throws after
+         *  that (e.g. out of memory), solve() throws until a build succeeds.
          */
         void build(const ColumnOptics& optics);
 
@@ -70,6 +73,13 @@ namespace sasktran2::curved_column {
          *  the next build().  Throws std::invalid_argument unless >= 1. */
         void set_max_source_legendre(int max_source_legendre);
 
+        /** Scratch memory build() uses to assemble K: node responses are
+         *  gathered and multiplied out in blocks of at most this many bytes
+         *  (at least one node each).  Default 16 MiB; build time was the
+         *  same from 1 to 64 MiB at 66 levels and 16 moments.  Applies from
+         *  the next build(). */
+        void set_assembly_bytes(std::size_t bytes) { m_assembly_bytes = bytes; }
+
         /** Size of the system factorised for mode m: the moments psi_l^m at
          *  levels where |ssa * beta_l| exceeds 1e-12 with l below the source
          *  cap, plus the surface for m = 0.  The other moments add no source;
@@ -81,7 +91,8 @@ namespace sasktran2::curved_column {
         /** Column k has solar zenith cosine cos_sza(k) and direct-beam
          *  transmission(j, k) to level j (0 in shadow); its diffuse field goes
          *  to solutions[k].  Throws std::invalid_argument unless transmission
-         *  is num_levels x cos_sza.size().
+         *  is num_levels x cos_sza.size(), and std::logic_error if no build()
+         *  has succeeded since the last one that failed (or at all).
          */
         void solve(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
                    const Eigen::Ref<const Eigen::MatrixXd>& transmission,
@@ -104,23 +115,32 @@ namespace sasktran2::curved_column {
         double m_max_step;
         double m_max_dtau;
         int m_max_source_legendre = std::numeric_limits<int>::max();
+        std::size_t m_assembly_bytes = std::size_t{16} << 20;
         std::vector<char> m_is_ground_out; /**< [node] */
         /** Nodes grouped by level: slot of each node, and the first slot of
          *  each level ([N + 1]).  Per-node arrays below are by slot. */
         std::vector<int> m_node_slot;
         std::vector<int> m_level_ptr;
+        std::vector<int> m_slot_level;      /**< [slot] */
         Eigen::VectorXd m_slot_half_weight; /**< [slot] node weight / 2 */
         std::vector<int> m_ground_in_slot;  /**< [core ray] */
+        /** [slot] core ray whose last inbound node this is, or -1 */
+        std::vector<int> m_slot_ground_in;
+        /** Slots in the order the sweep reaches them; nodes no ray reaches
+         *  are left out. */
+        std::vector<int> m_visit;
         /** m_node_pbar[m](slot, l - m) = pbar(l, m, mu_node) for
          *  l < m_table_legendre; depends on the geometry only. */
         std::vector<RowMatrix> m_node_pbar;
         int m_table_legendre = 0;
         std::unique_ptr<PbarRecurrence> m_recurrence;
         /** Scratch for build(): scaled node responses and projection rows of
-         *  one mode, one row per slot.  Kept between builds. */
+         *  one block of visits, at most m_assembly_bytes of responses.  Kept
+         *  between builds. */
         std::vector<double> m_flat_buffer;
         std::vector<double> m_project_buffer;
 
+        bool m_built = false;
         int m_num_legendre = 0;
         double m_albedo = 0.0;
         Eigen::VectorXd m_ssa;
@@ -132,7 +152,7 @@ namespace sasktran2::curved_column {
         std::vector<double> m_sub_lo;    /**< weight on the lower level */
         std::vector<double> m_sub_hi;    /**< weight on the upper level */
 
-        Eigen::MatrixXd m_response; /**< [slot, level] isotropic response H */
+        RowMatrix m_response; /**< [slot, level] isotropic response H */
         Eigen::VectorXd m_ground_response; /**< [slot] GB */
 
         /** Per mode m, unknowns indexed level * (L - m) + (l - m), surface

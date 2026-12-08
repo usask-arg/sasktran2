@@ -49,6 +49,38 @@ namespace {
                     1e-8 * std::abs(expected[i]));
         }
     }
+
+    /** Same shapes, and every moment within tolerance of the largest of its
+     *  mode. */
+    void require_same(const ColumnSolution& actual,
+                      const ColumnSolution& expected, double tolerance) {
+        REQUIRE(actual.psi.size() == expected.psi.size());
+        for (size_t m = 0; m < expected.psi.size(); ++m) {
+            REQUIRE(actual.psi[m].rows() == expected.psi[m].rows());
+            REQUIRE(actual.psi[m].cols() == expected.psi[m].cols());
+            const double scale = expected.psi[m].cwiseAbs().maxCoeff();
+            REQUIRE(scale > 0.0);
+            REQUIRE((actual.psi[m] - expected.psi[m]).cwiseAbs().maxCoeff() <=
+                    tolerance * scale);
+        }
+        REQUIRE(actual.ground_radiance_direct ==
+                expected.ground_radiance_direct);
+        REQUIRE(std::abs(actual.ground_radiance_diffuse -
+                         expected.ground_radiance_diffuse) <=
+                tolerance * std::abs(expected.ground_radiance_diffuse));
+    }
+
+    ColumnSolution solve_fresh(const RaySet& rays, const ColumnOptics& optics,
+                               int max_source_legendre = 1000) {
+        ColumnOperator op(rays);
+        op.set_max_source_legendre(max_source_legendre);
+        op.build(optics);
+        ColumnSolution solution;
+        op.solve(0.6,
+                 Eigen::Map<const Eigen::VectorXd>(kTransmission.data(), 5),
+                 solution);
+        return solution;
+    }
 } // namespace
 
 TEST_CASE("curved column segment transmissions match the reference",
@@ -165,6 +197,12 @@ TEST_CASE("curved column operator rejects mismatched inputs",
           "[curved_column]") {
     const RaySet rays(6372000.0, small_altitudes(), 4);
     ColumnOperator op(rays);
+    ColumnSolution unbuilt;
+    REQUIRE_THROWS_AS(
+        op.solve(0.6,
+                 Eigen::Map<const Eigen::VectorXd>(kTransmission.data(), 5),
+                 unbuilt),
+        std::logic_error);
 
     ColumnOptics short_extinction = small_optics(3);
     short_extinction.extinction.conservativeResize(4);
@@ -189,6 +227,92 @@ TEST_CASE("curved column operator rejects mismatched inputs",
                  Eigen::Map<const Eigen::VectorXd>(kTransmission.data(), 4),
                  solution),
         std::invalid_argument);
+
+    // inputs rejected before anything changes leave the last build in use
+    REQUIRE_THROWS_AS(op.build(short_ssa), std::invalid_argument);
+    op.solve(0.6, Eigen::Map<const Eigen::VectorXd>(kTransmission.data(), 5),
+             solution);
+    require_same(solution, solve_fresh(rays, small_optics(3)), 1e-15);
+}
+
+TEST_CASE("curved column operator rebuilds with new sources",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    const Eigen::Map<const Eigen::VectorXd> transmission(kTransmission.data(),
+                                                         5);
+    ColumnOptics five = small_optics(5);
+    five.legendre.row(3).setConstant(0.2);
+    five.legendre.row(4).setConstant(0.1);
+    ColumnOptics sparse = five;
+    sparse.legendre.bottomRows(4).rightCols(3).setZero();
+
+    ColumnOperator op(rays);
+    ColumnSolution solution;
+
+    SECTION("more moments than any earlier build") {
+        op.build(small_optics(3));
+        op.build(five);
+        op.solve(0.6, transmission, solution);
+        require_same(solution, solve_fresh(rays, five), 1e-14);
+    }
+    SECTION("a cap raised between builds") {
+        op.set_max_source_legendre(2);
+        op.build(five);
+        REQUIRE(op.num_active(2) == 0);
+        op.set_max_source_legendre(1000);
+        op.build(five);
+        REQUIRE(op.num_active(2) == 5 * 3);
+        op.solve(0.6, transmission, solution);
+        require_same(solution, solve_fresh(rays, five), 1e-14);
+    }
+    SECTION("sources at levels that had none") {
+        op.build(sparse);
+        REQUIRE(op.num_active(4) == 2);
+        op.build(five);
+        REQUIRE(op.num_active(4) == 5);
+        op.solve(0.6, transmission, solution);
+        require_same(solution, solve_fresh(rays, five), 1e-14);
+    }
+}
+
+TEST_CASE("curved column assembly block size does not change the solution",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    const Eigen::Map<const Eigen::VectorXd> transmission(kTransmission.data(),
+                                                         5);
+    ColumnOptics optics = small_optics(5);
+    optics.legendre.row(3).setConstant(0.2);
+    optics.legendre.row(4).setConstant(0.1);
+    optics.legendre.bottomRows(3).rightCols(2).setZero(); // some pruning
+    const ColumnSolution expected = solve_fresh(rays, optics);
+
+    // one node per block, and blocks of a few nodes that split levels
+    for (std::size_t bytes : {std::size_t{1}, std::size_t{1000}}) {
+        ColumnOperator op(rays);
+        op.set_max_source_legendre(1000);
+        op.set_assembly_bytes(bytes);
+        op.build(optics);
+        ColumnSolution solution;
+        op.solve(0.6, transmission, solution);
+        require_same(solution, expected, 1e-13);
+    }
+}
+
+TEST_CASE("curved column first-order forcing does not need an l = 0 source",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    // beta_0 = 0 at level 2 (not a phase function, but a valid input) keeps
+    // l = 0 out of the sources there; beta_1 and beta_2 still scatter the
+    // direct beam at that level
+    ColumnOptics zero = small_optics(3);
+    zero.legendre(0, 2) = 0.0;
+    ColumnOptics tiny = zero;
+    tiny.legendre(0, 2) = 1e-10;
+
+    ColumnOperator op(rays);
+    op.build(zero);
+    REQUIRE(op.num_active(0) == 5 * 3 - 1 + 1);
+    require_same(solve_fresh(rays, zero), solve_fresh(rays, tiny), 1e-8);
 }
 
 TEST_CASE("curved column operator can be rebuilt", "[curved_column]") {
