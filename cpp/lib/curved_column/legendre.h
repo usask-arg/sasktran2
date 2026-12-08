@@ -95,6 +95,129 @@ namespace sasktran2::curved_column {
         std::vector<double> m_b;
     };
 
+    /** Generalised spherical functions of one azimuthal order m for the
+     *  Stokes vector (I, Q, U) in the meridian frame, as discrete ordinates
+     *  defines them (LegendrePhaseContainer<3>::fill in
+     *  sktran_do_polarization_types.h), for l = m .. num_legendre - 1:
+     *    p[l - m] = d^l_{m,0}(theta) = pbar(l, m, mu),
+     *    r[l - m] = -(d^l_{m,2}(theta) + d^l_{m,-2}(theta)) / 2,
+     *    t[l - m] = -(d^l_{m,2}(theta) - d^l_{m,-2}(theta)) / 2,
+     *  with mu = cos(theta).  r and t are zero for l < 2 and t for m = 0.
+     *  d^l_{m,+-2} come from the upward recurrence of
+     *  sasktran2::math::WignerDCalculator (Mishchenko F.4.1) with its
+     *  coefficients precomputed.
+     */
+    class GeneralisedRecurrence {
+      public:
+        explicit GeneralisedRecurrence(int max_legendre)
+            : m_pbar(max_legendre), m_max(max_legendre) {
+            for (int k = 0; k < 2; ++k) {
+                const int n = k == 0 ? 2 : -2;
+                m_start[k].assign(max_legendre, 0.0);
+                m_a[k].assign(max_legendre * max_legendre, 0.0);
+                m_b[k].assign(max_legendre * max_legendre, 0.0);
+                m_c[k].assign(max_legendre * max_legendre, 0.0);
+                for (int m = 0; m < max_legendre; ++m) {
+                    const int l0 = std::max(m, 2);
+                    // d^{l0}_{m,n} = zeta 2^-l0 sqrt((2 l0)! / (|m-n|! |m+n|!))
+                    //                (1 - x)^(|m-n|/2) (1 + x)^(|m+n|/2)
+                    const int minus = std::abs(m - n);
+                    const int plus = std::abs(m + n);
+                    double ratio = 1.0;
+                    for (int i = 2 * l0; i > 1; --i) {
+                        ratio *= i;
+                        if (i <= minus) {
+                            ratio /= i;
+                        }
+                        if (i <= plus) {
+                            ratio /= i;
+                        }
+                    }
+                    const double zeta =
+                        (n >= m || (m - n) % 2 == 0) ? 1.0 : -1.0;
+                    m_start[k][m] = zeta * std::pow(2.0, -l0) * std::sqrt(ratio);
+                    for (int l = l0 + 1; l < max_legendre; ++l) {
+                        const double scale =
+                            1.0 / ((l - 1) * std::sqrt(double(l * l - m * m)) *
+                                   std::sqrt(double(l * l - n * n)));
+                        m_a[k][m * max_legendre + l] =
+                            scale * (2 * l - 1) * l * (l - 1);
+                        m_b[k][m * max_legendre + l] =
+                            scale * (2 * l - 1) * n * m;
+                        m_c[k][m * max_legendre + l] =
+                            scale * l *
+                            std::sqrt(double((l - 1) * (l - 1) - m * m)) *
+                            std::sqrt(double((l - 1) * (l - 1) - n * n));
+                    }
+                }
+            }
+        }
+
+        int max_legendre() const { return m_max; }
+
+        /** Requires num_legendre <= max_legendre(); p, r and t must hold
+         *  num_legendre - m values each. */
+        void evaluate(int num_legendre, int m, double mu, double* p, double* r,
+                      double* t) const {
+            if (m >= num_legendre) {
+                return;
+            }
+            eigen_assert(num_legendre <= m_max);
+            m_pbar.evaluate(num_legendre, m, mu, p);
+            const int l0 = std::max(m, 2);
+            for (int l = m; l < std::min(l0, num_legendre); ++l) {
+                r[l - m] = 0.0;
+                t[l - m] = 0.0;
+            }
+            if (l0 >= num_legendre) {
+                return;
+            }
+            const double s_minus = std::sqrt(std::max(0.0, 1.0 - mu));
+            const double s_plus = std::sqrt(std::max(0.0, 1.0 + mu));
+            double previous[2] = {0.0, 0.0};
+            double current[2];
+            for (int k = 0; k < 2; ++k) {
+                const int n = k == 0 ? 2 : -2;
+                current[k] = m_start[k][m] * ipow(s_minus, std::abs(m - n)) *
+                             ipow(s_plus, std::abs(m + n));
+            }
+            for (int l = l0;; ++l) {
+                r[l - m] = -0.5 * (current[0] + current[1]);
+                t[l - m] = -0.5 * (current[0] - current[1]);
+                if (l + 1 >= num_legendre) {
+                    break;
+                }
+                for (int k = 0; k < 2; ++k) {
+                    const int index = m * m_max + l + 1;
+                    const double next =
+                        (m_a[k][index] * mu - m_b[k][index]) * current[k] -
+                        m_c[k][index] * previous[k];
+                    previous[k] = current[k];
+                    current[k] = next;
+                }
+            }
+        }
+
+      private:
+        static double ipow(double x, int k) {
+            double result = 1.0;
+            for (int i = 0; i < k; ++i) {
+                result *= x;
+            }
+            return result;
+        }
+
+        PbarRecurrence m_pbar;
+        int m_max;
+        /** [0]: n = +2, [1]: n = -2.  m_start[k][m] is d^{l0}_{m,n} without
+         *  its mu-dependent factor; m_a, m_b, m_c[k][m * max + l] give
+         *  d^l = (a mu - b) d^{l-1} - c d^{l-2}. */
+        std::vector<double> m_start[2];
+        std::vector<double> m_a[2];
+        std::vector<double> m_b[2];
+        std::vector<double> m_c[2];
+    };
+
     /** Gauss-Legendre nodes and weights on (0, 1), nodes ascending. */
     inline void gauss_legendre_unit(int n, Eigen::VectorXd& nodes,
                                     Eigen::VectorXd& weights) {
