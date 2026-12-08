@@ -70,9 +70,22 @@ namespace {
                 tolerance * std::abs(expected.ground_radiance_diffuse));
     }
 
+    /** small_optics with polarising Greek coefficients at l = 2. */
+    ColumnOptics small_vector_optics(int num_stored_moments) {
+        ColumnOptics optics = small_optics(num_stored_moments);
+        optics.a2.setZero(num_stored_moments, 5);
+        optics.a3.setZero(num_stored_moments, 5);
+        optics.b1.setZero(num_stored_moments, 5);
+        optics.a2.row(2).setConstant(2.0);
+        optics.a3.row(2).setConstant(0.3);
+        optics.b1.row(2).setConstant(0.9);
+        return optics;
+    }
+
     ColumnSolution solve_fresh(const RaySet& rays, const ColumnOptics& optics,
-                               int max_source_legendre = 1000) {
-        ColumnOperator op(rays);
+                               int max_source_legendre = 1000,
+                               int num_stokes = 1) {
+        ColumnOperator op(rays, num_stokes);
         op.set_max_source_legendre(max_source_legendre);
         op.build(optics);
         ColumnSolution solution;
@@ -523,4 +536,139 @@ TEST_CASE("curved column factorises only moments that scatter",
     REQUIRE(std::abs(pruned.ground_radiance_diffuse -
                      expected.ground_radiance_diffuse) <=
             1e-7 * expected.ground_radiance_diffuse);
+}
+
+TEST_CASE("curved column vector operator with only a1 is the scalar one",
+          "[curved_column]") {
+    // Spec gate P1: without a2, a3 and b1 nothing polarises, so I equals the
+    // scalar solution and Q and U are zero.
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    ColumnOptics optics = small_optics(3);
+    const ColumnSolution scalar = solve_fresh(rays, optics);
+    optics.a2.setZero(3, 5);
+    optics.a3.setZero(3, 5);
+    optics.b1.setZero(3, 5);
+    ColumnOperator op(rays, 3);
+    op.build(optics);
+    ColumnSolution vector;
+    op.solve(0.6, Eigen::Map<const Eigen::VectorXd>(kTransmission.data(), 5),
+             vector);
+
+    REQUIRE(vector.psi.size() == scalar.psi.size());
+    for (size_t m = 0; m < scalar.psi.size(); ++m) {
+        const int components = op.num_components(static_cast<int>(m));
+        REQUIRE(components == (m == 0 ? 2 : 3));
+        REQUIRE(vector.psi[m].rows() == scalar.psi[m].rows());
+        REQUIRE(vector.psi[m].cols() == components * scalar.psi[m].cols());
+        const double scale = scalar.psi[m].cwiseAbs().maxCoeff();
+        for (Eigen::Index j = 0; j < scalar.psi[m].rows(); ++j) {
+            for (Eigen::Index li = 0; li < scalar.psi[m].cols(); ++li) {
+                REQUIRE(std::abs(vector.psi[m](j, li * components) -
+                                 scalar.psi[m](j, li)) <= 1e-12 * scale);
+                for (int s = 1; s < components; ++s) {
+                    REQUIRE(vector.psi[m](j, li * components + s) == 0.0);
+                }
+            }
+        }
+    }
+    REQUIRE(std::abs(vector.ground_radiance_diffuse -
+                     scalar.ground_radiance_diffuse) <=
+            1e-12 * scalar.ground_radiance_diffuse);
+}
+
+TEST_CASE("curved column vector operator rejects bad inputs",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    REQUIRE_THROWS_AS(ColumnOperator(rays, 2), std::invalid_argument);
+    REQUIRE_THROWS_AS(ColumnOperator(rays, 4), std::invalid_argument);
+    ColumnOperator op(rays, 3);
+    REQUIRE(op.num_stokes() == 3);
+    // a2, a3 and b1 are required, with the shape of legendre
+    REQUIRE_THROWS_AS(op.build(small_optics(3)), std::invalid_argument);
+    ColumnOptics optics = small_vector_optics(3);
+    optics.b1.setZero(2, 5);
+    REQUIRE_THROWS_AS(op.build(optics), std::invalid_argument);
+    optics = small_vector_optics(3);
+    optics.a3.setZero(3, 4);
+    REQUIRE_THROWS_AS(op.build(optics), std::invalid_argument);
+    // ... and ignored by the scalar operator
+    ColumnOperator scalar(rays);
+    REQUIRE(scalar.num_stokes() == 1);
+    REQUIRE(scalar.num_components(0) == 1);
+    REQUIRE_NOTHROW(scalar.build(optics));
+}
+
+TEST_CASE("curved column vector operator polarises with a2, a3 and b1",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    const ColumnSolution solution =
+        solve_fresh(rays, small_vector_optics(3), 1000, 3);
+    REQUIRE(solution.psi.size() == 3);
+    // m = 0: (I, Q) per order, m >= 1: (I, Q, U)
+    REQUIRE(solution.psi[0].cols() == 3 * 2);
+    REQUIRE(solution.psi[1].cols() == 2 * 3);
+    REQUIRE(solution.psi[2].cols() == 1 * 3);
+    // Q of order 2 in mode 0, U of order 2 in modes 1 and 2
+    REQUIRE(solution.psi[0].col(2 * 2 + 1).cwiseAbs().maxCoeff() > 0.0);
+    REQUIRE(solution.psi[1].col(1 * 3 + 2).cwiseAbs().maxCoeff() > 0.0);
+    REQUIRE(solution.psi[2].col(0 * 3 + 2).cwiseAbs().maxCoeff() > 0.0);
+    // R and T vanish below order 2, so Q and U moments do too
+    for (int m = 0; m < 2; ++m) {
+        const int components = m == 0 ? 2 : 3;
+        for (int l = m; l < 2; ++l) {
+            for (int s = 1; s < components; ++s) {
+                REQUIRE(
+                    solution.psi[m].col((l - m) * components + s).isZero(0.0));
+            }
+        }
+    }
+}
+
+TEST_CASE("curved column vector solution changes sign with b1",
+          "[curved_column]") {
+    // diag(1, -1, -1) commutes with Pi_l and turns b1 into -b1, so negating
+    // b1 negates Q and U and leaves I unchanged.
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    ColumnOptics optics = small_vector_optics(3);
+    const ColumnSolution plus = solve_fresh(rays, optics, 1000, 3);
+    optics.b1 = -optics.b1;
+    const ColumnSolution minus = solve_fresh(rays, optics, 1000, 3);
+    for (size_t m = 0; m < plus.psi.size(); ++m) {
+        const int components = m == 0 ? 2 : 3;
+        const double scale = plus.psi[m].cwiseAbs().maxCoeff();
+        for (Eigen::Index c = 0; c < plus.psi[m].cols(); ++c) {
+            const double sign = c % components == 0 ? 1.0 : -1.0;
+            REQUIRE((minus.psi[m].col(c) - sign * plus.psi[m].col(c))
+                        .cwiseAbs()
+                        .maxCoeff() <= 1e-12 * scale);
+        }
+    }
+    REQUIRE(std::abs(minus.ground_radiance_diffuse -
+                     plus.ground_radiance_diffuse) <=
+            1e-12 * plus.ground_radiance_diffuse);
+}
+
+TEST_CASE("curved column vector solution does not depend on bookkeeping",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    const ColumnSolution reference =
+        solve_fresh(rays, small_vector_optics(3), 1000, 3);
+    SECTION("assembly block size") {
+        ColumnOperator op(rays, 3);
+        op.set_assembly_bytes(1);
+        op.build(small_vector_optics(3));
+        ColumnSolution solution;
+        op.solve(0.6,
+                 Eigen::Map<const Eigen::VectorXd>(kTransmission.data(), 5),
+                 solution);
+        require_same(solution, reference, 1e-12);
+    }
+    SECTION("stored moments that are zero") {
+        require_same(solve_fresh(rays, small_vector_optics(6), 1000, 3),
+                     reference, 1e-12);
+    }
+    SECTION("a cap at the number of moments") {
+        require_same(solve_fresh(rays, small_vector_optics(3), 3, 3), reference,
+                     1e-12);
+    }
 }

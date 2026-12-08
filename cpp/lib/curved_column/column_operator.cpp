@@ -9,13 +9,18 @@
 namespace sasktran2::curved_column {
     namespace {
         constexpr double kPi = 3.14159265358979323846;
-        /** |ssa * beta_l| at or below this adds no source. */
+        /** |ssa * B_l| entries at or below this add no source. */
         constexpr double kNoSource = 1e-12;
     } // namespace
 
-    ColumnOperator::ColumnOperator(const RaySet& rays, double max_step,
-                                   double max_dtau)
-        : m_rays(rays), m_max_step(max_step), m_max_dtau(max_dtau) {
+    ColumnOperator::ColumnOperator(const RaySet& rays, int num_stokes,
+                                   double max_step, double max_dtau)
+        : m_rays(rays), m_num_stokes(num_stokes), m_max_step(max_step),
+          m_max_dtau(max_dtau) {
+        if (num_stokes != 1 && num_stokes != 3) {
+            throw std::invalid_argument(
+                "ColumnOperator requires num_stokes = 1 or 3");
+        }
         m_is_ground_out.assign(rays.num_nodes(), 0);
         for (int c = 0; c < rays.num_core(); ++c) {
             m_is_ground_out[rays.ground_out()[c]] = 1;
@@ -81,16 +86,37 @@ namespace sasktran2::curved_column {
         m_max_source_legendre = max_source_legendre;
     }
 
-    void ColumnOperator::build_node_pbar(int num_legendre) {
+    void ColumnOperator::build_node_functions(int num_legendre) {
+        const bool vector = m_num_stokes == 3;
         Eigen::VectorXd values(num_legendre);
+        Eigen::VectorXd p(num_legendre);
+        Eigen::VectorXd r(num_legendre);
+        Eigen::VectorXd t(num_legendre);
+        std::unique_ptr<GeneralisedRecurrence> functions;
+        if (vector) {
+            functions = std::make_unique<GeneralisedRecurrence>(num_legendre);
+            m_node_r.resize(num_legendre);
+            m_node_t.resize(num_legendre);
+        }
         m_node_pbar.resize(num_legendre);
         for (int m = 0; m < num_legendre; ++m) {
-            m_node_pbar[m].resize(m_rays.num_nodes(), num_legendre - m);
+            const int lm = num_legendre - m;
+            m_node_pbar[m].resize(m_rays.num_nodes(), lm);
+            if (vector) {
+                m_node_r[m].resize(m_rays.num_nodes(), lm);
+                m_node_t[m].resize(m_rays.num_nodes(), lm);
+            }
             for (int node = 0; node < m_rays.num_nodes(); ++node) {
-                pbar(num_legendre, m, m_rays.node_mu()[node],
-                     values.head(num_legendre - m));
-                m_node_pbar[m].row(m_node_slot[node]) =
-                    values.head(num_legendre - m).transpose();
+                const double mu = m_rays.node_mu()[node];
+                const int slot = m_node_slot[node];
+                pbar(num_legendre, m, mu, values.head(lm));
+                m_node_pbar[m].row(slot) = values.head(lm).transpose();
+                if (vector) {
+                    functions->evaluate(num_legendre, m, mu, p.data(), r.data(),
+                                        t.data());
+                    m_node_r[m].row(slot) = r.head(lm).transpose();
+                    m_node_t[m].row(slot) = t.head(lm).transpose();
+                }
             }
         }
         m_table_legendre = num_legendre;
@@ -156,6 +182,7 @@ namespace sasktran2::curved_column {
     void ColumnOperator::build(const ColumnOptics& optics) {
         const int n = m_rays.num_levels();
         const int num_nodes = m_rays.num_nodes();
+        const bool vector = m_num_stokes == 3;
         if (optics.extinction.size() != n) {
             throw std::invalid_argument("ColumnOperator::build requires "
                                         "extinction.size() == num_levels");
@@ -172,11 +199,29 @@ namespace sasktran2::curved_column {
             throw std::invalid_argument(
                 "ColumnOperator::build requires legendre.cols() == num_levels");
         }
+        if (vector) {
+            for (const Eigen::MatrixXd* greek :
+                 {&optics.a2, &optics.a3, &optics.b1}) {
+                if (greek->rows() != optics.legendre.rows() ||
+                    greek->cols() != n) {
+                    throw std::invalid_argument(
+                        "ColumnOperator::build requires a2, a3 and b1 with "
+                        "the shape of legendre when num_stokes = 3");
+                }
+            }
+        }
 
         m_built = false; // until every mode is factorised
         int num_legendre = 1;
         for (int l = 0; l < optics.legendre.rows(); ++l) {
-            if (optics.legendre.row(l).cwiseAbs().maxCoeff() > 1e-12) {
+            double largest = optics.legendre.row(l).cwiseAbs().maxCoeff();
+            if (vector) {
+                largest =
+                    std::max({largest, optics.a2.row(l).cwiseAbs().maxCoeff(),
+                              optics.a3.row(l).cwiseAbs().maxCoeff(),
+                              optics.b1.row(l).cwiseAbs().maxCoeff()});
+            }
+            if (largest > 1e-12) {
                 num_legendre = l + 1;
             }
         }
@@ -184,10 +229,15 @@ namespace sasktran2::curved_column {
         m_albedo = optics.albedo;
         m_ssa = optics.ssa;
         m_legendre = optics.legendre.topRows(num_legendre);
+        if (vector) {
+            m_a2 = optics.a2.topRows(num_legendre);
+            m_a3 = optics.a3.topRows(num_legendre);
+            m_b1 = optics.b1.topRows(num_legendre);
+        }
 
         build_substeps(optics);
         if (num_legendre > m_table_legendre) {
-            build_node_pbar(num_legendre);
+            build_node_functions(num_legendre);
         }
 
         m_response.setZero(num_nodes, n);
@@ -197,35 +247,63 @@ namespace sasktran2::curved_column {
         m_lu.assign(num_legendre, {});
         m_coupling.assign(num_legendre, {});
 
-        if (!m_recurrence || m_recurrence->max_legendre() < num_legendre) {
+        if (vector) {
+            if (!m_generalised ||
+                m_generalised->max_legendre() < num_legendre) {
+                m_generalised =
+                    std::make_unique<GeneralisedRecurrence>(num_legendre);
+            }
+        } else if (!m_recurrence ||
+                   m_recurrence->max_legendre() < num_legendre) {
             m_recurrence = std::make_unique<PbarRecurrence>(num_legendre);
         }
         std::vector<double> pq(num_legendre);
+        std::vector<double> rq(num_legendre);
+        std::vector<double> tq(num_legendre);
         const int num_visits = static_cast<int>(m_visit.size());
         std::vector<int> block_ptr(n + 1);
         std::vector<int> cursor(n);
         std::vector<int> block_row;
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
-            const int core = n * lm;
+            const int components = num_components(m);
+            const int per_level = lm * components;
+            const int core = n * per_level;
             const int size = core + (m == 0 ? 1 : 0);
 
-            // scale = ssa * beta_l: source per unit psi
-            RowMatrix scale(n, lm);
-            for (int j = 0; j < n; ++j) {
-                for (int li = 0; li < lm; ++li) {
-                    scale(j, li) = m_ssa(j) * m_legendre(m + li, j);
+            // Column s of ssa * B_l: the (I, Q, U) source coefficients per
+            // unit psi_l^m component s at level j.  B_l = [[a1, b1, 0],
+            // [b1, a2, 0], [0, 0, a3]]; one component (a1) without
+            // polarisation.
+            auto source_column = [&](int j, int l, int s) {
+                Eigen::Vector3d column = Eigen::Vector3d::Zero();
+                if (!vector) {
+                    column(0) = m_legendre(l, j);
+                } else if (s == 0) {
+                    column << m_legendre(l, j), m_b1(l, j), 0.0;
+                } else if (s == 1) {
+                    column << m_b1(l, j), m_a2(l, j), 0.0;
+                } else {
+                    column << 0.0, 0.0, m_a3(l, j);
                 }
-            }
-            Eigen::Map<const Eigen::RowVectorXd> scale_flat(scale.data(), core);
+                return Eigen::Vector3d(m_ssa(j) * column);
+            };
 
-            // Only moments with a source are columns of K
+            // Only moment components with a source are columns of K
             std::vector<int>& active = m_active[m];
             std::vector<int>& inactive = m_inactive[m];
+            std::vector<Eigen::Vector3d> active_columns;
             for (int i = 0; i < core; ++i) {
-                const bool source = std::abs(scale_flat(i)) > kNoSource &&
-                                    m + i % lm < m_max_source_legendre;
+                const int j = i / per_level;
+                const int li = (i % per_level) / components;
+                const int s = i % components;
+                const Eigen::Vector3d column = source_column(j, m + li, s);
+                const bool source = column.cwiseAbs().maxCoeff() > kNoSource &&
+                                    m + li < m_max_source_legendre;
                 (source ? active : inactive).push_back(i);
+                if (source) {
+                    active_columns.push_back(column);
+                }
             }
             const int num_sources = static_cast<int>(active.size());
             if (m == 0) {
@@ -237,15 +315,20 @@ namespace sasktran2::curved_column {
             }
             // Active sources are level-major: those on level j are
             // level_start[j] .. level_start[j + 1] - 1, with orders
-            // m + active_li[k].
-            Eigen::RowVectorXd active_scale(num_sources);
+            // m + active_li[k] and (I, Q, U) coefficients
+            // (scale_i, scale_q, scale_u)(k).
+            Eigen::RowVectorXd scale_i(num_sources);
+            Eigen::RowVectorXd scale_q = Eigen::RowVectorXd::Zero(num_sources);
+            Eigen::RowVectorXd scale_u = Eigen::RowVectorXd::Zero(num_sources);
             std::vector<int> active_li(num_sources);
             std::vector<int> level_start(n + 2, 0);
             std::vector<int> level_max_li(n + 1, -1);
             for (int k = 0; k < num_sources; ++k) {
-                const int j = active[k] / lm;
-                active_li[k] = active[k] % lm;
-                active_scale(k) = scale_flat(active[k]);
+                const int j = active[k] / per_level;
+                active_li[k] = (active[k] % per_level) / components;
+                scale_i(k) = active_columns[k](0);
+                scale_q(k) = active_columns[k](1);
+                scale_u(k) = active_columns[k](2);
                 ++level_start[j + 1];
                 level_max_li[j] = std::max(level_max_li[j], active_li[k]);
             }
@@ -255,30 +338,32 @@ namespace sasktran2::curved_column {
 
             // The sweep stores each node's scaled response to the active
             // sources (then for m = 0 its response to the surface radiance)
-            // as a row of flat, a block of consecutive visits at a time.
-            // Within a block the rows are grouped by level, and project holds
-            // the matching -(w / 2) pbar(l, m, mu_node), so project^T flat
-            // over a level's rows adds the block's part of that level's rows
-            // of -(A G D).
-            const std::size_t row_bytes = sizeof(double) * num_active;
+            // as `components` rows of flat (I, Q, U), a block of consecutive
+            // visits at a time.  Within a block the rows are grouped by
+            // level, and project holds the matching rows of
+            // -(w / 2) Pi_l^m(mu_node), so project^T flat over a level's rows
+            // adds the block's part of that level's rows of -(A G D).
+            const std::size_t visit_bytes =
+                sizeof(double) * num_active * components;
             const int capacity = static_cast<int>(std::max<std::size_t>(
-                1, std::min<std::size_t>(m_assembly_bytes / row_bytes,
+                1, std::min<std::size_t>(m_assembly_bytes / visit_bytes,
                                          num_visits)));
+            const int capacity_rows = capacity * components;
             const std::size_t flat_size =
-                static_cast<std::size_t>(capacity) * num_active;
+                static_cast<std::size_t>(capacity_rows) * num_active;
             if (m_flat_buffer.size() < flat_size) {
                 m_flat_buffer.resize(flat_size);
             }
             const std::size_t project_size =
-                static_cast<std::size_t>(capacity) * lm;
+                static_cast<std::size_t>(capacity_rows) * per_level;
             if (m_project_buffer.size() < project_size) {
                 m_project_buffer.resize(project_size);
             }
             block_row.resize(capacity);
-            Eigen::Map<RowMatrix> flat(m_flat_buffer.data(), capacity,
+            Eigen::Map<RowMatrix> flat(m_flat_buffer.data(), capacity_rows,
                                        num_active);
-            Eigen::Map<RowMatrix> project(m_project_buffer.data(), capacity,
-                                          lm);
+            Eigen::Map<RowMatrix> project(m_project_buffer.data(),
+                                          capacity_rows, per_level);
             const auto node_pbar = m_node_pbar[m].leftCols(lm);
             // -K for every row and the active columns
             Eigen::MatrixXd kernel = Eigen::MatrixXd::Zero(size, num_active);
@@ -302,42 +387,87 @@ namespace sasktran2::curved_column {
                     const int slot = m_visit[v];
                     const int row = cursor[m_slot_level[slot]]++;
                     block_row[v - block_first] = row;
-                    project.row(row) =
-                        -m_slot_half_weight(slot) * node_pbar.row(slot);
+                    const double half_weight = m_slot_half_weight(slot);
+                    if (!vector) {
+                        project.row(row) = -half_weight * node_pbar.row(slot);
+                        continue;
+                    }
+                    // Rows (I, Q[, U]) of -(w / 2) Pi_l: I -> psi_I with P;
+                    // Q -> psi_Q with R, psi_U with -T; U -> psi_Q with -T,
+                    // psi_U with R.
+                    const int first = row * components;
+                    project.middleRows(first, components).setZero();
+                    for (int li = 0; li < lm; ++li) {
+                        const double p = m_node_pbar[m](slot, li);
+                        const double r = m_node_r[m](slot, li);
+                        const double t = m_node_t[m](slot, li);
+                        project(first, li * components) = -half_weight * p;
+                        project(first + 1, li * components + 1) =
+                            -half_weight * r;
+                        if (components == 3) {
+                            project(first + 1, li * components + 2) =
+                                half_weight * t;
+                            project(first + 2, li * components + 1) =
+                                half_weight * t;
+                            project(first + 2, li * components + 2) =
+                                -half_weight * r;
+                        }
+                    }
                 }
             };
             auto finish_block = [&]() {
                 for (int level = 0; level < n; ++level) {
-                    const int start = block_ptr[level];
-                    const int count = block_ptr[level + 1] - start;
+                    const int start = block_ptr[level] * components;
+                    const int count =
+                        (block_ptr[level + 1] - block_ptr[level]) * components;
                     if (count > 0) {
-                        kernel.middleRows(level * lm, lm).noalias() +=
+                        kernel.middleRows(level * per_level, per_level)
+                            .noalias() +=
                             project.middleRows(start, count).transpose() *
                             flat.middleRows(start, count);
                     }
                 }
             };
 
-            // response(k): radiance at the current node per unit active
-            // source coefficient k; isotropic(j) (m = 0 only): per unit
-            // isotropic source at level j, whatever the active set
-            Eigen::RowVectorXd response = Eigen::RowVectorXd::Zero(num_sources);
+            // Path integrals at the current node per active source k of
+            // P_l (path_p), and with polarisation of R_l and T_l, for unit
+            // source coefficients; isotropic(j) (m = 0 only): per unit
+            // isotropic source at level j, whatever the active set.
+            Eigen::RowVectorXd path_p = Eigen::RowVectorXd::Zero(num_sources);
+            Eigen::RowVectorXd path_r =
+                Eigen::RowVectorXd::Zero(vector ? num_sources : 0);
+            Eigen::RowVectorXd path_t =
+                Eigen::RowVectorXd::Zero(vector ? num_sources : 0);
             Eigen::RowVectorXd isotropic =
                 Eigen::RowVectorXd::Zero(m == 0 ? n : 0);
             double ground = 0.0;
 
-            // Stores the node's scaled response.
+            // Stores the node's scaled (I, Q, U) response: the source
+            // Pi_l(mu) (scale_i, scale_q, scale_u) integrated along the path.
             auto deposit = [&](int node) {
                 const int slot = m_node_slot[node];
                 eigen_assert(visit < num_visits && m_visit[visit] == slot);
                 if (visit == block_end) {
                     start_block();
                 }
-                const int row = block_row[visit - block_first];
-                flat.row(row).head(num_sources) =
-                    response.cwiseProduct(active_scale);
+                const int row = block_row[visit - block_first] * components;
+                flat.row(row).head(num_sources) = path_p.cwiseProduct(scale_i);
+                if (components >= 2) {
+                    flat.row(row + 1).head(num_sources) =
+                        path_r.cwiseProduct(scale_q) -
+                        path_t.cwiseProduct(scale_u);
+                }
+                if (components == 3) {
+                    flat.row(row + 2).head(num_sources) =
+                        path_r.cwiseProduct(scale_u) -
+                        path_t.cwiseProduct(scale_q);
+                }
                 if (m == 0) {
+                    // the surface radiance is unpolarised
                     flat(row, num_sources) = ground;
+                    if (components == 2) {
+                        flat(row + 1, num_sources) = 0.0;
+                    }
                     m_response.row(slot) = isotropic;
                     m_ground_response(slot) = ground;
                     const int c = m_slot_ground_in[slot];
@@ -359,13 +489,17 @@ namespace sasktran2::curved_column {
                 const int b = m_rays.seg_to()[s];
                 const int j0 = m_rays.seg_layer()[s];
                 if (a != previous) { // a new ray starts at node a
-                    response.setZero();
+                    path_p.setZero();
+                    path_r.setZero();
+                    path_t.setZero();
                     isotropic.setZero();
                     ground = m_is_ground_out[a] ? 1.0 : 0.0;
                     deposit(a);
                 }
                 const double trans = m_seg_trans[s];
-                response *= trans;
+                path_p *= trans;
+                path_r *= trans;
+                path_t *= trans;
                 ground *= trans;
                 if (m == 0) {
                     isotropic *= trans;
@@ -381,15 +515,28 @@ namespace sasktran2::curved_column {
                     const int middle = level_start[j0 + 1];
                     const int upper = level_start[j0 + 2];
                     for (int q = m_seg_ptr[s]; q < m_seg_ptr[s + 1]; ++q) {
-                        m_recurrence->evaluate(m + max_li + 1, m, m_sub_mu[q],
-                                               pq.data());
                         const double lo = m_sub_lo[q];
                         const double hi = m_sub_hi[q];
-                        for (int k = lower; k < middle; ++k) {
-                            response(k) += lo * pq[active_li[k]];
+                        if (!vector) {
+                            m_recurrence->evaluate(m + max_li + 1, m,
+                                                   m_sub_mu[q], pq.data());
+                            for (int k = lower; k < middle; ++k) {
+                                path_p(k) += lo * pq[active_li[k]];
+                            }
+                            for (int k = middle; k < upper; ++k) {
+                                path_p(k) += hi * pq[active_li[k]];
+                            }
+                            continue;
                         }
-                        for (int k = middle; k < upper; ++k) {
-                            response(k) += hi * pq[active_li[k]];
+                        m_generalised->evaluate(m + max_li + 1, m, m_sub_mu[q],
+                                                pq.data(), rq.data(),
+                                                tq.data());
+                        for (int k = lower; k < upper; ++k) {
+                            const double w = k < middle ? lo : hi;
+                            const int li = active_li[k];
+                            path_p(k) += w * pq[li];
+                            path_r(k) += w * rq[li];
+                            path_t(k) += w * tq[li];
                         }
                     }
                 }
@@ -428,6 +575,7 @@ namespace sasktran2::curved_column {
         const int n = m_rays.num_levels();
         const int num_legendre = m_num_legendre;
         const int num_columns = static_cast<int>(cos_sza.size());
+        const bool vector = m_num_stokes == 3;
         if (transmission.rows() != n || transmission.cols() != num_columns) {
             throw std::invalid_argument(
                 "ColumnOperator::solve requires transmission to be "
@@ -443,28 +591,43 @@ namespace sasktran2::curved_column {
             solutions[k].ground_radiance_diffuse = 0.0;
         }
 
-        // forcing(slot, k * L + l) = H (ssa * beta_l * T_k): path integral of
-        // the singly scattered source for Legendre order l in column k
-        Eigen::MatrixXd weights(n, num_columns * num_legendre);
-        for (int k = 0; k < num_columns; ++k) {
-            for (int l = 0; l < num_legendre; ++l) {
-                weights.col(k * num_legendre + l) =
-                    (m_ssa.array() * m_legendre.row(l).transpose().array() *
-                     transmission.col(k).array())
-                        .matrix();
+        // forcing(slot, k * L + l) = H (ssa * a1_l * T_k): path integral of
+        // the singly scattered source for Legendre order l in column k;
+        // forcing_b1 likewise with b1.  The unpolarised sun scatters into
+        // B_l Pi_l(-mu0) e_I = P_l(-mu0) (a1_l, b1_l, 0).
+        auto path_integrals = [&](const Eigen::MatrixXd& coefficients) {
+            Eigen::MatrixXd weights(n, num_columns * num_legendre);
+            for (int k = 0; k < num_columns; ++k) {
+                for (int l = 0; l < num_legendre; ++l) {
+                    weights.col(k * num_legendre + l) =
+                        (m_ssa.array() *
+                         coefficients.row(l).transpose().array() *
+                         transmission.col(k).array())
+                            .matrix();
+                }
             }
-        }
-        const Eigen::MatrixXd forcing = m_response * weights;
+            return Eigen::MatrixXd(m_response * weights);
+        };
+        const Eigen::MatrixXd forcing = path_integrals(m_legendre);
+        const Eigen::MatrixXd forcing_b1 =
+            vector ? path_integrals(m_b1) : Eigen::MatrixXd();
 
         Eigen::VectorXd ps(num_legendre);
         Eigen::VectorXd coefficient(num_legendre);
         Eigen::MatrixXd radiance(m_rays.num_nodes(), num_columns);
+        Eigen::MatrixXd radiance_q(vector ? m_rays.num_nodes() : 0,
+                                   num_columns);
+        Eigen::MatrixXd radiance_u(vector ? m_rays.num_nodes() : 0,
+                                   num_columns);
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
-            const int core = n * lm;
+            const int components = num_components(m);
+            const int per_level = lm * components;
+            const int core = n * per_level;
             const auto node_pbar = m_node_pbar[m].leftCols(lm);
             const double norm = (m == 0 ? 1.0 : 2.0) / (4.0 * kPi);
-            // first-order radiance at every node: exact scattering angle
+            // first-order radiance at every node: exact scattering angle,
+            // Pi_l(mu_node) B_l Pi_l(-mu0) e_I
             for (int k = 0; k < num_columns; ++k) {
                 pbar(num_legendre, m, cos_sza(k), ps.head(lm));
                 for (int li = 0; li < lm; ++li) {
@@ -479,18 +642,62 @@ namespace sasktran2::curved_column {
                 if (m == 0) {
                     radiance.col(k) += m_ground_response * direct(k);
                 }
+                if (vector) {
+                    const auto f_b1 =
+                        forcing_b1.middleCols(k * num_legendre + m, lm).array();
+                    radiance_q.col(k).noalias() =
+                        (m_node_r[m].leftCols(lm).array() * f_b1).matrix() *
+                        coefficient.head(lm);
+                    radiance_u.col(k).noalias() =
+                        -(m_node_t[m].leftCols(lm).array() * f_b1).matrix() *
+                        coefficient.head(lm);
+                }
             }
 
             // its moments at every level, and the surface flux
+            Eigen::MatrixXd rhs(core + (m == 0 ? 1 : 0), num_columns);
             const Eigen::MatrixXd weighted =
                 m_slot_half_weight.asDiagonal() * radiance;
-            Eigen::MatrixXd rhs(core + (m == 0 ? 1 : 0), num_columns);
-            for (int level = 0; level < n; ++level) {
-                const int start = m_level_ptr[level];
-                const int count = m_level_ptr[level + 1] - start;
-                rhs.middleRows(level * lm, lm).noalias() =
-                    node_pbar.middleRows(start, count).transpose() *
-                    weighted.middleRows(start, count);
+            if (!vector) {
+                for (int level = 0; level < n; ++level) {
+                    const int start = m_level_ptr[level];
+                    const int count = m_level_ptr[level + 1] - start;
+                    rhs.middleRows(level * lm, lm).noalias() =
+                        node_pbar.middleRows(start, count).transpose() *
+                        weighted.middleRows(start, count);
+                }
+            } else {
+                // psi_I = 1/2 sum w P I, psi_Q = 1/2 sum w (R Q - T U),
+                // psi_U = 1/2 sum w (-T Q + R U)
+                const Eigen::MatrixXd weighted_q =
+                    m_slot_half_weight.asDiagonal() * radiance_q;
+                const Eigen::MatrixXd weighted_u =
+                    m_slot_half_weight.asDiagonal() * radiance_u;
+                const auto node_r = m_node_r[m].leftCols(lm);
+                const auto node_t = m_node_t[m].leftCols(lm);
+                for (int level = 0; level < n; ++level) {
+                    const int start = m_level_ptr[level];
+                    const int count = m_level_ptr[level + 1] - start;
+                    const auto p = node_pbar.middleRows(start, count);
+                    const auto r = node_r.middleRows(start, count);
+                    const auto t = node_t.middleRows(start, count);
+                    const auto wi = weighted.middleRows(start, count);
+                    const auto wq = weighted_q.middleRows(start, count);
+                    const auto wu = weighted_u.middleRows(start, count);
+                    const Eigen::MatrixXd moment_i = p.transpose() * wi;
+                    const Eigen::MatrixXd moment_q =
+                        r.transpose() * wq - t.transpose() * wu;
+                    const Eigen::MatrixXd moment_u =
+                        r.transpose() * wu - t.transpose() * wq;
+                    for (int li = 0; li < lm; ++li) {
+                        const int row = level * per_level + li * components;
+                        rhs.row(row) = moment_i.row(li);
+                        rhs.row(row + 1) = moment_q.row(li);
+                        if (components == 3) {
+                            rhs.row(row + 2) = moment_u.row(li);
+                        }
+                    }
+                }
             }
             if (m == 0) {
                 rhs.row(core).setZero();
@@ -525,7 +732,7 @@ namespace sasktran2::curved_column {
             }
             for (int k = 0; k < num_columns; ++k) {
                 solutions[k].psi[m] =
-                    Eigen::Map<const RowMatrix>(u.col(k).data(), n, lm);
+                    Eigen::Map<const RowMatrix>(u.col(k).data(), n, per_level);
                 if (m == 0) {
                     solutions[k].ground_radiance_diffuse = u(core, k);
                 }
