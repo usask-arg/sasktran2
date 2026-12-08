@@ -680,7 +680,9 @@ def test_load_dataset_caches_each_file_until_it_changes(
     assert (second.extinction_per_m.values >= 0).all()
 
     changed = catalogue.copy(deep=True)
-    changed["extinction_per_m"] = 2 * changed.extinction_per_m
+    # Keep the units attribute, which older xarray drops after arithmetic.
+    with xr.set_options(keep_attrs=True):
+        changed["extinction_per_m"] = 2 * changed.extinction_per_m
     changed.attrs["note"] = "rebuilt"
     changed.to_netcdf(catalogue_path)
     status = catalogue_path.stat()
@@ -912,7 +914,8 @@ def test_invalid_catalogue(catalogue, tmp_path, change, message):
     elif change == "species":
         catalogue = catalogue.drop_vars("species_extinction_550nm_per_m")
     else:
-        catalogue["relative_humidity"] = catalogue.relative_humidity + 1.0
+        with xr.set_options(keep_attrs=True):
+            catalogue["relative_humidity"] = catalogue.relative_humidity + 1.0
     path = tmp_path / "invalid.nc"
     catalogue.to_netcdf(path)
     with pytest.raises(ValueError, match=message):
