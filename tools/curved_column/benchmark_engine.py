@@ -71,7 +71,10 @@ if __name__ == "__main__":
             scenes.add_aerosol(scenes.rayleigh_optics(np.linspace(450.0, 750.0, 4))),
         ),
     ):
-        print(f"\n{label}; limb SZA {SZA:.0f}, azimuth {RELAZ:.0f}; one thread", flush=True)
+        print(
+            f"\n{label}; limb SZA {SZA:.0f}, azimuth {RELAZ:.0f}; one thread",
+            flush=True,
+        )
         single, _, _ = run(optics, sk.MultipleScatterSource.NoSource, 1)
         reference, _, ref_ms = run(
             optics, sk.MultipleScatterSource.SuccessiveOrders, 5, 590
@@ -86,7 +89,9 @@ if __name__ == "__main__":
             radiance, construct, per_wavelength = run(
                 optics, source, num_sza, num_directions
             )
-            error = 100 * np.max(np.abs(radiance - single - ms_reference) / ms_reference)
+            error = 100 * np.max(
+                np.abs(radiance - single - ms_reference) / ms_reference
+            )
             print(
                 f"  {name:26s} {construct:10.2f}   {per_wavelength:14.2f}   {error:12.2f}",
                 flush=True,
