@@ -1,0 +1,382 @@
+# Curved-Column Delta-M, Polarisation and Derivatives — Design
+
+Date: 2026-12-08. Status: design agreed, not implemented.
+Builds on: `docs/specs/2026-12-08-curved-column-multiple-scatter-design.md`
+(the "main spec"; its sections are cited as "main §n").
+
+## 1. Goal, scope and order
+
+Add to the `CurvedColumn` multiple-scatter source, before any further speed
+work:
+
+1. **Delta-M scaling** (`Config.delta_m_scaling`).
+2. **Polarisation**, `num_stokes` = 3 (I, Q, U). The engine supports only 1
+   and 3 (`config.cpp:41`, `engine.cpp:1109-1110`).
+3. **Derivatives**: native JVP and VJP (`Engine.linearize`) and the full
+   `wf_*` Jacobian (`Engine.calculate_radiance(derivatives=True)`), for 1 and
+   3 Stokes components, with and without delta-M.
+
+The point of doing these first is to settle the operator's final structure;
+speed is measured but not optimised here.
+
+**Out of scope:** BRDF surfaces, emission, refraction of the internal rays
+(the line of sight may still be refracted), derivatives through the geometry
+(the SZA grid and ray set are fixed for a given viewing geometry).
+
+**Order of work.** Each step ends with green C++ and Python suites.
+
+| Step | Content | Starts when |
+|---|---|---|
+| 0 | Rebase onto `upstream/main` | now |
+| 1 | Delta-M, scalar (section 3) | step 0 done |
+| 2 | Polarisation forward model, including delta-M for Q/U (section 4) | step 1 done |
+| 3 | Derivatives for 1 and 3 Stokes components (section 5) | gate P2 (plane-parallel limit against DO) passes for the vector source |
+
+Derivatives come last so that the tangent and reverse sweeps are written once,
+for the Stokes-blocked operator.
+
+## 2. Step 0: rebase onto `upstream/main`
+
+The branch was cut at `269357ac` (2026-10-01). `upstream/main`
+(`usask-arg/sasktran2`, `85147f2e`, Release 2026.11.0) is 13 commits ahead,
+including:
+
+- `922f3156` (#310) **signed Stokes basis rotations**: sources deliver Stokes
+  vectors in the observer frame, whose Q reference lies in the plane of the
+  observer position and the look vector; output rotates from there to the
+  requested basis (`geometry.cpp` `stokes_rotation`, `output.cpp`).
+- `8e233005` (#309) frame-aligned successive-orders grids (the vector
+  reference in gate P3 uses successive orders).
+- #305, #311 solar refraction and per-layer phase geometry in the
+  single-scatter source.
+
+Files changed on both sides: `cpp/include/sasktran2/config.h`,
+`cpp/include/sasktran2/output.h`, `cpp/lib/tests/CMakeLists.txt`,
+`rust/sasktran2-py-ext/src/config.rs`, `rust/sasktran2-rs/src/bindings/config.rs`,
+`src/sasktran2/config.py`, `src/sasktran2/engine.py`, `src/sasktran2/orbital.py`.
+The branch is not pushed, so it is rebased rather than merged. After the
+rebase the curved-column timings of main §6.1 are re-measured once to check
+that nothing moved.
+
+## 3. Delta-M
+
+### 3.1 What the engine already does
+
+`Atmosphere::apply_delta_m_scaling(order)` (`cpp/lib/atmosphere/atmosphere.cpp:69-213`),
+called from Python with `order = num_streams` (`src/sasktran2/atmosphere.py:911-920`)
+whenever more moments are stored than `num_streams`, overwrites the storage
+with a "half" delta-M scaling:
+
+- `f = a1_N / (2N + 1)` per level and wavelength, N = `num_streams`, and its
+  derivative `d_f` per scattering group;
+- extinction `k* = (1 − ω f) k` and single-scatter albedo
+  `ω* = ω (1 − f) / (1 − ω f)`;
+- every stored Greek coefficient (a1, a2, a3, b1) divided by `1 − f`, which
+  completes the single-scatter (TMS) correction;
+- the derivative mappings re-expressed for `k*` and `ω*`.
+
+`applied_f_order` stays −1 when no scaling was applied
+(`grid_storage.h:97-98`).
+
+Multiple-scatter sources then subtract `(2l + 1) f / (1 − f)` from a1, a2 and
+a3 (not b1): discrete ordinates at intake (`sktran_do_layerarray.cpp:396-418`),
+successive orders in its scattering assembler
+(`scattering_assembler.cpp:135-158`, with derivative
+`(2l + 1) d_f / (1 − f)²`).
+
+### 3.2 Curved column with delta-M
+
+When `storage.applied_f_order = N > 0`:
+
+- extinction and single-scatter albedo are the stored `k*` and `ω*` (as now:
+  the source reads the storage), so the solar transmission and the ray sweep
+  use `k*`;
+- the moments are `β*_l = β_stored,l − (2l + 1) f / (1 − f)` for the a1, a2
+  and a3 rows, `β*_l = β_stored,l` for b1;
+- **only orders l < N are used anywhere** in the source: the operator, the
+  first-order forcing and the line-of-sight reconstruction. This is the
+  delta-M truncation: the forward peak is carried by the direct beam, and the
+  single-scatter source evaluates the full phase function (TMS).
+
+So with delta-M, `num_streams` truncates the phase function for the diffuse
+field; without delta-M it keeps its present meaning, a cap on the orders that
+scatter again while higher orders still enter the first and last scattering
+(main §4.5). Both behaviours are documented in `Config.multiple_scatter_source`
+and `Config.delta_m_scaling`.
+
+`Config` stops rejecting `delta_m_scaling` for curved column
+(`config.cpp:142-153`). If no scaling is applied (too few stored moments; the
+atmosphere logs this), the source behaves as without delta-M.
+
+### 3.3 Gates
+
+- **M1 (no-op):** a phase function with `a1_N = 0` at every level gives
+  `f = 0`; delta-M on and off then agree to rounding (C++ and engine).
+- **M2 (convention):** in the plane-parallel limit (gate P2's set-up), curved
+  column with delta-M against discrete ordinates with delta-M at the same
+  `num_streams`, within 0.2 % of the multiple-scatter I, scalar and (after
+  step 2) vector.
+- **M3 (accuracy):** limb rays, total radiance (single-scatter TMS plus curved
+  column) against successive orders with 590 directions and all moments,
+  without delta-M:
+  - the g = 0.7 aerosol of main §6.1 (`tools/curved_column/scenes.py`
+    `add_aerosol`, Henyey-Greenstein) with 16 and 32 moments at N = 8 and 16;
+  - `add_aerosol(g=0.85, nmom=64)` at N = 16.
+
+  Each within 1 % of the multiple-scatter signal. The table in the spec
+  reports these next to the capped results without delta-M.
+
+## 4. Polarisation (`num_stokes` = 3)
+
+### 4.1 Expansion and conventions
+
+The conventions are those of the discrete-ordinates source, so that both
+sources agree in the plane-parallel limit:
+
+- Greek coefficients a1, a2, a3, b1 are stored interleaved in `leg_coeff`
+  with stride 4 (`grid_storage.h:114-120`), de Rooij/Hovenier normalisation
+  (a1_0 = 1).
+- Generalised spherical functions as in `LegendrePhaseContainer<3>::fill`
+  (`sktran_do_polarization_types.h:90-119`): `P = d^l_{m,0}`,
+  `R = −½ (d^l_{m,2} + d^l_{m,−2})`, `T = −½ (d^l_{m,2} − d^l_{m,−2})`.
+- With `Π^m_l(μ) = [[P, 0, 0], [0, R, −T], [0, −T, R]]` (symmetric) and
+  `B_l = [[a1, b1, 0], [b1, a2, 0], [0, 0, a3]]` (stored b1), the mode-m phase
+  matrix is `Σ_l Π^m_l(μ) B_l Π^m_l(μ')`. This reproduces
+  `lp_triple_product` (`sktran_do_lpproduct.h:22-79`) after the b1 negation
+  discrete ordinates applies at intake.
+- I and Q expand in `cos(mφ)`, U in `sin(mφ)`.
+- `P = d^l_{m,0}` should equal the existing `pbar(l, m, μ)` (Condon–Shortley
+  phase); a unit test checks this.
+
+A recurrence for `d^l_{m,±2}` with precomputed coefficients is added next to
+`PbarRecurrence` (`legendre.h`) and tested against `WignerDCalculator`.
+
+### 4.2 Operator
+
+Per mode m, the unknowns are Stokes vectors of moments per level and order:
+I and Q for m = 0 (T vanishes for m = 0 and U carries `sin 0`, so U is
+identically zero), I, Q and U for m ≥ 1, plus the surface radiance for m = 0.
+System sizes are `2 N L + 1` (m = 0) and `3 N L` (m ≥ 1).
+
+`K = A G D` keeps its form (main §4.5):
+
+- **A** (projection, `½ w Π^m_l(μ_node)`) and **G** (ray sweep) are
+  block-diagonal: an I block using P, and a QU block using R and T. The QU
+  sweep needs two path integrals per source (of R and of T), so the sweep
+  costs about 3× the scalar one.
+- **D** is `ω B_l` per level and order, the only coupling between I and Q.
+- Attenuation is scalar (unpolarised extinction), so transmissions are
+  shared by all components.
+- Pruning (main §4.5) applies per level, order and Stokes component, using the
+  entries of `ω B_l`; the `num_streams` cap (or the delta-M truncation)
+  applies per order.
+- The Lambertian surface depolarises: its row and column couple to I only.
+
+### 4.3 First-order forcing and the line of sight
+
+- The sun is unpolarised. The first-order source per level and order is
+  `ω T Π^m_l(μ0) B_l e_I`, i.e. two channels, `ω a1 T` and `ω b1 T`, in place
+  of the scalar `ω β T`. The forcing integrals `H` (main §3.6) are applied to
+  both.
+- The scattering angle and the rotation between the scattering plane and the
+  ray's plane are both constant along a straight ray, so the forcing keeps the
+  "exact angle at the node" form of main §3.6.
+- On the line of sight the source is reconstructed in the local meridian
+  plane. The local meridian plane of a straight line of sight in a spherical
+  atmosphere is the observer's plane (and a refracted ray stays in it), which
+  is the frame #310 asks sources to deliver in; no rotation is applied, as in
+  discrete ordinates.
+- The curved-column source uses `φ = π − saz` where discrete ordinates uses
+  `saz`; `cos(m(π − saz)) = (−1)^m cos(m saz)` and
+  `sin(m(π − saz)) = −(−1)^m sin(m saz)`, so U needs one extra sign relative to
+  the scalar convention. Gates P2 and P4 pin it.
+
+### 4.4 Gates
+
+- **P1 (scalar consistency):** with only a1 non-zero, the vector operator
+  reproduces the scalar operator's I to 1e-12 and gives Q = U = 0 (C++).
+- **P2 (plane-parallel limit):** the engine with curved column at an Earth
+  radius of 1e9 m against discrete ordinates in plane-parallel geometry,
+  `num_stokes` = 3: Rayleigh with albedo 0 and 0.3; Rayleigh plus the g = 0.7
+  Henyey-Greenstein aerosol (a1 only, so Q and U come from Rayleigh); Rayleigh
+  plus a Mie aerosol computed with sasktran2's own Mie code (all four Greek
+  coefficients non-zero); ground-viewing rays at relative azimuths 0, 45, 90
+  and 180°. Multiple-scatter
+  I, Q and U within 0.2 % of the multiple-scatter I. This also checks the sign
+  of Q and U against the single-scatter source, since the comparison is of
+  total radiance.
+- **P3 (limb):** against successive orders with `num_stokes` = 3 and 590
+  directions, Rayleigh and the two aerosols of P2, 5 SZA columns: Q and U within
+  1 % of the multiple-scatter I (scalar I is at 0.46-0.87 %, main §6.1).
+- **P4 (scene rotation):** the rotated-scene check of
+  `tests/engine/test_stokes_basis.py` (arrives with the rebase) passes with
+  curved column as the multiple-scatter source.
+
+The Python reference solver stays scalar: a second implementation of the same
+derivation would not be independent; discrete ordinates and successive orders
+are.
+
+### 4.5 Cost
+
+The LU per mode grows up to 27× and its memory up to 9× (fewer with pruning).
+Measured and recorded in the main spec; not optimised in this work.
+
+## 5. Derivatives
+
+### 5.1 Parameters
+
+The engine's native vector per wavelength (`atmosphere.h:143-177`): extinction
+and single-scatter albedo per level (the delta-M scaled `k*` and `ω*` when
+delta-M is applied; the mappings carry the chain rule), one coefficient per
+scattering group per level whose effect on the stored moments is
+`d_leg_coeff(:, level, wavelength, group)` (all Greek rows when vector) and,
+with delta-M, `d_f`, and the surface derivative entries (Lambertian albedo
+through `d_brdf`). Emission entries are untouched.
+
+With delta-M the moment tangent of a group is
+`d_leg_coeff − (2l + 1) d_f / (1 − f)²` on the a1, a2, a3 rows (as successive
+orders, `scattering_assembler.cpp:145-153`).
+
+### 5.2 What is differentiated
+
+The model exactly as computed, pruning and cap included:
+`(I − K) u = r`, the table `c = ω B u` per SZA column, mode, level and order,
+then on each line-of-sight layer `(1 − e^{−od}) J(c)` and at a surface end
+point the interpolated diffuse ground radiance. Orders at or above the cap
+have `D = 0` in the model and therefore no `dD`; orders removed by the delta-M
+truncation do not exist in the model.
+
+### 5.3 Building blocks
+
+1. **Tangent sweep.** The ray sweep run on given sources without assembling a
+   matrix: for each SZA column the source `D u`, and its tangent from
+   extinction (segment transmissions and sub-step weights, both from the
+   linear-in-altitude extinction of main §4.3) and from `D`. Output: `δK u`
+   and, with the forcing sources `ω a1 T` and `ω b1 T` and
+   `δT = −T (M δk)` through the solar matrix `M`, the tangent of the
+   first-order forcing.
+2. **Reverse sweep.** The transpose of (1): from node cotangents `Aᵀ λ` to
+   source cotangents and extinction gradients, recomputing the forward state
+   ray by ray.
+3. **Solves with the stored factorisation.** Forward for tangents,
+   `transpose().solve()` for adjoints. Inactive moments use the coupling rows:
+   `u_b = r_b + K_ba u_a` forward, and its transpose for adjoints.
+
+### 5.4 JVP
+
+- `calculate_jvp` (the engine calls only this, not `calculate`): forward build
+  and solve, then the tangent sweeps, the right-hand side `δr + δK u`, one
+  solve, and the tangent of the table.
+- `integrated_source_jvp`: `e^{−od} δod J + (1 − e^{−od}) δJ`, with `δod`
+  from the layer's `shell_od.derivative_iterator()` contracted with the
+  tangent.
+- `end_of_ray_source_jvp`: tangent of the ground term.
+
+Cost: about one sweep and one back-substitution per mode and wavelength on top
+of the forward solve.
+
+### 5.5 VJP
+
+- `calculate_vjp`: forward build and solve; zero the per-thread cotangent
+  buffers of the table and the ground values.
+- `integrated_source_vjp` and `end_of_ray_source_vjp`: add the layer's own
+  optical-depth term to the gradient, accumulate the table and ground
+  cotangents in the ray thread's buffer, leave the radiance cotangent
+  unchanged (additive source). `integrated_source` must accept a value-only
+  dual (`deriv` of size 0), as the engine re-runs it in the reverse pass.
+- `finalize_vjp`: sum the thread buffers of this wavelength (the
+  successive-orders pattern, `successive_orders/source.cpp:555-576`), form
+  `ψ̄`, solve the transposed system, then reverse sweeps for the gradients
+  with respect to extinction (through G, the forcing and T), single-scatter
+  albedo, the scattering groups (and `d_f`) and the albedo.
+
+Cost: as the JVP.
+
+### 5.6 Jacobian (`wf_*`)
+
+One adjoint per line of sight and Stokes component, as successive orders does
+(`successive_orders/source.cpp:1007-1029`):
+
+- In Jacobian mode `integrated_source` adds the derivative of its own
+  `(1 − e^{−od})` factor (as the single-scatter source,
+  `singlescattersource.cpp:1208-1220`) and records, in the ray thread's
+  storage, each layer's optical depth and sample.
+- `start_of_ray_source` forms the line of sight's cotangent on the table,
+  attenuating each layer by the optical depth between it and the observer
+  (from the recorded values) and including the ground term, runs one adjoint
+  per Stokes component, and adds the gradient rows to the derivatives.
+- The integrator applies no attenuation after `start_of_ray_source`
+  (`sourceintegrator.cpp` `integrate_ray` attenuates per layer, from the far
+  end towards the observer, before each layer's `integrated_source`); the
+  implementation confirms this with a test against finite differences before
+  relying on it.
+
+Cost: lines of sight × Stokes components adjoints per wavelength, estimated at
+0.1-1 s per wavelength at 66 levels. Batching the adjoints across rays is a
+later speed-up.
+
+### 5.7 Engine wiring
+
+- `supports_linearization` returns true for the Jacobian, JVP and VJP modes.
+- The derivative rejections go: `Engine.calculate_radiance`
+  (`engine.py:233-242`) and the C++ engine (`engine.cpp:720-730`).
+- `tests/engine/test_curved_column.py` tests that assert the rejection are
+  replaced by the tests below.
+- Memory: the per-thread forward state (factorisations, `u`) already exists;
+  new are the per-thread table and ground cotangent buffers and, in Jacobian
+  mode, the per-ray layer record.
+
+### 5.8 Gates
+
+- **D1 (C++, operator):** the tangent of the solve against central finite
+  differences for extinction, single-scatter albedo, moments (including a
+  moment that is zero, i.e. inactive) and albedo, for 1 and 3 Stokes
+  components, with pruning, the cap and delta-M; the adjoint identity
+  `⟨J t, c⟩ = ⟨t, Jᵀ c⟩` to 1e-12 relative; the tangent sweep against finite
+  differences.
+- **D2 (engine, products):** following `tests/engine/test_successive_orders_cpp.py:318-450`:
+  native backends reported; adjoint identity; JVP and VJP equal to
+  `lin.jacobian`; JVP against central finite differences on rebuilt
+  atmospheres; with threads; with and without delta-M; 1 and 3 Stokes
+  components.
+- **D3 (engine, Jacobian):** `calculate_radiance(derivatives=True)` passes
+  `validate_wf` (`src/sasktran2/test_util/wf.py`) for `wf_extinction`,
+  `wf_ssa`, `wf_leg_coeff_*` and `wf_albedo` via constituents, as
+  `tests/weightingfunctions/test_lowlevel.py:318-480` does for other sources.
+
+## 6. Risks and open points
+
+1. **Sign of U.** Section 4.3; settled by gates P2 and P4, not by derivation.
+2. **Sign of b1.** Production Rayleigh stores `b1_2 = +√6 (1 − δ)/(2 + δ)`;
+   the discrete-ordinates test harness stores the negative
+   (`cpp/lib/tests/sktran_disco/test_util.cpp:89-90`), and no existing test
+   was found confirming that discrete ordinates, single scatter and successive
+   orders agree on the sign of Q with production optics. Gate P2 compares
+   total radiance with production optics, so it checks curved column against
+   whatever the engine does; if P2 exposes a disagreement between the other
+   sources, that is reported separately, not fixed here.
+3. **Vector reference quality.** Successive orders with 590 directions has
+   0.15-0.4 % error on scalar multiple scatter (main §5.4); for Q and U it is
+   not measured. Gate P3 is set at 1 % for that reason.
+4. **Jacobian cost** (section 5.6).
+5. **Unscaled derivatives in `start_of_ray_source`** (section 5.6), confirmed
+   by D3 before it is relied on.
+6. **Vector cost and memory** (section 4.5).
+
+## 7. Files expected to change
+
+- `cpp/lib/curved_column/column_operator.{h,cpp}`: Stokes blocks, delta-M
+  moments, tangent and reverse sweeps, transposed solves.
+- `cpp/lib/curved_column/legendre.h`: `d^l_{m,±2}` recurrence.
+- `cpp/lib/curved_column/source.cpp`: vector line of sight, delta-M, the JVP,
+  VJP and Jacobian hooks.
+- Possibly a new `cpp/lib/curved_column/derivatives.{h,cpp}` if
+  `column_operator.cpp` grows past about 1000 lines.
+- `cpp/lib/config/config.cpp`, `cpp/include/sasktran2/config.h`: remove the
+  `num_stokes` and delta-M rejections; comments.
+- `src/sasktran2/engine.py`, `src/sasktran2/config.py`: remove the derivative
+  rejection; docstrings.
+- Tests: `cpp/lib/tests/curved_column/`, `tests/engine/test_curved_column.py`,
+  and new engine-level test files for the gates.
+- `docs/specs/2026-12-08-curved-column-multiple-scatter-design.md`: status,
+  results of the gates, roadmap rows for stages 2, 4 and 5.

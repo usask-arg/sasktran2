@@ -2,6 +2,8 @@
 
 Date: 2026-12-08. Status: theory derived, Python reference solver verified, stage 1 C++ source implemented and measured (section 6), then sped up by pruning and capping the moments that scatter (section 6.1).
 Companion plan: `docs/plans/2026-12-08-curved-column-source.md`.
+Next: delta-M, polarisation and derivatives are designed in
+`docs/specs/2026-12-08-curved-column-polarisation-derivatives-design.md`.
 Reference code: `tools/curved_column/` (see section 10).
 
 This document is the authoritative description of the method. The plan tells an
