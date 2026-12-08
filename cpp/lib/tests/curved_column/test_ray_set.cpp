@@ -1,0 +1,107 @@
+#include "../../curved_column/legendre.h"
+#include "../../curved_column/ray_set.h"
+
+#include <sasktran2/test_helper.h>
+
+#include <cmath>
+#include <vector>
+
+using sasktran2::curved_column::RaySet;
+
+namespace {
+    Eigen::VectorXd small_altitudes() {
+        Eigen::VectorXd altitudes(5);
+        altitudes << 0.0, 10e3, 20e3, 30e3, 40e3;
+        return altitudes;
+    }
+} // namespace
+
+TEST_CASE("curved column pbar matches the reference convention",
+          "[curved_column]") {
+    Eigen::VectorXd values(3);
+    sasktran2::curved_column::pbar(3, 0, 0.6, values);
+    REQUIRE(std::abs(values(0) - 1.0) < 1e-14);
+    REQUIRE(std::abs(values(1) - 0.6) < 1e-14);
+    REQUIRE(std::abs(values(2) - 0.5 * (3.0 * 0.36 - 1.0)) < 1e-14);
+
+    // Condon-Shortley phase included: pbar(1, 1, mu) = -sqrt((1 - mu^2) / 2)
+    Eigen::VectorXd first(2);
+    sasktran2::curved_column::pbar(3, 1, 0.6, first);
+    REQUIRE(std::abs(first(0) + 0.565685424949238) < 1e-14);
+    // pbar(2, 1, mu) = -sqrt(3 / 2) mu sqrt(1 - mu^2)
+    REQUIRE(std::abs(first(1) + std::sqrt(1.5) * 0.6 * 0.8) < 1e-14);
+}
+
+TEST_CASE("curved column Gauss-Legendre nodes on the unit interval",
+          "[curved_column]") {
+    Eigen::VectorXd nodes, weights;
+    sasktran2::curved_column::gauss_legendre_unit(4, nodes, weights);
+    const std::vector<double> expected_nodes = {
+        0.0694318442029737, 0.3300094782075719, 0.6699905217924281,
+        0.9305681557970263};
+    const std::vector<double> expected_weights = {
+        0.1739274225687269, 0.3260725774312731, 0.3260725774312731,
+        0.1739274225687269};
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(std::abs(nodes(i) - expected_nodes[i]) < 1e-14);
+        REQUIRE(std::abs(weights(i) - expected_weights[i]) < 1e-14);
+    }
+}
+
+TEST_CASE("curved column ray set matches the reference layout",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+
+    // N^2 tangent nodes + 2 N n_core core nodes; one segment per layer crossing
+    REQUIRE(rays.num_levels() == 5);
+    REQUIRE(rays.num_nodes() == 65);
+    REQUIRE(rays.num_segments() == 52);
+
+    // numbers from tools/curved_column/make_cpp_reference.py
+    const std::vector<double> sum_w = {
+        1.999999999999997e+00, 2.019636874058763e+00, 2.009758701961861e+00,
+        2.004096431682917e+00, 2.000864905737992e+00};
+    const std::vector<double> sum_w_mu2 = {
+        6.666666666666665e-01, 6.667620694655919e-01, 6.667881715031487e-01,
+        6.667999867697668e-01, 6.668042483125634e-01};
+    for (int level = 0; level < 5; ++level) {
+        double w = 0.0, w_mu2 = 0.0, w_abs_mu = 0.0;
+        for (int node : rays.nodes_on_level()[level]) {
+            const double mu = rays.node_mu()[node];
+            w += rays.node_weight()[node];
+            w_mu2 += rays.node_weight()[node] * mu * mu;
+            w_abs_mu += rays.node_weight()[node] * std::abs(mu);
+        }
+        REQUIRE(std::abs(w - sum_w[level]) < 1e-12);
+        REQUIRE(std::abs(w_mu2 - sum_w_mu2[level]) < 1e-12);
+        REQUIRE(std::abs(w_abs_mu - 1.0) < 1e-12);
+    }
+}
+
+TEST_CASE("curved column segments join adjacent levels in sweep order",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    std::vector<char> reached(rays.num_nodes(), 0);
+    for (int s = 0; s < rays.num_segments(); ++s) {
+        const int a = rays.seg_from()[s];
+        const int b = rays.seg_to()[s];
+        const int level_a = rays.node_level()[a];
+        const int level_b = rays.node_level()[b];
+        REQUIRE(std::abs(level_a - level_b) == 1);
+        REQUIRE(rays.seg_layer()[s] == std::min(level_a, level_b));
+        REQUIRE(rays.seg_t_to()[s] > rays.seg_t_from()[s]);
+        REQUIRE(!reached[b]);
+        reached[b] = 1;
+    }
+    // ground-in and ground-out nodes sit on the surface with opposite cosines
+    for (int c = 0; c < rays.num_core(); ++c) {
+        const int in = rays.ground_in()[c];
+        const int out = rays.ground_out()[c];
+        REQUIRE(rays.node_level()[in] == 0);
+        REQUIRE(rays.node_level()[out] == 0);
+        REQUIRE(std::abs(rays.node_mu()[in] + rays.core_mu()(c)) < 1e-12);
+        REQUIRE(std::abs(rays.node_mu()[out] - rays.core_mu()(c)) < 1e-12);
+        REQUIRE(reached[in]);
+        REQUIRE(!reached[out]);
+    }
+}
