@@ -274,9 +274,23 @@ class Config:
         `sasktran2.MultipleScatterSource.CurvedColumn`
             Solves the diffuse field of every solar zenith angle column on
             straight rays of constant impact parameter with one shared operator
-            per wavelength. Fully spherical within each column. Scalar only,
-            spherical ``Geometry1D``, Lambertian surface, no derivatives.
-            ``num_sza`` sets the number of columns.
+            per wavelength: spherical shells, independent solar-zenith-angle
+            columns (the coupling between columns is neglected).
+
+            ``num_sza`` sets the number of columns. With the default of 1, limb
+            rays are off by several percent of the multiple-scatter signal; use
+            ``num_sza`` >= 5. The cost grows about
+            as L^4 in the number L of Legendre moments in use (a 16-moment
+            aerosol costs about 40 times Rayleigh), so ``num_singlescatter_moments``
+            is the main cost lever; ``num_streams`` is not used.
+
+            Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
+            ``delta_m_scaling``, a non-Lambertian or spatially varying surface,
+            flux observers and derivatives (construct the Atmosphere with
+            ``calculate_derivatives=False`` or pass ``derivatives=False``).
+            Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
+            diffuse rays and the solar paths of this source are straight (the
+            single-scatter source still applies ``solar_refraction``).
 
         """
         return self._config.multiple_scatter_source
@@ -299,9 +313,23 @@ class Config:
         `sasktran2.MultipleScatterSource.CurvedColumn`
             Solves the diffuse field of every solar zenith angle column on
             straight rays of constant impact parameter with one shared operator
-            per wavelength. Fully spherical within each column. Scalar only,
-            spherical ``Geometry1D``, Lambertian surface, no derivatives.
-            ``num_sza`` sets the number of columns.
+            per wavelength: spherical shells, independent solar-zenith-angle
+            columns (the coupling between columns is neglected).
+
+            ``num_sza`` sets the number of columns. With the default of 1, limb
+            rays are off by several percent of the multiple-scatter signal; use
+            ``num_sza`` >= 5. The cost grows about
+            as L^4 in the number L of Legendre moments in use (a 16-moment
+            aerosol costs about 40 times Rayleigh), so ``num_singlescatter_moments``
+            is the main cost lever; ``num_streams`` is not used.
+
+            Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
+            ``delta_m_scaling``, a non-Lambertian or spatially varying surface,
+            flux observers and derivatives (construct the Atmosphere with
+            ``calculate_derivatives=False`` or pass ``derivatives=False``).
+            Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
+            diffuse rays and the solar paths of this source are straight (the
+            single-scatter source still applies ``solar_refraction``).
 
         """
         self._config.multiple_scatter_source = value

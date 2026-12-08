@@ -65,8 +65,18 @@ namespace sasktran2 {
          *
          *  'curved_column' solves the diffuse field of each solar zenith angle
          * column on straight rays of constant impact parameter, sharing one
-         * operator between all columns.  Scalar, spherical Geometry1D,
-         * Lambertian surface, no derivatives.
+         * operator between all columns: spherical shells, independent
+         * solar-zenith-angle columns (the coupling between columns is
+         * neglected).  num_do_sza sets the number of columns; with 1, limb
+         * rays are off by several percent of the multiple-scatter signal, so
+         * use 5 or more.  Cost grows about as L^4 in
+         * the number L of Legendre moments in use (a 16-moment aerosol costs
+         * about 40 times Rayleigh); num_do_streams is not used.  Rejects
+         * NSTOKES = 3, non-spherical geometry, Geometry2D, delta-M scaling, a
+         * non-Lambertian or spatially varying surface, flux observers and
+         * derivatives.  Ignores solar_refraction and
+         * multiple_scatter_refraction: its diffuse rays and solar paths are
+         * straight (the single-scatter source still applies solar_refraction).
          *
          */
         enum class MultipleScatterSource {
