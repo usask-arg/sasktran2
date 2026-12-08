@@ -18,8 +18,8 @@ namespace {
         std::vector<double> p, r, t;
     };
 
-    Functions evaluate(const GeneralisedRecurrence& recurrence, int num_legendre,
-                       int m, double mu) {
+    Functions evaluate(const GeneralisedRecurrence& recurrence,
+                       int num_legendre, int m, double mu) {
         Functions f;
         f.p.assign(num_legendre - m, 0.0);
         f.r.assign(num_legendre - m, 0.0);
@@ -110,9 +110,9 @@ TEST_CASE("curved column Pi B Pi is the discrete-ordinates triple product",
                 const Functions f1 = evaluate(recurrence, num_legendre, m, mu1);
                 const Functions f2 = evaluate(recurrence, num_legendre, m, mu2);
                 for (int l = m; l < num_legendre; ++l) {
-                    const Eigen::Matrix3d ours =
-                        pi_matrix(f1, l - m) * greek_matrix(a1, a2, a3, b1) *
-                        pi_matrix(f2, l - m);
+                    const Eigen::Matrix3d ours = pi_matrix(f1, l - m) *
+                                                 greek_matrix(a1, a2, a3, b1) *
+                                                 pi_matrix(f2, l - m);
 
                     sasktran_disco::LegendreCoefficient<3> coeff;
                     coeff.a1 = a1;

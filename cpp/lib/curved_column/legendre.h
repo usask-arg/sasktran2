@@ -135,7 +135,8 @@ namespace sasktran2::curved_column {
                     }
                     const double zeta =
                         (n >= m || (m - n) % 2 == 0) ? 1.0 : -1.0;
-                    m_start[k][m] = zeta * std::pow(2.0, -l0) * std::sqrt(ratio);
+                    m_start[k][m] =
+                        zeta * std::pow(2.0, -l0) * std::sqrt(ratio);
                     for (int l = l0 + 1; l < max_legendre; ++l) {
                         const double scale =
                             1.0 / ((l - 1) * std::sqrt(double(l * l - m * m)) *

@@ -24,9 +24,7 @@ if __name__ == "__main__":
     c0 = np.cos(np.radians(SZA))
     wavelengths = np.linspace(450.0, 750.0, 4)
     for g, nmom, orders in CASES:
-        optics = scenes.add_aerosol(
-            scenes.rayleigh_optics(wavelengths), g=g, nmom=nmom
-        )
+        optics = scenes.add_aerosol(scenes.rayleigh_optics(wavelengths), g=g, nmom=nmom)
         for relaz in (0.0, 90.0):
             rays = scenes.limb_rays(SZA, relaz)
             single, _ = scenes.run_engine(
