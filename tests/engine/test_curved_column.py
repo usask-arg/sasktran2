@@ -204,7 +204,10 @@ def test_rejects_flux_observers(capfd):
     with pytest.raises(RuntimeError, match="Failed to create Engine"):
         _radiance(_config(), flux_observer=True)
     captured = capfd.readouterr()
-    assert "does not support flux observers" in captured.out + captured.err
+    # spdlog on Windows writes to the stdout handle cached at start-up,
+    # which capfd does not capture.
+    if sys.platform != "win32":
+        assert "does not support flux observers" in captured.out + captured.err
 
 
 # 0.5 km spacing to 10 km, 1 km to 30 km, 2.5 km to 65 km.
@@ -250,7 +253,10 @@ def test_rejects_non_lambertian_surface(num_threads, capfd):
     with pytest.raises(RuntimeError):
         engine.calculate_radiance(atmosphere)
     captured = capfd.readouterr()
-    assert "requires a Lambertian surface" in captured.out + captured.err
+    # spdlog on Windows writes to the stdout handle cached at start-up,
+    # which capfd does not capture.
+    if sys.platform != "win32":
+        assert "requires a Lambertian surface" in captured.out + captured.err
 
 
 @pytest.mark.parametrize(("solar_azimuth", "sza_deg"), [(0.3, 60.0), (-0.7, 85.0)])
