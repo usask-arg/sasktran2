@@ -229,3 +229,35 @@ def test_relative_azimuth_pi_is_continuous(solar_azimuth, sza_deg):
     np.testing.assert_allclose(
         multiple_scatter(np.pi), multiple_scatter(np.pi + 1e-7), rtol=1e-6
     )
+
+
+def test_single_nadir_ray_with_several_sza_columns():
+    # Every layer of a nadir ray has the same cos(SZA), so the SZA grid must
+    # collapse to one column instead of having zero spacing.
+    optics = scenes.rayleigh_optics([450.0])
+    rays = [sk.GroundViewingSolar(0.5, 0.0, 1.0, 200000)]
+    one, _ = scenes.run_engine(optics, 0.5, rays, "cc", num_sza=1, num_threads=1)
+    three, _ = scenes.run_engine(optics, 0.5, rays, "cc", num_sza=3, num_threads=1)
+    assert np.all(np.isfinite(three))
+    np.testing.assert_allclose(three, one, rtol=1e-10)
+
+
+def test_observer_on_the_surface_looking_down():
+    # A ray that starts on the surface has no layers but still sees the
+    # diffuse surface radiance.  An observer 0.1 m up sees almost the same:
+    # the air in between changes it by 1e-5.
+    optics = scenes.rayleigh_optics([450.0])
+
+    def multiple_scatter(altitude):
+        rays = [sk.GroundViewingSolar(0.5, 0.0, 0.8, altitude)]
+        runs = {
+            source: scenes.run_engine(
+                optics, 0.5, rays, source, num_sza=3, num_threads=1
+            )[0]
+            for source in ("none", "cc")
+        }
+        return runs["cc"] - runs["none"]
+
+    on_surface = multiple_scatter(0.0)
+    assert np.all(np.isfinite(on_surface))
+    np.testing.assert_allclose(on_surface, multiple_scatter(0.1), rtol=1e-4)

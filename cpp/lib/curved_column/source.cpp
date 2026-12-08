@@ -24,6 +24,8 @@ namespace sasktran2::curved_column {
     namespace {
         constexpr int kNumCore = 16;
         constexpr double kPi = 3.14159265358979323846;
+        /** Below this spread of cos(SZA) over the rays one column is used. */
+        constexpr double kMinCosSzaSpread = 1e-10;
 
         /** Where one traced layer samples the source table. */
         struct LayerSample {
@@ -192,15 +194,25 @@ namespace sasktran2::curved_column {
                 (altitudes.array() - altitudes(0)).matrix(), kNumCore);
 
             // 2. SZA grid, as DOSource::generate_sza_grid
-            //    (cpp/lib/sktran_disco/source_term/do_source.cpp:61-92).
+            //    (cpp/lib/sktran_disco/source_term/do_source.cpp:61-92),
+            //    except that rays which all see one cos(SZA) (a nadir view)
+            //    get one column at it instead of a grid with zero spacing,
+            //    and rays without layers (min > max) one column at the
+            //    reference point.
             const std::pair<double, double> min_max_cos_sza =
                 sasktran2::raytracing::min_max_cos_sza_of_all_rays(rays);
+            const double cos_sza_spread =
+                min_max_cos_sza.second - min_max_cos_sza.first;
             const int num_sza = m_config->num_do_sza();
             Eigen::VectorXd cos_sza_values;
-            if (num_sza == 1) {
+            if (num_sza == 1 || cos_sza_spread < 0.0) {
                 cos_sza_values.resize(1);
                 cos_sza_values(0) =
                     m_geometry.coordinates().cos_sza_at_reference();
+            } else if (cos_sza_spread < kMinCosSzaSpread) {
+                cos_sza_values.resize(1);
+                cos_sza_values(0) =
+                    0.5 * (min_max_cos_sza.first + min_max_cos_sza.second);
             } else {
                 cos_sza_values = Eigen::ArrayXd::LinSpaced(
                     num_sza, min_max_cos_sza.first, min_max_cos_sza.second);
@@ -288,11 +300,20 @@ namespace sasktran2::curved_column {
                         sample.num_sza);
                 }
                 if (ray.ground_is_hit) {
+                    // layers[0].entrance is the surface point; a ray that
+                    // starts on the surface has no layers and its observer
+                    // is the surface point.
+                    const double ground_cos_sza =
+                        ray.layers.empty()
+                            ? ray.observer_and_look.observer.position
+                                  .normalized()
+                                  .dot(m_geometry.coordinates().sun_unit())
+                            : ray.layers[0].cos_sza_entrance;
                     GroundSample& ground = m_ground_samples[i];
                     ground.hit = true;
                     m_sza_grid->calculate_interpolation_weights(
-                        ray.layers[0].cos_sza_entrance, ground.sza_index,
-                        ground.sza_weight, ground.num_sza);
+                        ground_cos_sza, ground.sza_index, ground.sza_weight,
+                        ground.num_sza);
                 }
             }
 
