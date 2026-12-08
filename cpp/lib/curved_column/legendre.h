@@ -14,6 +14,10 @@ namespace sasktran2::curved_column {
      */
     inline void pbar(int num_legendre, int m, double mu,
                      Eigen::Ref<Eigen::VectorXd> out) {
+        if (m >= num_legendre) {
+            return;
+        }
+        eigen_assert(out.size() >= num_legendre - m);
         const double s = std::sqrt(std::max(0.0, 1.0 - mu * mu));
         double pmm = 1.0;
         for (int k = 1; k <= m; ++k) {

@@ -12,10 +12,25 @@ namespace sasktran2::curved_column {
                    int num_core)
         : m_radius_ground(radius_ground), m_altitudes(altitudes) {
         const int n = static_cast<int>(altitudes.size());
-        if (n < 2 || altitudes(0) != 0.0 || num_core < 1) {
+        if (n < 2) {
+            throw std::invalid_argument("RaySet needs at least two levels");
+        }
+        if (num_core < 1) {
             throw std::invalid_argument(
-                "RaySet needs at least two levels, altitudes(0) == 0 and at "
-                "least one core ray");
+                "RaySet needs at least one core ray (num_core >= 1)");
+        }
+        if (altitudes(0) != 0.0) {
+            throw std::invalid_argument("RaySet requires altitudes(0) == 0");
+        }
+        if (!(radius_ground > 0.0) || !std::isfinite(radius_ground)) {
+            throw std::invalid_argument(
+                "RaySet requires a finite, positive radius_ground");
+        }
+        for (int j = 1; j < n; ++j) {
+            if (!(altitudes(j) > altitudes(j - 1))) {
+                throw std::invalid_argument(
+                    "RaySet requires strictly increasing, finite altitudes");
+            }
         }
         m_radii = altitudes.array() + radius_ground;
         gauss_legendre_unit(num_core, m_core_mu, m_core_weight);

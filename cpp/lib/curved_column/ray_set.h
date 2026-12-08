@@ -18,6 +18,9 @@ namespace sasktran2::curved_column {
      *     nodes on every level.
      *  Segments are stored in sweep order: within a ray, seg_from()[s] equals
      *  seg_to()[s-1]; a segment whose seg_from differs starts a new ray.
+     *  The topmost tangent ray (i = N-1) has no segments: its single TOA node
+     *  (mu = 0) carries a quadrature weight but is never reached by a sweep,
+     *  so its radiance is zero by construction (as in the Python reference).
      *  mu is the zenith cosine of the PROPAGATION direction.
      */
     class RaySet {

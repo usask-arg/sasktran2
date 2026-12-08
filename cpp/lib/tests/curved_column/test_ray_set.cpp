@@ -4,6 +4,8 @@
 #include <sasktran2/test_helper.h>
 
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 using sasktran2::curved_column::RaySet;
@@ -30,6 +32,14 @@ TEST_CASE("curved column pbar matches the reference convention",
     REQUIRE(std::abs(first(0) + 0.565685424949238) < 1e-14);
     // pbar(2, 1, mu) = -sqrt(3 / 2) mu sqrt(1 - mu^2)
     REQUIRE(std::abs(first(1) + std::sqrt(1.5) * 0.6 * 0.8) < 1e-14);
+
+    // general recurrence and m >= 2 start values, from scipy lpmv
+    Eigen::VectorXd a(3);
+    sasktran2::curved_column::pbar(6, 3, 0.3, a);
+    REQUIRE(std::abs(a(2) - 0.06098594095478584) < 1e-13);
+    Eigen::VectorXd b(3);
+    sasktran2::curved_column::pbar(9, 6, -0.7, b);
+    REQUIRE(std::abs(b(2) - 0.2726044404004848) < 1e-13);
 }
 
 TEST_CASE("curved column Gauss-Legendre nodes on the unit interval",
@@ -90,6 +100,18 @@ TEST_CASE("curved column segments join adjacent levels in sweep order",
         REQUIRE(std::abs(level_a - level_b) == 1);
         REQUIRE(rays.seg_layer()[s] == std::min(level_a, level_b));
         REQUIRE(rays.seg_t_to()[s] > rays.seg_t_from()[s]);
+        if (reached[a]) {
+            REQUIRE(a == rays.seg_to()[s - 1]);
+        }
+        const double p2 = rays.seg_p2()[s];
+        const double r_a = rays.radii()(level_a);
+        const double r_b = rays.radii()(level_b);
+        const double t_a = rays.seg_t_from()[s];
+        const double t_b = rays.seg_t_to()[s];
+        REQUIRE(std::abs(std::sqrt(p2 + t_a * t_a) - r_a) < 1e-12 * r_a);
+        REQUIRE(std::abs(std::sqrt(p2 + t_b * t_b) - r_b) < 1e-12 * r_b);
+        REQUIRE(std::abs(rays.node_mu()[a] - t_a / r_a) < 1e-12);
+        REQUIRE(std::abs(rays.node_mu()[b] - t_b / r_b) < 1e-12);
         REQUIRE(!reached[b]);
         reached[b] = 1;
     }
@@ -104,4 +126,22 @@ TEST_CASE("curved column segments join adjacent levels in sweep order",
         REQUIRE(reached[in]);
         REQUIRE(!reached[out]);
     }
+}
+
+TEST_CASE("curved column ray set rejects invalid grids", "[curved_column]") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    auto make = [](std::vector<double> alt, int num_core = 4,
+                   double radius = 6372000.0) {
+        Eigen::VectorXd altitudes =
+            Eigen::Map<Eigen::VectorXd>(alt.data(), alt.size());
+        return RaySet(radius, altitudes, num_core);
+    };
+    REQUIRE_THROWS_AS(make({0.0}), std::invalid_argument);
+    REQUIRE_THROWS_AS(make({0.0, 1e3}, 0), std::invalid_argument);
+    REQUIRE_THROWS_AS(make({1.0, 1e3}), std::invalid_argument);
+    REQUIRE_THROWS_AS(make({0.0, 1e3, 1e3}), std::invalid_argument);
+    REQUIRE_THROWS_AS(make({0.0, 2e3, 1e3}), std::invalid_argument);
+    REQUIRE_THROWS_AS(make({0.0, nan, 2e3}), std::invalid_argument);
+    REQUIRE_THROWS_AS(make({0.0, 1e3}, 4, 0.0), std::invalid_argument);
+    REQUIRE_THROWS_AS(make({0.0, 1e3}, 4, nan), std::invalid_argument);
 }
