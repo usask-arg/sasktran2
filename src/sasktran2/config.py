@@ -293,9 +293,15 @@ class Config:
             moments. The default of 16 therefore caps runs with more than 16
             moments; set ``num_streams`` to the number of moments for no cap
             (it must still be even, and at most 40 in builds without Rust).
+            With ``delta_m_scaling`` (applied when more moments are stored
+            than ``num_streams``), ``num_streams`` is instead the delta-M
+            truncation order: the diffuse field uses the scaled extinction and
+            single-scatter albedo and only the moments below ``num_streams``,
+            as discrete ordinates does, while the single-scatter source keeps
+            the full phase function (TMS).
 
             Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
-            ``delta_m_scaling``, a non-Lambertian or spatially varying surface,
+            a non-Lambertian or spatially varying surface,
             flux observers and derivatives (construct the Atmosphere with
             ``calculate_derivatives=False`` or pass ``derivatives=False``).
             Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
@@ -342,9 +348,15 @@ class Config:
             moments. The default of 16 therefore caps runs with more than 16
             moments; set ``num_streams`` to the number of moments for no cap
             (it must still be even, and at most 40 in builds without Rust).
+            With ``delta_m_scaling`` (applied when more moments are stored
+            than ``num_streams``), ``num_streams`` is instead the delta-M
+            truncation order: the diffuse field uses the scaled extinction and
+            single-scatter albedo and only the moments below ``num_streams``,
+            as discrete ordinates does, while the single-scatter source keeps
+            the full phase function (TMS).
 
             Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
-            ``delta_m_scaling``, a non-Lambertian or spatially varying surface,
+            a non-Lambertian or spatially varying surface,
             flux observers and derivatives (construct the Atmosphere with
             ``calculate_derivatives=False`` or pass ``derivatives=False``).
             Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
@@ -368,6 +380,9 @@ class Config:
     def delta_m_scaling(self) -> bool:
         """
         Controls whether the delta-M scaling is applied to the calculation.  Defaults to False.
+
+        The scaling order is ``num_streams``; it is applied only when more Legendre moments are
+        stored than ``num_streams``.
         """
         return self._config.delta_m_scaling
 
@@ -375,6 +390,9 @@ class Config:
     def delta_m_scaling(self, value: bool):
         """
         Controls whether the delta-M scaling is applied to the calculation.  Defaults to False.
+
+        The scaling order is ``num_streams``; it is applied only when more Legendre moments are
+        stored than ``num_streams``.
         """
         self._config.delta_m_scaling = value
 

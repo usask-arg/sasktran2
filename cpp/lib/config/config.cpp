@@ -107,8 +107,9 @@ namespace sasktran2 {
         }
 
         // curved_column uses num_streams only to cap the orders that scatter
-        // more than once, so fewer stored moments than streams loses nothing;
-        // delta-M scaling (which needs them) is rejected below.
+        // more than once, so fewer stored moments than streams loses nothing.
+        // Delta-M scaling needs more stored moments than streams; the
+        // atmosphere skips it (and logs that) otherwise.
         if (m_nsinglescatter_moments < m_ndostreams &&
             m_multiple_scatter_source != MultipleScatterSource::none &&
             m_multiple_scatter_source != MultipleScatterSource::curved_column &&
@@ -145,11 +146,6 @@ namespace sasktran2 {
                 spdlog::critical("multiple_scatter_source=curved_column "
                                  "requires num_stokes = 1, got {}",
                                  m_nstokes);
-                sasktran2::validation::throw_configuration_error();
-            }
-            if (m_apply_delta_scaling) {
-                spdlog::critical("multiple_scatter_source=curved_column does "
-                                 "not support delta_m_scaling");
                 sasktran2::validation::throw_configuration_error();
             }
         }

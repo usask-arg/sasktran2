@@ -72,8 +72,10 @@ namespace sasktran2 {
          * use 5 or more.  num_do_streams caps the Legendre orders that
          * scatter the diffuse field again (higher orders still enter the
          * first scattering and the last scattering towards the observer);
-         * cost grows about as the fourth power of the orders that do.  Rejects
-         * NSTOKES = 3, non-spherical geometry, Geometry2D, delta-M scaling, a
+         * cost grows about as the fourth power of the orders that do.  With
+         * delta-M scaling it is the truncation order instead: the diffuse
+         * field uses the scaled optics and only the orders below it.
+         * Rejects NSTOKES = 3, non-spherical geometry, Geometry2D, a
          * non-Lambertian or spatially varying surface, flux observers and
          * derivatives.  Ignores solar_refraction and
          * multiple_scatter_refraction: its diffuse rays and solar paths are

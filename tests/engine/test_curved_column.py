@@ -65,11 +65,6 @@ def test_rejects_vector_calculation():
         _radiance(_config(num_stokes=3))
 
 
-def test_rejects_delta_m_scaling():
-    with pytest.raises(RuntimeError):
-        _radiance(_config(delta_m_scaling=True))
-
-
 def test_rejects_plane_parallel_geometry():
     with pytest.raises(RuntimeError):
         _radiance(_config(), geometry_type=sk.GeometryType.PlaneParallel)
@@ -371,3 +366,181 @@ def test_num_streams_caps_the_orders_that_scatter_again():
     two = np.max(np.abs(multiple_scatter(2) - full) / full)
     assert 0.0 < eight < 1e-3
     assert two > 1e-2
+
+
+def _delta_m_scaled(optics, order):
+    """Optics after the engine's delta-M of `order` and the multiple-scatter subtraction.
+
+    Extinction (1 - w f) k, single-scatter albedo w (1 - f) / (1 - w f) and
+    moments (beta_l - (2l + 1) f) / (1 - f) for l < order, f = beta_order / (2 order + 1).
+    """
+    out = []
+    degree = np.arange(order)
+    for o in optics:
+        f = o["beta"][:, order] / (2 * order + 1)
+        k = o["k"] * (1 - o["ssa"] * f)
+        ssa = (1 - f) / (1 - o["ssa"] * f) * o["ssa"]
+        beta = (o["beta"][:, :order] - (2 * degree + 1)[None, :] * f[:, None]) / (
+            1 - f
+        )[:, None]
+        out.append({"k": k, "ssa": ssa, "beta": beta})
+    return out
+
+
+def test_delta_m_changes_nothing_when_f_is_zero():
+    # Rayleigh has no moment above l = 2, so f = a1_8 / 17 = 0 and delta-M
+    # leaves extinction, single-scatter albedo and moments as they are.
+    optics = scenes.rayleigh_optics([450.0])
+    c0 = np.cos(np.radians(60.0))
+    rays = [*scenes.limb_rays(60.0, 0.0), sk.GroundViewingSolar(c0, 0.0, 0.8, 200000)]
+
+    def radiance(delta_m_scaling):
+        return scenes.run_engine(
+            optics,
+            c0,
+            rays,
+            "cc",
+            num_sza=5,
+            num_streams=8,
+            num_threads=1,
+            delta_m_scaling=delta_m_scaling,
+        )[0]
+
+    np.testing.assert_allclose(radiance(True), radiance(False), rtol=1e-12)
+
+
+@pytest.mark.parametrize("source", ["cc", "do"])
+def test_delta_m_uses_the_scaled_truncated_phase_function(source):
+    # The multiple-scatter part with delta-M of order 8 must equal a run
+    # without delta-M on the scaled, truncated optics written by hand.  Only
+    # the single-scatter part differs (with delta-M it evaluates the full
+    # phase function, TMS), and each run subtracts its own.  Discrete
+    # ordinates passing the same check (to about 3e-9) ties the hand formula,
+    # and so the curved column, to its delta-M convention.
+    order = 8
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]))  # 16 moments
+    c0 = np.cos(np.radians(60.0))
+    rays = [*scenes.limb_rays(60.0, 0.0), sk.GroundViewingSolar(c0, 0.0, 0.8, 200000)]
+
+    def multiple_scatter(optics, delta_m_scaling):
+        runs = {
+            s: scenes.run_engine(
+                optics,
+                c0,
+                rays,
+                s,
+                num_sza=5,
+                num_streams=order,
+                num_threads=1,
+                delta_m_scaling=delta_m_scaling,
+            )[0]
+            for s in ("none", source)
+        }
+        return runs[source] - runs["none"]
+
+    actual = multiple_scatter(optics, True)
+    np.testing.assert_allclose(
+        actual, multiple_scatter(_delta_m_scaled(optics, order), False), rtol=1e-8
+    )
+    # f = 0.7**8 = 0.058 in the aerosol, so delta-M visibly changes the
+    # diffuse field: the comparison above is not trivially satisfied.
+    unscaled = multiple_scatter(optics, False)
+    assert np.max(np.abs(unscaled - actual) / np.abs(actual)) > 1e-3
+
+
+@pytest.mark.parametrize(
+    ("delta_m_scaling", "g", "nmom", "rtol"),
+    [(False, 0.7, 16, 3e-3), (True, 0.85, 64, 2e-3)],
+)
+def test_matches_discrete_ordinates_in_the_plane_parallel_limit(
+    delta_m_scaling, g, nmom, rtol
+):
+    # A planet radius of 1e9 m makes the curved column plane-parallel to
+    # about 1e-4 over these rays; discrete ordinates is solved in its own
+    # plane-parallel geometry with 16 streams.  Without delta-M both use the
+    # same 16 moments; with delta-M of order 16 (f = 0.85**16 = 0.074) both
+    # truncate 64 moments the same way.  Spec gate M2: within 0.2 % of the
+    # multiple scatter (measured at most 0.13 %).  Without delta-M the curved
+    # column is 0.11-0.25 % below discrete ordinates, whatever num_sza, while
+    # 16 streams are within 0.006 % of 64: the curved column's own
+    # discretisation, hence 3e-3 there.
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([450.0]), g=g, nmom=nmom)
+    c0 = 0.6
+    rays = [
+        sk.GroundViewingSolar(c0, np.radians(relaz), cos_view, 200000)
+        for relaz in (0.0, 45.0, 90.0, 180.0)
+        for cos_view in (0.5, 0.9)
+    ]
+
+    def multiple_scatter(source, geometry_type, earth_radius_m):
+        runs = {
+            s: scenes.run_engine(
+                optics,
+                c0,
+                rays,
+                s,
+                geometry_type=geometry_type,
+                num_sza=5,
+                num_streams=16,
+                num_threads=1,
+                delta_m_scaling=delta_m_scaling,
+                earth_radius_m=earth_radius_m,
+            )[0]
+            for s in ("none", source)
+        }
+        return runs[source] - runs["none"]
+
+    curved = multiple_scatter("cc", sk.GeometryType.Spherical, 1e9)
+    discrete = multiple_scatter("do", sk.GeometryType.PlaneParallel, scenes.RG)
+    np.testing.assert_allclose(curved, discrete, rtol=rtol)
+
+
+def test_delta_m_stays_close_to_the_full_phase_function():
+    # Total radiance (single scatter with TMS plus delta-M multiple scatter
+    # of order 8) against the uncapped run with all 16 moments, as a
+    # percentage of the multiple scatter.  Spec gate M3 checks the same
+    # against successive orders (tools/curved_column/gate_delta_m.py).
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]))
+    c0 = np.cos(np.radians(60.0))
+    rays = scenes.limb_rays(60.0, 0.0)
+    single, _ = scenes.run_engine(optics, c0, rays, "none", num_threads=1)
+    full, _ = scenes.run_engine(
+        optics, c0, rays, "cc", num_sza=5, num_streams=16, num_threads=1
+    )
+    delta_m, _ = scenes.run_engine(
+        optics,
+        c0,
+        rays,
+        "cc",
+        num_sza=5,
+        num_streams=8,
+        num_threads=1,
+        delta_m_scaling=True,
+    )
+    assert np.max(np.abs(delta_m - full) / (full - single)) < 1e-2
+
+
+def test_rejects_delta_m_fraction_of_one(capfd):
+    # a1_l = 2l + 1 is a pure forward peak: f = 1 leaves nothing to scatter
+    # diffusely, and the atmosphere has divided the moments by 1 - f = 0.
+    # The single-scatter albedo is below 1 so the scaled one is 0 rather
+    # than 0 / 0, which the engine's own input check would reject first; any
+    # f > 1 gives negative scaled extinction or albedo, which it also rejects.
+    optics = scenes.rayleigh_optics([450.0])
+    optics[0]["beta"] = np.tile(2.0 * np.arange(16) + 1.0, (len(scenes.ALT), 1))
+    optics[0]["ssa"] = np.full_like(optics[0]["ssa"], 0.9)
+    with pytest.raises(RuntimeError):
+        scenes.run_engine(
+            optics,
+            0.5,
+            [sk.GroundViewingSolar(0.5, 0.0, 0.8, 200000)],
+            "cc",
+            num_streams=8,
+            num_threads=1,
+            delta_m_scaling=True,
+        )
+    captured = capfd.readouterr()
+    # spdlog on Windows writes to the stdout handle cached at start-up,
+    # which capfd does not capture.
+    if sys.platform != "win32":
+        assert "delta-M fraction" in captured.out + captured.err

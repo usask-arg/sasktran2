@@ -15,11 +15,16 @@ TAN = [10e3, 20e3, 30e3, 40e3, 50e3]
 NMOM = 16
 
 
-def geometry(cos_sza, geometry_type=sk.GeometryType.Spherical, solar_azimuth=0.0):
+def geometry(
+    cos_sza,
+    geometry_type=sk.GeometryType.Spherical,
+    solar_azimuth=0.0,
+    earth_radius_m=RG,
+):
     return sk.Geometry1D(
         cos_sza=cos_sza,
         solar_azimuth=solar_azimuth,
-        earth_radius_m=RG,
+        earth_radius_m=earth_radius_m,
         altitude_grid_m=ALT,
         interpolation_method=sk.InterpolationMethod.LinearInterpolation,
         geometry_type=geometry_type,
@@ -91,6 +96,8 @@ def run_engine(
     num_streams=16,
     num_threads=8,
     solar_azimuth=0.0,
+    delta_m_scaling=False,
+    earth_radius_m=RG,
 ):
     """Scalar radiance [wavelength, ray] for optical properties written straight into the storage.
 
@@ -98,11 +105,17 @@ def run_engine(
     or "cc" (curved column).  num_streams is the stream count for "do" and the cap on the
     orders that scatter more than once for "cc".
     solar_azimuth rotates the model frame; rays defined by solar angles see the same scene.
+    delta_m_scaling applies the engine's delta-M scaling of order num_streams for every
+    source, "none" included (the atmosphere skips it unless more moments are stored than
+    num_streams).  earth_radius_m sets the planet radius (1e9 m approximates plane-parallel
+    geometry for "cc").
     Returns (radiance, wall seconds including engine construction).
     """
     config = sk.Config()
     config.num_threads = num_threads
-    config.num_singlescatter_moments = NMOM
+    config.num_singlescatter_moments = max(NMOM, *(o["beta"].shape[1] for o in optics))
+    # Also the delta-M order, so a "none" run subtracts the same single scatter.
+    config.num_streams = num_streams
     config.single_scatter_source = sk.SingleScatterSource.Exact
     if source == "so":
         config.multiple_scatter_source = sk.MultipleScatterSource.SuccessiveOrders
@@ -114,18 +127,16 @@ def run_engine(
         config.successive_orders_reduced_horizon_quadrature = reduced_horizon
     elif source == "do":
         config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
-        config.num_streams = num_streams
     elif source == "cc":
         config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
-        config.num_streams = num_streams
     elif source == "none":
         config.multiple_scatter_source = sk.MultipleScatterSource.NoSource
     else:
         msg = f"unknown source {source}"
         raise ValueError(msg)
     config.num_sza = num_sza
-    config.delta_m_scaling = False
-    geo = geometry(cos_sza, geometry_type, solar_azimuth)
+    config.delta_m_scaling = delta_m_scaling
+    geo = geometry(cos_sza, geometry_type, solar_azimuth, earth_radius_m)
     viewing = sk.ViewingGeometry()
     for ray in rays:
         viewing.add_ray(ray)

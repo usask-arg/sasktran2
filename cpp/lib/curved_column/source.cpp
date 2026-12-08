@@ -13,6 +13,7 @@
 #include <sasktran2/solartransmission.h>
 #include <sasktran2/wavelength_block.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <memory>
@@ -115,6 +116,16 @@ namespace sasktran2::curved_column {
                     throw std::invalid_argument(
                         "curved_column multiple scatter source requires at "
                         "least one Legendre coefficient");
+                }
+                // Delta-M (Atmosphere::apply_delta_m_scaling) has divided the
+                // stored moments by 1 - f; f >= 1 leaves nothing to scatter
+                // diffusely.
+                const auto& storage = atmosphere.storage();
+                if (storage.applied_f_order > 0 && storage.f.size() > 0 &&
+                    !(storage.f.maxCoeff() < 1.0)) {
+                    throw std::invalid_argument(
+                        "curved_column multiple scatter source requires a "
+                        "delta-M fraction f < 1");
                 }
                 m_atmosphere = &atmosphere;
             }
@@ -344,14 +355,30 @@ namespace sasktran2::curved_column {
             const int num_stored =
                 static_cast<int>(atmosphere.leg_coeff.dimension(0));
 
-            storage.optics.legendre.resize(num_stored, num_levels);
+            // With delta-M of order N (Atmosphere::apply_delta_m_scaling) the
+            // storage holds the scaled extinction and single-scatter albedo
+            // and the moments divided by 1 - f.  The diffuse field uses the
+            // truncated phase function: orders below N with
+            // (2l + 1) f / (1 - f) subtracted, as discrete ordinates
+            // (sktran_do_layerarray.cpp) and successive orders
+            // (scattering_assembler.cpp) do.  The single-scatter source keeps
+            // the full phase function (TMS).
+            const int delta_m_order = atmosphere.applied_f_order;
+            const int num_used = delta_m_order > 0
+                                     ? std::min(delta_m_order, num_stored)
+                                     : num_stored;
+            storage.optics.legendre.resize(num_used, num_levels);
             for (int j = 0; j < num_levels; ++j) {
                 storage.optics.extinction(j) =
                     atmosphere.total_extinction(j, wavelidx);
                 storage.optics.ssa(j) = atmosphere.ssa(j, wavelidx);
-                for (int l = 0; l < num_stored; ++l) {
+                const double f =
+                    delta_m_order > 0 ? atmosphere.f(j, wavelidx) : 0.0;
+                const double peak = f / (1.0 - f);
+                for (int l = 0; l < num_used; ++l) {
                     storage.optics.legendre(l, j) =
-                        atmosphere.leg_coeff(l, j, wavelidx);
+                        atmosphere.leg_coeff(l, j, wavelidx) -
+                        (2.0 * l + 1.0) * peak;
                 }
             }
             // Lambertian albedo = pi * BRDF (Surface::brdf,
