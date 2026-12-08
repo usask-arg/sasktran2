@@ -24,6 +24,7 @@
   - Python tests: `pixi run python -m pytest <path> -q -p no:cacheprovider`
   - Run a script: `.pixi/envs/default/bin/python tools/curved_column/<script>.py`
   - Configure C++ tests once: `cd cpp && pixi run cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON`
+  - The C++ test binary links `target/release/libsasktran2_core.a`; in a fresh worktree build it once with `pixi run cargo build --release -p sasktran2-core` (about 10 s)
   - Build C++ tests: `cd cpp && pixi run cmake --build build --target sasktran2_tests -j 8`
   - Run the new C++ tests: `cd cpp/build/lib/tests && ./sasktran2_tests "[curved_column]"`
 - **Before every commit:** `pixi run pre-commit` must pass (it may reformat new files on the first run; re-stage and run again). When Rust changed, also `cargo clippy --all-targets --all-features`.
