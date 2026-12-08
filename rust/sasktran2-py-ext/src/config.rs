@@ -10,6 +10,7 @@ pub enum MultipleScatterSource {
     TwoStream = 2,
     NoSource = 3,
     SuccessiveOrders = 4,
+    CurvedColumn = 5,
 }
 
 #[pyclass(eq, eq_int)]
@@ -124,6 +125,9 @@ impl PyConfig {
             config::MultipleScatterSource::SuccessiveOrders => {
                 MultipleScatterSource::SuccessiveOrders
             }
+            config::MultipleScatterSource::CurvedColumn => {
+                MultipleScatterSource::CurvedColumn
+            }
         }
     }
 
@@ -143,6 +147,9 @@ impl PyConfig {
             MultipleScatterSource::NoSource => config::MultipleScatterSource::None,
             MultipleScatterSource::SuccessiveOrders => {
                 config::MultipleScatterSource::SuccessiveOrders
+            }
+            MultipleScatterSource::CurvedColumn => {
+                config::MultipleScatterSource::CurvedColumn
             }
         };
         self.config

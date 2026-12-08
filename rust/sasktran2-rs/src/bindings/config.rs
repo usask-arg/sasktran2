@@ -10,6 +10,7 @@ pub enum MultipleScatterSource {
     TwoStream = 2,
     None = 3,
     SuccessiveOrders = 4,
+    CurvedColumn = 5,
 }
 
 #[repr(i32)]

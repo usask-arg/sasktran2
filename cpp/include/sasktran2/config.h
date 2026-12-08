@@ -63,13 +63,19 @@ namespace sasktran2 {
          *  'successive_orders' uses the successive orders of scattering
          * implementation.
          *
+         *  'curved_column' solves the diffuse field of each solar zenith angle
+         * column on straight rays of constant impact parameter, sharing one
+         * operator between all columns.  Scalar, spherical Geometry1D,
+         * Lambertian surface, no derivatives.
+         *
          */
         enum class MultipleScatterSource {
             discrete_ordinates = 0,
             successive_orders_legacy = 1,
             twostream = 2,
             none = 3,
-            successive_orders = 4
+            successive_orders = 4,
+            curved_column = 5
         };
 
         /** Enum that determines the accuracy of the weighting function solution

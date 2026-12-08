@@ -271,6 +271,13 @@ class Config:
             The successive orders of scattering method is used to estimate the multiple scatter
             signal
 
+        `sasktran2.MultipleScatterSource.CurvedColumn`
+            Solves the diffuse field of every solar zenith angle column on
+            straight rays of constant impact parameter with one shared operator
+            per wavelength. Fully spherical within each column. Scalar only,
+            spherical ``Geometry1D``, Lambertian surface, no derivatives.
+            ``num_sza`` sets the number of columns.
+
         """
         return self._config.multiple_scatter_source
 
@@ -288,6 +295,13 @@ class Config:
         `sasktran2.MultipleScatterSource.SuccessiveOrders`
             The successive orders of scattering method is used to estimate the multiple scatter
             signal
+
+        `sasktran2.MultipleScatterSource.CurvedColumn`
+            Solves the diffuse field of every solar zenith angle column on
+            straight rays of constant impact parameter with one shared operator
+            per wavelength. Fully spherical within each column. Scalar only,
+            spherical ``Geometry1D``, Lambertian surface, no derivatives.
+            ``num_sza`` sets the number of columns.
 
         """
         self._config.multiple_scatter_source = value
