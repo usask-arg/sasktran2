@@ -30,6 +30,17 @@ See the :ref:`stratospheric aerosol example <_example_stratospheric_aerosol>`.
     sasktran2.climatology.stratospheric_aerosol
 
 
+Tropospheric Aerosol Reference Scenarios
+----------------------------------------
+MERRA2 aerosol extinction scenarios with
+loading levels for five aerosol types.
+
+.. autosummary::
+    :toctree: generated/
+
+    sasktran2.climatology.tropospheric_aerosol
+
+
 MIPAS Reference Atmospheres
 ---------------------------
 .. autosummary::
