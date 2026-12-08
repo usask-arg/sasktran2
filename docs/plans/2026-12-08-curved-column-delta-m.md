@@ -641,3 +641,35 @@ The specs record the results.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 EOF
 ```
+
+---
+
+## Execution notes (2026-12-08)
+
+- **Task 1.**
+  - The rebase was clean.
+  - The C++ test binary needed `pixi run cargo build --release -p sasktran2-core`
+    after the rebase. A stale `libsasktran2_core.a` links, but aborts the test
+    run.
+  - The pixi environment has no pytest-xdist, so drop `-n 4`.
+  - Results: 365 C++ test cases and 1122 Python tests pass.
+  - Curved column at `num_sza=5`: Rayleigh 3.00 ms / 0.46 %, aerosol 136 ms /
+    0.84 % (was 0.86 %; discrete ordinates moved by a similar amount).
+- **Task 2: the tests as committed differ from the plan.**
+  - The hand-scaled test also runs discrete ordinates (rtol 1e-8). This ties
+    the hand formula to an independent implementation.
+  - The plane-parallel test uses g = 0.85 with 64 moments for the delta-M case
+    (passes at 2e-3, measured 0.13 %). The no-delta-M case needs 3e-3: the
+    curved column is 0.11-0.25 % below discrete ordinates there, and DO-16 is
+    within 0.006 % of DO-64.
+  - The f = 1 rejection test uses ssa = 0.9. With ssa = 1 the scaled ssa is
+    0 / 0, and the engine's input check rejects it first.
+  - Review found that `set_zero` kept a stale `applied_f_order`. Fixed in
+    `grid_storage.h`, with the regression test
+    `test_reused_atmosphere_forgets_delta_m`.
+- **Task 3.**
+  - The plan's script ran the successive-orders reference with one SZA column.
+    It now uses `num_sza=5`, as `gate_cap.py` does.
+  - Gate M3 is not met at N = 8, nor for g = 0.85 at N = 16, azimuth 90.
+    Discrete ordinates has the same delta-M error in the plane-parallel limit
+    (main spec §6.2).

@@ -1,6 +1,6 @@
 # Curved-Column Multiple Scattering for 1D Spherical Atmospheres — Theory and Design
 
-Date: 2026-12-08. Status: theory derived, Python reference solver verified, stage 1 C++ source implemented and measured (section 6), then sped up by pruning and capping the moments that scatter (section 6.1).
+Date: 2026-12-08. Status: theory derived, Python reference solver verified, stage 1 C++ source implemented and measured (section 6), then sped up by pruning and capping the moments that scatter (section 6.1). Delta-M supported (section 6.2).
 Companion plan: `docs/plans/2026-12-08-curved-column-source.md`.
 Next: delta-M, polarisation and derivatives are designed in
 `docs/specs/2026-12-08-curved-column-polarisation-derivatives-design.md`.
@@ -784,6 +784,60 @@ too.
   are consistent with its radiances.
 - The matrix-product assembly is a forward-only change.
 
+### 6.2 Delta-M
+
+With `delta_m_scaling` of order N = `num_streams` (applied when more moments are
+stored than N) the atmosphere stores the scaled extinction `(1 − ωf) k` and
+single-scatter albedo `ω (1 − f) / (1 − ωf)` and divides the moments by `1 − f`,
+`f = a1_N / (2N + 1)`. The curved column then subtracts `(2l + 1) f / (1 − f)`
+from the moments and uses only the orders below N everywhere: in the operator,
+the first-order forcing and the line-of-sight reconstruction. This is discrete
+ordinates' convention. Its multiple scatter equals a run without delta-M on
+hand-scaled, truncated optics, to 2e-14 for the curved column and 3e-9 for
+discrete ordinates (`tests/engine/test_curved_column.py`). The single-scatter
+source keeps the full phase function (TMS). There is no second-order (IMS)
+correction. The source rejects `f ≥ 1`.
+
+Measured with `gate_delta_m.py`:
+
+- limb rays, SZA 60, 4 wavelengths 450-750 nm, 5 SZA columns, one thread;
+- the error is the largest difference of the total radiance from successive
+  orders with 590 directions and all moments, in percent of the multiple
+  scatter, at relative azimuth 0 / 90;
+- times include engine construction, so they are a little above those of the
+  cap table in section 6.1.
+
+| Aerosol | N | cap, no delta-M: ms / wavelength | error | delta-M: ms / wavelength | error |
+|---|---|---|---|---|---|
+| g = 0.7, 16 moments | 8 | 35 | 0.86 / 0.62 | 23 | 1.23 / 2.07 |
+| g = 0.7, 32 moments | 8 | 60-62 | 0.86 / 0.63 | 24-25 | 1.25 / 2.03 |
+| g = 0.7, 32 moments | 16 | 197-201 | 0.85 / 0.63 | 134-137 | 0.85 / 0.63 |
+| g = 0.85, 64 moments | 8 | 140 | 1.30 / 1.29 | 24-25 | 6.72 / 10.30 |
+| g = 0.85, 64 moments | 16 | 386-395 | 0.81 / 1.33 | 141-144 | 0.90 / 2.58 |
+
+**Delta-M truncates; the cap does not.**
+
+- At the same N, delta-M is less accurate than the cap.
+- Its error grows with f: f = 0.058 for g = 0.7 at N = 8, 0.074 for g = 0.85 at
+  N = 16, and 0.27 for g = 0.85 at N = 8.
+- Discrete ordinates with delta-M has the same error in the plane-parallel
+  limit. Against 64 streams with all moments, it is 6.5 % at N = 8 and 1.8 %
+  at N = 16 for g = 0.85, and 1.2 % at N = 8 for g = 0.7. The curved column
+  gives 6.7 %, 1.9 % and 1.5 % at a planet radius of 1e9 m.
+- So this is the error of delta-M with TMS alone, not of the curved column.
+  On the limb it is larger at azimuth 90 than at azimuth 0.
+
+**What delta-M buys is cost with many moments.** At N = 8 it takes 23-25 ms
+per wavelength, whatever the number of stored moments. The cap of 8 takes
+35-140 ms, because the uncapped orders still enter the forcing.
+
+Gate M3 (`docs/specs/2026-12-08-curved-column-polarisation-derivatives-design.md`
+§3.3, 1 % everywhere) is therefore met only where f is small:
+
+- not met at N = 8;
+- not met for g = 0.85 at N = 16, azimuth 90;
+- at N = 16 with g = 0.7, delta-M equals the cap.
+
 ---
 
 ## 7. Engine integration design
@@ -865,7 +919,7 @@ ones and should not be planned in detail before those exist.
 |---|---|---|
 | 0 | Theory, reference solver, gates (this document, `tools/curved_column/`) | done |
 | 1 | Scalar C++ source, dense solve, independent columns, exact-angle forcing | done (`docs/plans/2026-12-08-curved-column-source.md`). Original gate: port equals reference to 1e-8 on the unit case (holds; measured about 1e-15); within 0.2 % of plane-parallel discrete ordinates (holds for the reference solver, section 5.1: -0.015 to +0.088 % Rayleigh, -0.067 to +0.068 % aerosol; not applicable to the engine source, which rejects plane-parallel geometry); within 0.5 % of the reference solver on limb rays (holds: at most 0.12 % Rayleigh over 3 azimuths, 0.31 % aerosol over 2 azimuths, 0.23 % on a non-uniform altitude grid, all with `num_sza=9`, enforced in `tests/engine/test_curved_column.py` at rtol 5e-3); ms per wavelength reported (section 6). Against successive orders with 590 directions on limb rays: 0.46 % of the multiple-scatter signal for Rayleigh and 0.86 % with the 16-moment aerosol at `num_sza=5` (5.45 % and 2.17 % at `num_sza=1`); 590-direction successive orders carries its own error of about 0.15-0.4 % of the multiple-scatter signal (sections 5.2, 5.4). 7.3 ms and 320 ms per wavelength on one thread, against 10.0 ms and 38.4 ms for discrete ordinates at 5 SZA |
-| 2 | Two-level iteration for many moments; delta-M | superseded for now by pruning and the `num_streams` cap (section 6.1): within 0.03 % of no cap at a cap of 8, 16-moment aerosol 38-41 ms per wavelength against 38.7 ms for discrete ordinates at 5 SZA. The iteration remains the option if a cap of 8-16 proves too coarse (thick cloud, strongly peaked phase functions); delta-M was not needed |
+| 2 | Two-level iteration for many moments; delta-M | superseded for now by pruning and the `num_streams` cap (section 6.1): within 0.03 % of no cap at a cap of 8, 16-moment aerosol 38-41 ms per wavelength against 38.7 ms for discrete ordinates at 5 SZA. The iteration remains the option if a cap of 8-16 proves too coarse (thick cloud, strongly peaked phase functions); delta-M was not needed. Delta-M has since been implemented anyway, for consistency with the other sources (section 6.2). With many moments it is cheaper than the cap, but less accurate at the same N |
 | 3 | Ladder correction in C++ | reproduces section 5.3; needs a better aerosol reference first (successive orders at ≥ 1202 directions with a direction-convergence check, or Monte Carlo) |
 | 4 | Derivatives | the dense inverse is already held, so adjoint solves are back-substitutions; design after stage 1 fixes the storage layout |
 | 5 | Polarisation and BRDF | needs a trustworthy polarised reference; the ray's meridian plane is invariant along a straight ray (it contains the planet centre), so no Stokes rotation is needed *along* a ray |
@@ -948,6 +1002,7 @@ repository root, for example `pixi run python tools/curved_column/gate_oracle.py
 | `gate_so_convergence.py` | section 5.4 |
 | `gate_rates.py` | section 4.6 |
 | `gate_cap.py` | section 6.1, the `num_streams` cap (engine) |
+| `gate_delta_m.py` | section 6.2, delta-M and the cap against successive orders (engine) |
 | `benchmark_engine.py` | sections 6 and 6.1, engine timing and accuracy |
 | `make_cpp_reference.py` | numbers for the C++ unit tests |
 

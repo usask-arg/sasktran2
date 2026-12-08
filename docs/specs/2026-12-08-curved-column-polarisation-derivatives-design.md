@@ -1,6 +1,6 @@
 # Curved-Column Delta-M, Polarisation and Derivatives — Design
 
-Date: 2026-12-08. Status: design agreed, not implemented.
+Date: 2026-12-08. Status: design agreed. Steps 0 (rebase) and 1 (scalar delta-M) are implemented; gate M3 is not met as written (§3.3). Steps 2 and 3 are not started.
 Builds on: `docs/specs/2026-12-08-curved-column-multiple-scatter-design.md`
 (the "main spec"; its sections are cited as "main §n").
 
@@ -125,6 +125,43 @@ atmosphere logs this), the source behaves as without delta-M.
 
   Each within 1 % of the multiple-scatter signal. The table in the spec
   reports these next to the capped results without delta-M.
+
+**Results (scalar, step 1).** The tests named are in
+`tests/engine/test_curved_column.py`.
+
+- **M1:** met. `test_delta_m_changes_nothing_when_f_is_zero` agrees to 1e-12.
+  It is an engine test only: the column operator does not change with delta-M.
+- **M2:** met.
+  - `test_matches_discrete_ordinates_in_the_plane_parallel_limit` with delta-M
+    (g = 0.85, 64 moments, N = 16, f = 0.074) is within 0.13 %.
+  - The convention is pinned more tightly by
+    `test_delta_m_uses_the_scaled_truncated_phase_function`. Curved column and
+    discrete ordinates both equal a run on hand-scaled, truncated optics, to
+    2e-14 and 3e-9.
+  - Without delta-M, the curved column is 0.11-0.25 % below plane-parallel
+    discrete ordinates, whatever `num_sza`. Sixteen streams are within 0.006 %
+    of 64, so this gap is the stage-1 discretisation's, not delta-M's. That
+    test case uses rtol 3e-3.
+- **M3:** not met as written. The table is in main §6.2.
+  - Within 1 %: N = 16 for g = 0.7 (0.85 %, equal to the cap), and g = 0.85 at
+    N = 16, azimuth 0 (0.90 %).
+  - Outside 1 %:
+    - g = 0.85, N = 16, azimuth 90: 2.58 %;
+    - g = 0.7, N = 8: 1.2-2.1 %;
+    - g = 0.85, N = 8 (outside the gate's set): 6.7-10.3 %.
+  - Discrete ordinates has the same truncation error in the plane-parallel
+    limit: 6.5 % and 1.8 % for g = 0.85 at N = 8 and 16. So it is the error of
+    delta-M with TMS alone. The 1 % threshold was the wrong expectation; the
+    implementation is not at fault.
+  - Open: whether delta-M should get a second-order (IMS-type) correction.
+    Also open: whether the vector delta-M gates in step 2 should be stated
+    against discrete ordinates' delta-M error rather than as a fixed 1 %.
+- **Found in review:** `AtmosphereGridStorageFull::set_zero` did not reset
+  `applied_f_order`. An `Atmosphere` built from constituents, run with delta-M
+  and then without it, kept the old order with `f = 0`. Discrete ordinates and
+  successive orders were unaffected, but the curved column truncated the first
+  and last scattering (0.6 % on limb rays). Fixed by resetting `applied_f_order`
+  in `set_zero`, and tested by `test_reused_atmosphere_forgets_delta_m`.
 
 ## 4. Polarisation (`num_stokes` = 3)
 
