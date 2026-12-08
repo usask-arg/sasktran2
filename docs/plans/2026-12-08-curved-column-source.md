@@ -1,5 +1,7 @@
 # Curved-Column Multiple-Scatter Source Implementation Plan
 
+Historical record of the stage 1 plan as executed. Where its code differs from the code on the branch, the branch and spec section 9 ("Found during stage 1") are authoritative.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use usask-foundation:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add a scalar multiple-scatter source, `MultipleScatterSource.CurvedColumn`, that solves the diffuse field of a 1D spherical atmosphere on tangent rays with one operator shared by every solar-zenith-angle column, and matches the verified Python reference solver.
