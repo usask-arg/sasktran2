@@ -122,6 +122,10 @@ namespace sasktran2::curved_column {
             void calculate(const sasktran2::WavelengthBlock<>& block,
                            int threadidx) override;
 
+            // calculate() and the line-of-sight hooks use block.start and
+            // lane 0 only.
+            int maximum_wavelength_block_size() const override { return 1; }
+
             void integrated_source(
                 const sasktran2::WavelengthBlock<>& block, int losidx,
                 int layeridx, int wavel_threadidx, int threadidx,
