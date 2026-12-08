@@ -300,7 +300,11 @@ class Config:
             as discrete ordinates does, while the single-scatter source keeps
             the full phase function (TMS).
 
-            Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
+            With ``num_stokes`` = 3 it solves for I, Q and U with all four Greek
+            coefficients (a1, a2, a3, b1), at several times the cost of
+            ``num_stokes`` = 1.
+
+            Rejected: non-spherical geometry, ``Geometry2D``,
             a non-Lambertian or spatially varying surface,
             flux observers and derivatives (construct the Atmosphere with
             ``calculate_derivatives=False`` or pass ``derivatives=False``).
@@ -355,7 +359,11 @@ class Config:
             as discrete ordinates does, while the single-scatter source keeps
             the full phase function (TMS).
 
-            Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
+            With ``num_stokes`` = 3 it solves for I, Q and U with all four Greek
+            coefficients (a1, a2, a3, b1), at several times the cost of
+            ``num_stokes`` = 1.
+
+            Rejected: non-spherical geometry, ``Geometry2D``,
             a non-Lambertian or spatially varying surface,
             flux observers and derivatives (construct the Atmosphere with
             ``calculate_derivatives=False`` or pass ``derivatives=False``).

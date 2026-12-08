@@ -76,11 +76,13 @@ namespace sasktran2 {
          * delta-M scaling (applied when more moments are stored than
          * num_do_streams) it is the truncation order instead: the diffuse
          * field uses the scaled optics and only the orders below it.
-         * Rejects NSTOKES = 3, non-spherical geometry, Geometry2D, a
-         * non-Lambertian or spatially varying surface, flux observers and
-         * derivatives.  Ignores solar_refraction and
-         * multiple_scatter_refraction: its diffuse rays and solar paths are
-         * straight (the single-scatter source still applies solar_refraction).
+         * NSTOKES = 3 solves for (I, Q, U) with the full Greek
+         * coefficients, at several times the cost of NSTOKES = 1.
+         * Rejects non-spherical geometry, Geometry2D, a non-Lambertian or
+         * spatially varying surface, flux observers and derivatives.  Ignores
+         * solar_refraction and multiple_scatter_refraction: its diffuse rays
+         * and solar paths are straight (the single-scatter source still applies
+         * solar_refraction).
          *
          */
         enum class MultipleScatterSource {

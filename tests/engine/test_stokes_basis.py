@@ -67,14 +67,18 @@ def _rayleigh_single_scatter_qu(reference, sun, look):
 
 
 def _calculate(cos_sza, saa, rays, basis, multiple_scatter):
+    """multiple_scatter: a sk.MultipleScatterSource, or None for single scatter only"""
     config = sk.Config()
     config.num_stokes = 3
     config.stokes_basis = basis
-    if multiple_scatter:
-        config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
-        config.num_streams = 4
-    else:
+    if multiple_scatter is None:
         config.multiple_scatter_source = sk.MultipleScatterSource.NoSource
+    else:
+        config.multiple_scatter_source = multiple_scatter
+        config.num_streams = 4
+    curved_column = multiple_scatter == sk.MultipleScatterSource.CurvedColumn
+    if curved_column:
+        config.num_sza = 5
 
     geometry = sk.Geometry1D(
         cos_sza=cos_sza,
@@ -89,7 +93,13 @@ def _calculate(cos_sza, saa, rays, basis, multiple_scatter):
     for ray in rays:
         viewing_geo.add_ray(ray)
 
-    atmosphere = sk.Atmosphere(geometry, config, wavelengths_nm=np.array([600.0]))
+    # The curved column computes no derivatives
+    atmosphere = sk.Atmosphere(
+        geometry,
+        config,
+        wavelengths_nm=np.array([600.0]),
+        calculate_derivatives=not curved_column,
+    )
     sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
     atmosphere["rayleigh"] = sk.constituent.Rayleigh()
     atmosphere["surface"] = sk.constituent.LambertianSurface(0.3)
@@ -130,7 +140,7 @@ def test_single_scatter_stokes_basis(cos_sza, saa, basis, reference_index):
         )
         for raz in RELATIVE_AZIMUTHS
     ]
-    radiance = _calculate(cos_sza, saa, rays, basis, multiple_scatter=False)
+    radiance = _calculate(cos_sza, saa, rays, basis, multiple_scatter=None)
 
     for i, raz in enumerate(RELATIVE_AZIMUTHS):
         vectors = _tangent_altitude_solar_vectors(cos_sza, saa, raz)
@@ -145,7 +155,15 @@ def test_single_scatter_stokes_basis(cos_sza, saa, basis, reference_index):
         )
 
 
-def test_stokes_basis_rotated_scene():
+@pytest.mark.parametrize(
+    "multiple_scatter",
+    [
+        sk.MultipleScatterSource.DiscreteOrdinates,
+        sk.MultipleScatterSource.CurvedColumn,
+    ],
+    ids=["discrete_ordinates", "curved_column"],
+)
+def test_stokes_basis_rotated_scene(multiple_scatter):
     """
     Rotating the whole scene about the sun leaves it physically unchanged but
     moves the observer out of the plane of z and the look vector.  The solar
@@ -197,8 +215,10 @@ def test_stokes_basis_rotated_scene():
         )
 
     for basis in BASES:
-        original = _calculate(TANGENT_COS_SZA, 0.0, rays, basis, True)
-        rotated = _calculate(TANGENT_COS_SZA, 0.0, rotated_rays, basis, True)
+        original = _calculate(TANGENT_COS_SZA, 0.0, rays, basis, multiple_scatter)
+        rotated = _calculate(
+            TANGENT_COS_SZA, 0.0, rotated_rays, basis, multiple_scatter
+        )
 
         if basis == sk.StokesBasis.Standard:
             # In the original scene the standard and observer references

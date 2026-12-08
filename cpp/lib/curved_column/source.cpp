@@ -53,10 +53,13 @@ namespace sasktran2::curved_column {
             std::unique_ptr<ColumnOperator> op;
             std::vector<ColumnSolution> solutions;
             Eigen::MatrixXd transmission; /**< [level, column] */
-            /** coefficients[column][m](level, l - m) = ssa beta_l psi_l^m */
+            /** coefficients[column][m](level, (l - m) * S_m + s) =
+             *  (ssa B_l psi_l^m)_s, S_m = op->num_components(m) */
             std::vector<std::vector<Eigen::MatrixXd>> coefficients;
             Eigen::VectorXd ground; /**< [column] diffuse surface radiance */
             int num_legendre = 0;
+            /** P, R and T at the line-of-sight cosines (NSTOKES = 3) */
+            std::unique_ptr<GeneralisedRecurrence> functions;
         };
 
         template <int NSTOKES>
@@ -66,11 +69,6 @@ namespace sasktran2::curved_column {
                 const sasktran2::raytracing::RayTracerBase& raytracer,
                 const sasktran2::Geometry1D& geometry)
                 : m_raytracer(raytracer), m_geometry(geometry) {
-                if (NSTOKES != 1) {
-                    throw std::invalid_argument(
-                        "curved_column multiple scatter source requires "
-                        "num_stokes = 1");
-                }
                 if (geometry.coordinates().geometry_type() !=
                     sasktran2::geometrytype::spherical) {
                     throw std::invalid_argument(
@@ -166,8 +164,9 @@ namespace sasktran2::curved_column {
             }
 
           private:
-            double source_value(const ThreadStorage& storage,
-                                const LayerSample& sample) const;
+            Eigen::Matrix<double, NSTOKES, 1>
+            source_value(const ThreadStorage& storage,
+                         const LayerSample& sample) const;
 
             const sasktran2::raytracing::RayTracerBase& m_raytracer;
             const sasktran2::Geometry1D& m_geometry;
@@ -335,7 +334,7 @@ namespace sasktran2::curved_column {
             // 5. Per-thread storage.
             const int num_columns = static_cast<int>(m_sza_grid->grid().size());
             for (auto& storage : m_thread_storage) {
-                storage.op = std::make_unique<ColumnOperator>(*m_rays);
+                storage.op = std::make_unique<ColumnOperator>(*m_rays, NSTOKES);
                 storage.op->set_max_source_legendre(m_config->num_do_streams());
                 storage.optics.extinction.resize(num_levels);
                 storage.optics.ssa.resize(num_levels);
@@ -352,33 +351,51 @@ namespace sasktran2::curved_column {
             ThreadStorage& storage = m_thread_storage[threadidx];
             const auto& atmosphere = m_atmosphere->storage();
             const int num_levels = m_rays->num_levels();
+            // leg_coeff(stack * l + s): a1 for NSTOKES = 1; a1, a2, a3, b1
+            // for NSTOKES = 3
+            constexpr int stack = NSTOKES == 1 ? 1 : 4;
             const int num_stored =
-                static_cast<int>(atmosphere.leg_coeff.dimension(0));
+                static_cast<int>(atmosphere.leg_coeff.dimension(0)) / stack;
 
             // With delta-M of order N (Atmosphere::apply_delta_m_scaling) the
             // storage holds the scaled extinction and single-scatter albedo
             // and the moments divided by 1 - f.  The diffuse field uses the
-            // truncated phase function: orders below N with
-            // (2l + 1) f / (1 - f) subtracted, as discrete ordinates
+            // truncated phase matrix: orders below N with (2l + 1) f / (1 - f)
+            // subtracted from a1, a2 and a3 (not b1), as discrete ordinates
             // (sktran_do_layerarray.cpp) and successive orders
             // (scattering_assembler.cpp) do.  The single-scatter source keeps
-            // the full phase function (TMS).
+            // the full phase matrix (TMS).
             const int delta_m_order = atmosphere.applied_f_order;
             const int num_used = delta_m_order > 0
                                      ? std::min(delta_m_order, num_stored)
                                      : num_stored;
-            storage.optics.legendre.resize(num_used, num_levels);
+            ColumnOptics& optics = storage.optics;
+            optics.legendre.resize(num_used, num_levels);
+            if constexpr (NSTOKES == 3) {
+                optics.a2.resize(num_used, num_levels);
+                optics.a3.resize(num_used, num_levels);
+                optics.b1.resize(num_used, num_levels);
+            }
             for (int j = 0; j < num_levels; ++j) {
-                storage.optics.extinction(j) =
-                    atmosphere.total_extinction(j, wavelidx);
-                storage.optics.ssa(j) = atmosphere.ssa(j, wavelidx);
+                optics.extinction(j) = atmosphere.total_extinction(j, wavelidx);
+                optics.ssa(j) = atmosphere.ssa(j, wavelidx);
                 const double f =
                     delta_m_order > 0 ? atmosphere.f(j, wavelidx) : 0.0;
                 const double peak = f / (1.0 - f);
                 for (int l = 0; l < num_used; ++l) {
-                    storage.optics.legendre(l, j) =
-                        atmosphere.leg_coeff(l, j, wavelidx) -
-                        (2.0 * l + 1.0) * peak;
+                    const double removed = (2.0 * l + 1.0) * peak;
+                    optics.legendre(l, j) =
+                        atmosphere.leg_coeff(stack * l, j, wavelidx) - removed;
+                    if constexpr (NSTOKES == 3) {
+                        optics.a2(l, j) =
+                            atmosphere.leg_coeff(4 * l + 1, j, wavelidx) -
+                            removed;
+                        optics.a3(l, j) =
+                            atmosphere.leg_coeff(4 * l + 2, j, wavelidx) -
+                            removed;
+                        optics.b1(l, j) =
+                            atmosphere.leg_coeff(4 * l + 3, j, wavelidx);
+                    }
                 }
             }
             // Lambertian albedo = pi * BRDF (Surface::brdf,
@@ -387,8 +404,15 @@ namespace sasktran2::curved_column {
             storage.optics.albedo = kPi * m_atmosphere->surface().brdf(
                                               wavelidx, 1.0, 1.0, 0.0)(0, 0);
 
-            storage.op->build(storage.optics);
+            storage.op->build(optics);
             storage.num_legendre = storage.op->num_legendre();
+            if constexpr (NSTOKES == 3) {
+                if (!storage.functions ||
+                    storage.functions->max_legendre() < storage.num_legendre) {
+                    storage.functions = std::make_unique<GeneralisedRecurrence>(
+                        storage.num_legendre);
+                }
+            }
 
             const Eigen::VectorXd solar_od =
                 m_solar_matrix * atmosphere.total_extinction.col(wavelidx);
@@ -402,15 +426,36 @@ namespace sasktran2::curved_column {
             }
             storage.op->solve(m_sza_grid->grid(), storage.transmission,
                               storage.solutions);
+            // c_l = ssa B_l psi_l, B_l = [[a1, b1, 0], [b1, a2, 0],
+            // [0, 0, a3]]; mode 0 has no U.
             for (int k = 0; k < num_columns; ++k) {
                 storage.coefficients[k].resize(storage.num_legendre);
                 for (int m = 0; m < storage.num_legendre; ++m) {
+                    const Eigen::MatrixXd& psi = storage.solutions[k].psi[m];
                     Eigen::MatrixXd& c = storage.coefficients[k][m];
-                    c = storage.solutions[k].psi[m];
+                    c.resize(psi.rows(), psi.cols());
+                    const int components = storage.op->num_components(m);
+                    const int lm = storage.num_legendre - m;
                     for (int j = 0; j < num_levels; ++j) {
-                        for (int li = 0; li < c.cols(); ++li) {
-                            c(j, li) *= storage.optics.ssa(j) *
-                                        storage.optics.legendre(m + li, j);
+                        const double ssa = optics.ssa(j);
+                        for (int li = 0; li < lm; ++li) {
+                            const int l = m + li;
+                            const int col = li * components;
+                            if (components == 1) {
+                                c(j, col) =
+                                    ssa * optics.legendre(l, j) * psi(j, col);
+                                continue;
+                            }
+                            const double psi_i = psi(j, col);
+                            const double psi_q = psi(j, col + 1);
+                            c(j, col) = ssa * (optics.legendre(l, j) * psi_i +
+                                               optics.b1(l, j) * psi_q);
+                            c(j, col + 1) = ssa * (optics.b1(l, j) * psi_i +
+                                                   optics.a2(l, j) * psi_q);
+                            if (components == 3) {
+                                c(j, col + 2) =
+                                    ssa * optics.a3(l, j) * psi(j, col + 2);
+                            }
                         }
                     }
                 }
@@ -419,27 +464,75 @@ namespace sasktran2::curved_column {
             }
         }
 
-        // J = sum_m cos(m phi) sum_l c_l^m(z, sza) pbar(l, m, mu), with c
-        // linear in altitude and in cos(SZA).
+        // J = sum_m sum_l Pi_l^m(mu) c_l^m(z, sza), with I and Q on
+        // cos(m phi) and U on -sin(m phi), c linear in altitude and in
+        // cos(SZA).  Pi_l = [[P, 0, 0], [0, R, -T], [0, -T, R]].
+        //
+        // The modes' azimuth is saz - pi: phi = pi - saz runs the other way.
+        // Discrete ordinates puts its modes on cos(m saz) and sin(m saz)
+        // (do_source_diffuse_storage.cpp); the curved column's are those
+        // times (-1)^m, cos(m (saz - pi)) and sin(m (saz - pi)) = -sin(m phi).
+        // I and Q cannot tell the direction apart, U can: with +sin(m phi)
+        // U has the wrong sign off the principal plane
+        // (test_vector_matches_discrete_ordinates_in_the_plane_parallel_limit).
         template <int NSTOKES>
-        double CurvedColumnSource<NSTOKES>::source_value(
+        Eigen::Matrix<double, NSTOKES, 1>
+        CurvedColumnSource<NSTOKES>::source_value(
             const ThreadStorage& storage, const LayerSample& sample) const {
             const int num_legendre = storage.num_legendre;
-            Eigen::VectorXd p(num_legendre);
-            double value = 0.0;
-            for (int m = 0; m < num_legendre; ++m) {
-                const int lm = num_legendre - m;
-                pbar(num_legendre, m, sample.mu, p.head(lm));
-                double mode = 0.0;
-                for (int ks = 0; ks < sample.num_sza; ++ks) {
-                    const Eigen::MatrixXd& c =
-                        storage.coefficients[sample.sza_index[ks]][m];
-                    for (int ka = 0; ka < sample.num_alt; ++ka) {
-                        mode += sample.sza_weight[ks] * sample.alt_weight[ka] *
-                                c.row(sample.alt_index[ka]).dot(p.head(lm));
+            Eigen::Matrix<double, NSTOKES, 1> value;
+            value.setZero();
+            if constexpr (NSTOKES == 1) {
+                Eigen::VectorXd p(num_legendre);
+                for (int m = 0; m < num_legendre; ++m) {
+                    const int lm = num_legendre - m;
+                    pbar(num_legendre, m, sample.mu, p.head(lm));
+                    double mode = 0.0;
+                    for (int ks = 0; ks < sample.num_sza; ++ks) {
+                        const Eigen::MatrixXd& c =
+                            storage.coefficients[sample.sza_index[ks]][m];
+                        for (int ka = 0; ka < sample.num_alt; ++ka) {
+                            mode += sample.sza_weight[ks] *
+                                    sample.alt_weight[ka] *
+                                    c.row(sample.alt_index[ka]).dot(p.head(lm));
+                        }
                     }
+                    value(0) += std::cos(m * sample.phi) * mode;
                 }
-                value += std::cos(m * sample.phi) * mode;
+            } else {
+                std::vector<double> p(num_legendre);
+                std::vector<double> r(num_legendre);
+                std::vector<double> t(num_legendre);
+                for (int m = 0; m < num_legendre; ++m) {
+                    const int lm = num_legendre - m;
+                    const int components = storage.op->num_components(m);
+                    storage.functions->evaluate(num_legendre, m, sample.mu,
+                                                p.data(), r.data(), t.data());
+                    Eigen::Vector3d mode = Eigen::Vector3d::Zero();
+                    for (int ks = 0; ks < sample.num_sza; ++ks) {
+                        const Eigen::MatrixXd& c =
+                            storage.coefficients[sample.sza_index[ks]][m];
+                        for (int ka = 0; ka < sample.num_alt; ++ka) {
+                            const double weight =
+                                sample.sza_weight[ks] * sample.alt_weight[ka];
+                            const auto row = c.row(sample.alt_index[ka]);
+                            for (int li = 0; li < lm; ++li) {
+                                const int col = li * components;
+                                const double ci = row(col);
+                                const double cq = row(col + 1);
+                                const double cu =
+                                    components == 3 ? row(col + 2) : 0.0;
+                                mode(0) += weight * p[li] * ci;
+                                mode(1) += weight * (r[li] * cq - t[li] * cu);
+                                mode(2) += weight * (r[li] * cu - t[li] * cq);
+                            }
+                        }
+                    }
+                    const double cos_m = std::cos(m * sample.phi);
+                    value(0) += cos_m * mode(0);
+                    value(1) += cos_m * mode(1);
+                    value(2) -= std::sin(m * sample.phi) * mode(2);
+                }
             }
             return value;
         }
@@ -460,9 +553,9 @@ namespace sasktran2::curved_column {
             sasktran2::WavelengthBlockLaneDualView<NSTOKES> source(block_source,
                                                                    0);
             // The table already contains the single scatter albedo.
-            source.value(0) += (1.0 - shell_od.exp_minus_od(0)) *
-                               source_value(m_thread_storage[wavel_threadidx],
-                                            m_layer_samples[losidx][layeridx]);
+            source.value += (1.0 - shell_od.exp_minus_od(0)) *
+                            source_value(m_thread_storage[wavel_threadidx],
+                                         m_layer_samples[losidx][layeridx]);
         }
 
         template <int NSTOKES>

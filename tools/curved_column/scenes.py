@@ -31,9 +31,24 @@ def geometry(
     )
 
 
-def rayleigh_optics(wavelengths_nm):
-    """Rayleigh-only optical properties on ALT, one dict(k, ssa, beta[N, 3]) per wavelength."""
+GREEK = ("a2", "a3", "b1")
+
+# Aerosol extinction [1/m] on ALT: stratospheric layer at 20 km plus a boundary layer.
+AEROSOL_EXTINCTION = 1.0e-6 * np.exp(
+    -0.5 * ((ALT - 20e3) / 3e3) ** 2
+) + 5.0e-5 * np.exp(-ALT / 1.5e3)
+
+
+def engine_optics(wavelengths_nm, add_constituents, num_stokes=1, nmom=3):
+    """Optical properties the engine's constituents give on ALT, one dict per wavelength.
+
+    dict(k, ssa, beta[N, nmom]) with beta the a1 moments; with num_stokes = 3 also
+    greek = dict(a2, a3, b1), each [N, nmom], b1 as the atmosphere stores it.
+    add_constituents(atmosphere) adds the constituents.
+    """
     config = sk.Config()
+    config.num_stokes = num_stokes
+    config.num_singlescatter_moments = max(nmom, NMOM)
     geo = geometry(0.5)
     viewing = sk.ViewingGeometry()
     viewing.add_ray(sk.TangentAltitudeSolar(20e3, 0.0, 200000, 0.5))
@@ -43,38 +58,90 @@ def rayleigh_optics(wavelengths_nm):
         wavelengths_nm=np.atleast_1d(wavelengths_nm),
         calculate_derivatives=False,
     )
-    sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
-    atmosphere["rayleigh"] = sk.constituent.Rayleigh()
+    add_constituents(atmosphere)
     sk.Engine(config, geo, viewing).calculate_radiance(atmosphere)
     storage = atmosphere.storage
     # storage arrays are views into the atmosphere: copy before it is freed
     k = np.array(storage.total_extinction, copy=True)
     ssa = np.array(storage.ssa, copy=True)
-    beta = np.array(storage.leg_coeff[:3, :, :], copy=True)
-    return [
-        dict(k=k[:, w], ssa=ssa[:, w], beta=beta[:, :, w].T.copy())
-        for w in range(k.shape[1])
-    ]
+    leg = np.array(storage.leg_coeff, copy=True)  # [stack * moments, N, W]
+    stack = 1 if num_stokes == 1 else 4
+    out = []
+    for w in range(k.shape[1]):
+        o = dict(k=k[:, w], ssa=ssa[:, w], beta=leg[: stack * nmom : stack, :, w].T)
+        if num_stokes == 3:
+            o["greek"] = {
+                name: leg[s : 4 * nmom : 4, :, w].T.copy()
+                for s, name in enumerate(GREEK, start=1)
+            }
+        o["beta"] = o["beta"].copy()
+        out.append(o)
+    return out
+
+
+def _add_rayleigh(atmosphere):
+    sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
+    atmosphere["rayleigh"] = sk.constituent.Rayleigh()
+
+
+def rayleigh_optics(wavelengths_nm, num_stokes=1):
+    """Rayleigh-only optical properties on ALT (3 moments), see engine_optics."""
+    return engine_optics(wavelengths_nm, _add_rayleigh, num_stokes, nmom=3)
+
+
+def mie_optics(
+    wavelengths_nm,
+    num_stokes=1,
+    nmom=NMOM,
+    median_radius_nm=80.0,
+    extinction_wavelength_nm=745.0,
+):
+    """Rayleigh plus a lognormal H2SO4 Mie aerosol (width 1.6) with AEROSOL_EXTINCTION at
+    extinction_wavelength_nm (at 450 nm the 745 nm profile is about 3 times larger)."""
+
+    def add(atmosphere):
+        _add_rayleigh(atmosphere)
+        mie = sk.optical.Mie(
+            sk.mie.LogNormalDistribution().freeze(
+                median_radius=median_radius_nm, mode_width=1.6
+            ),
+            sk.mie.refractive.H2SO4(),
+        )
+        atmosphere["aerosol"] = sk.constituent.ExtinctionScatterer(
+            mie, ALT, AEROSOL_EXTINCTION, extinction_wavelength_nm
+        )
+
+    return engine_optics(wavelengths_nm, add, num_stokes, nmom)
 
 
 def add_aerosol(optics, g=0.7, nmom=NMOM):
-    """Add a conservative Henyey-Greenstein aerosol: stratospheric layer at 20 km plus a boundary layer."""
+    """Add a conservative Henyey-Greenstein aerosol with AEROSOL_EXTINCTION.
+
+    The aerosol has a1 only (a2 = a3 = b1 = 0); greek moments, if present, are mixed.
+    """
     out = []
     l = np.arange(nmom)
     beta_a = (2 * l + 1) * g**l
-    k_a = 1.0e-6 * np.exp(-0.5 * ((ALT - 20e3) / 3e3) ** 2) + 5.0e-5 * np.exp(
-        -ALT / 1.5e3
-    )
+    k_a = AEROSOL_EXTINCTION
+
+    def padded(moments):
+        full = np.zeros((len(ALT), nmom))
+        full[:, : moments.shape[1]] = moments
+        return full
+
     for o in optics:
-        beta_r = np.zeros((len(ALT), nmom))
-        beta_r[:, :3] = o["beta"]
         k_scat_r = o["k"] * o["ssa"]
         k = o["k"] + k_a
         ssa = (k_scat_r + k_a) / k
-        beta = (k_scat_r[:, None] * beta_r + k_a[:, None] * beta_a[None, :]) / (
-            k * ssa
-        )[:, None]
-        out.append(dict(k=k, ssa=ssa, beta=beta))
+        k_scat = (k * ssa)[:, None]
+        beta = (k_scat_r[:, None] * padded(o["beta"]) + k_a[:, None] * beta_a) / k_scat
+        mixed = dict(k=k, ssa=ssa, beta=beta)
+        if "greek" in o:
+            mixed["greek"] = {
+                name: k_scat_r[:, None] * padded(o["greek"][name]) / k_scat
+                for name in GREEK
+            }
+        out.append(mixed)
     return out
 
 
@@ -98,8 +165,11 @@ def run_engine(
     solar_azimuth=0.0,
     delta_m_scaling=False,
     earth_radius_m=RG,
+    num_stokes=1,
+    albedo=ALBEDO,
 ):
-    """Scalar radiance [wavelength, ray] for optical properties written straight into the storage.
+    """Radiance [wavelength, ray] (num_stokes = 1) or [wavelength, ray, stokes] (num_stokes = 3)
+    for optical properties written straight into the storage.
 
     source: "none" (single scatter only), "do" (discrete ordinates), "so" (successive orders)
     or "cc" (curved column).  num_streams is the stream count for "do" and the cap on the
@@ -108,10 +178,12 @@ def run_engine(
     delta_m_scaling applies the engine's delta-M scaling of order num_streams for every
     source, "none" included (the atmosphere skips it unless more moments are stored than
     num_streams).  earth_radius_m sets the planet radius (1e9 m approximates plane-parallel
-    geometry for "cc").
+    geometry for "cc").  With num_stokes = 3 the optics' greek moments (zero if absent)
+    are written too; albedo is the Lambertian surface albedo.
     Returns (radiance, wall seconds including engine construction).
     """
     config = sk.Config()
+    config.num_stokes = num_stokes
     config.num_threads = num_threads
     config.num_singlescatter_moments = max(NMOM, *(o["beta"].shape[1] for o in optics))
     # Also the delta-M order, so a "none" run subtracts the same single scatter.
@@ -148,13 +220,21 @@ def run_engine(
         atmosphere.storage.ssa[:, w] = o["ssa"]
         atmosphere.leg_coeff.a1[:, :, w] = 0.0
         atmosphere.leg_coeff.a1[: o["beta"].shape[1], :, w] = o["beta"].T
-    atmosphere.surface.albedo[:] = ALBEDO
+        if num_stokes == 3:
+            for name in GREEK:
+                view = getattr(atmosphere.leg_coeff, name)
+                view[:, :, w] = 0.0
+                if "greek" in o:
+                    view[: o["greek"][name].shape[1], :, w] = o["greek"][name].T
+    atmosphere.surface.albedo[:] = albedo
     start = time.time()
     radiance = (
         sk.Engine(config, geo, viewing)
         .calculate_radiance(atmosphere)["radiance"]
-        .to_numpy()[:, :, 0]
+        .to_numpy()
     )
+    if num_stokes == 1:
+        radiance = radiance[:, :, 0]
     return radiance, time.time() - start
 
 

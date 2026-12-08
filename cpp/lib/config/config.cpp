@@ -140,16 +140,6 @@ namespace sasktran2 {
             }
         }
 
-        // Special curved column options
-        if (m_multiple_scatter_source == MultipleScatterSource::curved_column) {
-            if (m_nstokes != 1) {
-                spdlog::critical("multiple_scatter_source=curved_column "
-                                 "requires num_stokes = 1, got {}",
-                                 m_nstokes);
-                sasktran2::validation::throw_configuration_error();
-            }
-        }
-
         // Validation for discrete_ordinates emission source
         if (m_emission_source == EmissionSource::discrete_ordinates) {
             if (m_single_scatter_source !=
