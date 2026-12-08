@@ -233,3 +233,51 @@ TEST_CASE("curved column operator can be rebuilt", "[curved_column]") {
     REQUIRE(std::abs(solution.ground_radiance_diffuse -
                      expected.ground_radiance_diffuse) <= 1e-15);
 }
+
+TEST_CASE("curved column solves several SZA columns at once",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    ColumnOptics optics = small_optics(5);
+    optics.legendre.row(3).setConstant(0.2);
+    optics.legendre.row(4).setConstant(0.1);
+    ColumnOperator op(rays);
+    op.build(optics);
+
+    const Eigen::Map<const Eigen::VectorXd> base(kTransmission.data(), 5);
+    Eigen::VectorXd cos_sza(3);
+    cos_sza << 0.6, 0.2, -0.1;
+    Eigen::MatrixXd transmission(5, 3);
+    transmission.col(0) = base;
+    transmission.col(1) = base.array().pow(3.0).matrix();
+    transmission.col(2).setZero(); // sun below the horizon: lit at the top
+    transmission(4, 2) = 0.5;
+
+    std::vector<ColumnSolution> batch;
+    op.solve(cos_sza, transmission, batch);
+    REQUIRE(batch.size() == 3);
+    for (int k = 0; k < 3; ++k) {
+        ColumnSolution single;
+        op.solve(cos_sza(k), transmission.col(k), single);
+        REQUIRE(batch[k].psi.size() == single.psi.size());
+        for (size_t m = 0; m < single.psi.size(); ++m) {
+            REQUIRE(batch[k].psi[m].rows() == single.psi[m].rows());
+            REQUIRE(batch[k].psi[m].cols() == single.psi[m].cols());
+            const double scale = single.psi[m].cwiseAbs().maxCoeff();
+            REQUIRE((batch[k].psi[m] - single.psi[m]).cwiseAbs().maxCoeff() <=
+                    1e-14 * scale);
+        }
+        REQUIRE(batch[k].ground_radiance_direct ==
+                single.ground_radiance_direct);
+        REQUIRE(std::abs(batch[k].ground_radiance_diffuse -
+                         single.ground_radiance_diffuse) <=
+                1e-14 * std::abs(single.ground_radiance_diffuse));
+    }
+    // the columns differ, so a mix-up between them would show above
+    REQUIRE(std::abs(batch[0].psi[0](0, 0) - batch[1].psi[0](0, 0)) >
+            1e-3 * std::abs(batch[0].psi[0](0, 0)));
+
+    REQUIRE_THROWS_AS(op.solve(cos_sza, transmission.leftCols(2), batch),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(op.solve(cos_sza, transmission.topRows(4), batch),
+                      std::invalid_argument);
+}

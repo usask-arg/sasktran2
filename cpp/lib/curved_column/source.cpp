@@ -50,8 +50,8 @@ namespace sasktran2::curved_column {
         struct ThreadStorage {
             ColumnOptics optics;
             std::unique_ptr<ColumnOperator> op;
-            ColumnSolution solution;
-            Eigen::VectorXd transmission;
+            std::vector<ColumnSolution> solutions;
+            Eigen::MatrixXd transmission; /**< [level, column] */
             /** coefficients[column][m](level, l - m) = ssa beta_l psi_l^m */
             std::vector<std::vector<Eigen::MatrixXd>> coefficients;
             Eigen::VectorXd ground; /**< [column] diffuse surface radiance */
@@ -327,7 +327,7 @@ namespace sasktran2::curved_column {
                 storage.op = std::make_unique<ColumnOperator>(*m_rays);
                 storage.optics.extinction.resize(num_levels);
                 storage.optics.ssa.resize(num_levels);
-                storage.transmission.resize(num_levels);
+                storage.transmission.resize(num_levels, num_columns);
                 storage.coefficients.resize(num_columns);
                 storage.ground.setZero(num_columns);
             }
@@ -368,15 +368,17 @@ namespace sasktran2::curved_column {
             for (int k = 0; k < num_columns; ++k) {
                 for (int j = 0; j < num_levels; ++j) {
                     const int row = j + k * num_levels;
-                    storage.transmission(j) =
+                    storage.transmission(j, k) =
                         m_solar_shadow[row] ? 0.0 : std::exp(-solar_od(row));
                 }
-                storage.op->solve(m_sza_grid->grid()(k), storage.transmission,
-                                  storage.solution);
+            }
+            storage.op->solve(m_sza_grid->grid(), storage.transmission,
+                              storage.solutions);
+            for (int k = 0; k < num_columns; ++k) {
                 storage.coefficients[k].resize(storage.num_legendre);
                 for (int m = 0; m < storage.num_legendre; ++m) {
                     Eigen::MatrixXd& c = storage.coefficients[k][m];
-                    c = storage.solution.psi[m];
+                    c = storage.solutions[k].psi[m];
                     for (int j = 0; j < num_levels; ++j) {
                         for (int li = 0; li < c.cols(); ++li) {
                             c(j, li) *= storage.optics.ssa(j) *
@@ -384,7 +386,8 @@ namespace sasktran2::curved_column {
                         }
                     }
                 }
-                storage.ground(k) = storage.solution.ground_radiance_diffuse;
+                storage.ground(k) =
+                    storage.solutions[k].ground_radiance_diffuse;
             }
         }
 

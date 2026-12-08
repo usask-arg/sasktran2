@@ -7,6 +7,9 @@
 #include <vector>
 
 namespace sasktran2::curved_column {
+    using RowMatrix =
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
     /** Optical properties of one column at one wavelength, at the levels. */
     struct ColumnOptics {
         Eigen::VectorXd extinction; /**< [N] 1/m, linear in altitude */
@@ -28,9 +31,10 @@ namespace sasktran2::curved_column {
     /** Curved-column operator of one wavelength.
      *
      *  build() sweeps the rays, assembles (I - K) for every azimuthal mode and
-     *  factorises it.  solve() forms the first-order forcing of one SZA column
-     *  (exact scattering angle, column solar transmission) and
-     *  back-substitutes.  Nothing in build() depends on the sun.
+     *  factorises it.  solve() forms the first-order forcing of each SZA
+     *  column (exact scattering angle, column solar transmission) and
+     *  back-substitutes all columns together.  Nothing in build() depends on
+     *  the sun.
      *
      *  Port of _substeps, node_response, CurvedColumnSolver.__init__,
      *  first_order and solve_forcing in tools/curved_column/curved_column.py.
@@ -56,9 +60,16 @@ namespace sasktran2::curved_column {
          *  azimuthal modes. */
         int num_legendre() const { return m_num_legendre; }
 
-        /** transmission(j): direct-beam transmission to level j, 0 in shadow.
-         *  Throws std::invalid_argument unless it has one entry per level.
+        /** Column k has solar zenith cosine cos_sza(k) and direct-beam
+         *  transmission(j, k) to level j (0 in shadow); its diffuse field goes
+         *  to solutions[k].  Throws std::invalid_argument unless transmission
+         *  is num_levels x cos_sza.size().
          */
+        void solve(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                   const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+                   std::vector<ColumnSolution>& solutions) const;
+
+        /** One column; transmission(j) as above. */
         void solve(double cos_sza,
                    const Eigen::Ref<const Eigen::VectorXd>& transmission,
                    ColumnSolution& solution) const;
@@ -69,12 +80,26 @@ namespace sasktran2::curved_column {
 
       private:
         void build_substeps(const ColumnOptics& optics);
+        void build_node_pbar(int num_legendre);
 
         const RaySet& m_rays;
         double m_max_step;
         double m_max_dtau;
         std::vector<char> m_is_ground_out; /**< [node] */
-        std::vector<int> m_ground_in_core; /**< [node] core index or -1 */
+        /** Nodes grouped by level: slot of each node, and the first slot of
+         *  each level ([N + 1]).  Per-node arrays below are by slot. */
+        std::vector<int> m_node_slot;
+        std::vector<int> m_level_ptr;
+        Eigen::VectorXd m_slot_half_weight; /**< [slot] node weight / 2 */
+        std::vector<int> m_ground_in_slot;  /**< [core ray] */
+        /** m_node_pbar[m](slot, l - m) = pbar(l, m, mu_node) for
+         *  l < m_table_legendre; depends on the geometry only. */
+        std::vector<RowMatrix> m_node_pbar;
+        int m_table_legendre = 0;
+        /** Scratch for build(): scaled node responses and projection rows of
+         *  one mode, one row per slot.  Kept between builds. */
+        std::vector<double> m_flat_buffer;
+        std::vector<double> m_project_buffer;
 
         int m_num_legendre = 0;
         double m_albedo = 0.0;
@@ -87,8 +112,8 @@ namespace sasktran2::curved_column {
         std::vector<double> m_sub_lo;    /**< weight on the lower level */
         std::vector<double> m_sub_hi;    /**< weight on the upper level */
 
-        Eigen::MatrixXd m_response; /**< [node, level] isotropic response H */
-        std::vector<double> m_ground_response; /**< [node] GB */
+        Eigen::MatrixXd m_response; /**< [slot, level] isotropic response H */
+        Eigen::VectorXd m_ground_response; /**< [slot] GB */
         std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> m_lu; /**< per m */
     };
 } // namespace sasktran2::curved_column
