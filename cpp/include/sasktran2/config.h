@@ -73,7 +73,8 @@ namespace sasktran2 {
          * scatter the diffuse field again (higher orders still enter the
          * first scattering and the last scattering towards the observer);
          * cost grows about as the fourth power of the orders that do.  With
-         * delta-M scaling it is the truncation order instead: the diffuse
+         * delta-M scaling (applied when more moments are stored than
+         * num_do_streams) it is the truncation order instead: the diffuse
          * field uses the scaled optics and only the orders below it.
          * Rejects NSTOKES = 3, non-spherical geometry, Geometry2D, a
          * non-Lambertian or spatially varying surface, flux observers and

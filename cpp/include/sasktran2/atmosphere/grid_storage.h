@@ -322,6 +322,10 @@ namespace sasktran2::atmosphere {
             emission_source.setZero();
             leg_coeff.setZero();
             f.setZero();
+            // Zeroed storage is unscaled; apply_delta_m_scaling sets these
+            // again if the rebuilt storage is scaled.
+            applied_f_location = -1;
+            applied_f_order = -1;
 
             for (auto& [name, mapping] : m_derivative_mappings) {
                 mapping.set_zero();

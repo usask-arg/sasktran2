@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import sasktran2 as sk
+from sasktran2.constituent.base import Constituent
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "curved_column"))
 
@@ -520,12 +521,64 @@ def test_delta_m_stays_close_to_the_full_phase_function():
     assert np.max(np.abs(delta_m - full) / (full - single)) < 1e-2
 
 
+class _FixedOptics(Constituent):
+    """One wavelength of `scenes` optics written through the constituent interface."""
+
+    def __init__(self, optics):
+        self._optics = optics
+
+    def add_to_atmosphere(self, atmo):
+        # Scattering extinction goes into ssa and weights the moments; the
+        # atmosphere normalises both after the constituents have run.
+        o = self._optics
+        k_scat = o["k"] * o["ssa"]
+        atmo.storage.total_extinction[:, 0] += o["k"]
+        atmo.storage.ssa[:, 0] += k_scat
+        atmo.leg_coeff.a1[: o["beta"].shape[1], :, 0] += (k_scat[:, None] * o["beta"]).T
+
+    def register_derivative(self, atmo, name):
+        pass
+
+
+def test_reused_atmosphere_forgets_delta_m():
+    # With constituents the atmosphere zeroes and rebuilds its storage for
+    # every calculation.  After a run with delta-M of order 8, a run without
+    # it on the same Atmosphere must use all 16 moments in the first and last
+    # scattering again (8 only as the cap), exactly as a fresh Atmosphere.
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]))[0]
+    geometry = scenes.geometry(0.5)
+    viewing = sk.ViewingGeometry()
+    for ray in scenes.limb_rays(60.0, 0.0):
+        viewing.add_ray(ray)
+    config = _config(delta_m_scaling=True)
+    config.num_singlescatter_moments = 16
+    config.num_streams = 8
+    config.num_sza = 5
+
+    def atmosphere():
+        atmo = sk.Atmosphere(geometry, config, numwavel=1, calculate_derivatives=False)
+        atmo["optics"] = _FixedOptics(optics)
+        atmo["surface"] = sk.constituent.LambertianSurface(scenes.ALBEDO)
+        return atmo
+
+    def radiance(atmo):
+        engine = sk.Engine(config, geometry, viewing)
+        return engine.calculate_radiance(atmo)["radiance"].to_numpy()
+
+    reused = atmosphere()
+    with_delta_m = radiance(reused)
+    config.delta_m_scaling = False
+    without = radiance(reused)
+    np.testing.assert_allclose(without, radiance(atmosphere()), rtol=1e-12)
+    assert np.max(np.abs(without - with_delta_m) / without) > 1e-3
+
+
 def test_rejects_delta_m_fraction_of_one(capfd):
     # a1_l = 2l + 1 is a pure forward peak: f = 1 leaves nothing to scatter
     # diffusely, and the atmosphere has divided the moments by 1 - f = 0.
     # The single-scatter albedo is below 1 so the scaled one is 0 rather
-    # than 0 / 0, which the engine's own input check would reject first; any
-    # f > 1 gives negative scaled extinction or albedo, which it also rejects.
+    # than 0 / 0, which the engine's own input check would reject before the
+    # source sees it.
     optics = scenes.rayleigh_optics([450.0])
     optics[0]["beta"] = np.tile(2.0 * np.arange(16) + 1.0, (len(scenes.ALT), 1))
     optics[0]["ssa"] = np.full_like(optics[0]["ssa"], 0.9)

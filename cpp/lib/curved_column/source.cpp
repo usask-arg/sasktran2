@@ -121,8 +121,8 @@ namespace sasktran2::curved_column {
                 // stored moments by 1 - f; f >= 1 leaves nothing to scatter
                 // diffusely.
                 const auto& storage = atmosphere.storage();
-                if (storage.applied_f_order > 0 && storage.f.size() > 0 &&
-                    !(storage.f.maxCoeff() < 1.0)) {
+                if (storage.applied_f_order > 0 &&
+                    !(storage.f.array() < 1.0).all()) {
                     throw std::invalid_argument(
                         "curved_column multiple scatter source requires a "
                         "delta-M fraction f < 1");
