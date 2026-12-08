@@ -268,8 +268,12 @@ namespace sasktran2::curved_column {
                         earth_radius;
                     const double cos_sza =
                         (layer.cos_sza_entrance + layer.cos_sza_exit) / 2.0;
+                    // Circular mean: at relative azimuth pi the two ends can
+                    // be +pi - eps and -pi + eps, whose plain mean is ~0.
                     const double azimuth =
-                        (layer.saz_entrance + layer.saz_exit) / 2.0;
+                        layer.saz_entrance +
+                        0.5 * std::remainder(
+                                  layer.saz_exit - layer.saz_entrance, 2 * kPi);
                     sample.mu = -(layer.entrance.cos_zenith_angle(
                                       layer.average_look_away) +
                                   layer.exit.cos_zenith_angle(

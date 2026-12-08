@@ -15,10 +15,10 @@ TAN = [10e3, 20e3, 30e3, 40e3, 50e3]
 NMOM = 16
 
 
-def geometry(cos_sza, geometry_type=sk.GeometryType.Spherical):
+def geometry(cos_sza, geometry_type=sk.GeometryType.Spherical, solar_azimuth=0.0):
     return sk.Geometry1D(
         cos_sza=cos_sza,
-        solar_azimuth=0,
+        solar_azimuth=solar_azimuth,
         earth_radius_m=RG,
         altitude_grid_m=ALT,
         interpolation_method=sk.InterpolationMethod.LinearInterpolation,
@@ -90,11 +90,13 @@ def run_engine(
     reduced_horizon=True,
     num_streams=16,
     num_threads=8,
+    solar_azimuth=0.0,
 ):
     """Scalar radiance [wavelength, ray] for optical properties written straight into the storage.
 
     source: "none" (single scatter only), "do" (discrete ordinates), "so" (successive orders)
     or "cc" (curved column; exists only once the C++ source is implemented).
+    solar_azimuth rotates the model frame; rays defined by solar angles see the same scene.
     Returns (radiance, wall seconds including engine construction).
     """
     config = sk.Config()
@@ -121,7 +123,7 @@ def run_engine(
         raise ValueError(msg)
     config.num_sza = num_sza
     config.delta_m_scaling = False
-    geo = geometry(cos_sza, geometry_type)
+    geo = geometry(cos_sza, geometry_type, solar_azimuth)
     viewing = sk.ViewingGeometry()
     for ray in rays:
         viewing.add_ray(ray)

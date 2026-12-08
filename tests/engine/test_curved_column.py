@@ -198,3 +198,34 @@ def test_rejects_non_lambertian_surface(num_threads, capfd):
         engine.calculate_radiance(atmosphere)
     captured = capfd.readouterr()
     assert "requires a Lambertian surface" in captured.out + captured.err
+
+
+@pytest.mark.parametrize(("solar_azimuth", "sza_deg"), [(0.3, 60.0), (-0.7, 85.0)])
+def test_relative_azimuth_pi_is_continuous(solar_azimuth, sza_deg):
+    # With a rotated model frame the layer azimuths at relative azimuth pi
+    # are +pi - eps and -pi + eps; their mean must not be ~0.
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]))
+    c0 = np.cos(np.radians(sza_deg))
+
+    def multiple_scatter(relaz):
+        rays = [
+            sk.TangentAltitudeSolar(20e3, relaz, 200000, c0),
+            sk.GroundViewingSolar(c0, relaz, 0.2, 200000),
+        ]
+        runs = {
+            source: scenes.run_engine(
+                optics,
+                c0,
+                rays,
+                source,
+                num_sza=5,
+                num_threads=1,
+                solar_azimuth=solar_azimuth,
+            )[0]
+            for source in ("none", "cc")
+        }
+        return runs["cc"] - runs["none"]
+
+    np.testing.assert_allclose(
+        multiple_scatter(np.pi), multiple_scatter(np.pi + 1e-7), rtol=1e-6
+    )
