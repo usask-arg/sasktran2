@@ -320,3 +320,31 @@ def test_observer_on_the_surface_looking_down():
     on_surface = multiple_scatter(0.0)
     assert np.all(np.isfinite(on_surface))
     np.testing.assert_allclose(on_surface, multiple_scatter(0.1), rtol=1e-4)
+
+
+def test_accepts_fewer_moments_than_streams():
+    # num_streams is not used by this source, so lowering the moment count
+    # (the main cost lever) must not require lowering num_streams as well.
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]), nmom=8)[0]
+
+    def radiance(num_streams):
+        config = _config()
+        config.num_singlescatter_moments = 8
+        if num_streams is not None:
+            config.num_streams = num_streams
+        geometry = scenes.geometry(0.5)
+        viewing = sk.ViewingGeometry()
+        viewing.add_ray(sk.TangentAltitudeSolar(20e3, 0.0, 200000, 0.5))
+        viewing.add_ray(sk.GroundViewingSolar(0.5, 0.0, 0.8, 200000))
+        atmosphere = sk.Atmosphere(
+            geometry, config, numwavel=1, calculate_derivatives=False
+        )
+        atmosphere.storage.total_extinction[:, 0] = optics["k"]
+        atmosphere.storage.ssa[:, 0] = optics["ssa"]
+        atmosphere.leg_coeff.a1[:, :, 0] = optics["beta"].T
+        atmosphere.surface.albedo[:] = scenes.ALBEDO
+        engine = sk.Engine(config, geometry, viewing)
+        return engine.calculate_radiance(atmosphere)["radiance"].to_numpy()
+
+    assert sk.Config().num_streams > 8
+    np.testing.assert_allclose(radiance(None), radiance(8), rtol=1e-12)
