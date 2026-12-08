@@ -152,3 +152,23 @@ def test_rejects_flux_observers(capfd):
         _radiance(_config(), flux_observer=True)
     captured = capfd.readouterr()
     assert "does not support flux observers" in captured.out + captured.err
+
+
+# 0.5 km spacing to 10 km, 1 km to 30 km, 2.5 km to 65 km.
+NONUNIFORM_ALT = np.concatenate(
+    [
+        np.arange(0.0, 10000.0, 500.0),
+        np.arange(10000.0, 30000.0, 1000.0),
+        np.arange(30000.0, 65001.0, 2500.0),
+    ]
+)
+
+
+def test_nonuniform_altitude_grid_matches_reference_solver(monkeypatch):
+    # The source table is interpolated in altitude.  Assuming uniform level
+    # spacing is wrong by 3-16 % on this grid.
+    monkeypatch.setattr(scenes, "ALT", NONUNIFORM_ALT)
+    optics = scenes.rayleigh_optics([450.0])
+    engine = _engine_limb_ms(optics, 60.0, 90.0, num_sza=9)[0]
+    reference = _reference_limb_ms(optics[0], 60.0, 90.0)
+    np.testing.assert_allclose(engine, reference, rtol=5e-3)

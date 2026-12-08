@@ -197,7 +197,7 @@ namespace sasktran2::curved_column {
             sasktran2::grids::AltitudeSZASourceLocationInterpolator locations(
                 sasktran2::grids::AltitudeGrid(
                     Eigen::VectorXd(altitudes),
-                    sasktran2::grids::gridspacing::constant,
+                    sasktran2::grids::gridspacing::variable,
                     sasktran2::grids::outofbounds::extend,
                     sasktran2::grids::interpolation::linear),
                 sasktran2::grids::Grid(
@@ -226,12 +226,13 @@ namespace sasktran2::curved_column {
 
             // 4. One sample per traced layer, with the same layer-mean
             //    quantities as DOSourceDiffuseStorage::geometry_interpolator
-            //    (do_source_diffuse_storage.cpp:119-131).
+            //    (do_source_diffuse_storage.cpp:119-131).  The levels need
+            //    not be evenly spaced.
             m_layer_samples.resize(rays.size());
             m_ground_samples.assign(rays.size(), GroundSample{});
             sasktran2::grids::AltitudeGrid altitude_grid(
                 Eigen::VectorXd(altitudes),
-                sasktran2::grids::gridspacing::constant,
+                sasktran2::grids::gridspacing::variable,
                 sasktran2::grids::outofbounds::extend,
                 sasktran2::grids::interpolation::linear);
             for (size_t i = 0; i < rays.size(); ++i) {
