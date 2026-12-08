@@ -1,6 +1,6 @@
 # Curved-Column Multiple-Scatter Source Implementation Plan
 
-Historical record of the stage 1 plan as executed. Where its code differs from the code on the branch, the branch and spec section 9 ("Found during stage 1") are authoritative.
+Historical record of the stage 1 plan as executed. Where its code differs from the code on the branch, the branch and the list of problems found while implementing stage 1 in spec section 9 are authoritative.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use usask-foundation:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
