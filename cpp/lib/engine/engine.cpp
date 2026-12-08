@@ -717,6 +717,18 @@ void Sasktran2<NSTOKES>::calculate_radiance(
     output.initialize(m_config, *m_geometry, m_internal_viewing_geometry,
                       atmosphere);
 
+    // The curved-column source has no linearization, so derivatives would
+    // silently omit multiple scattering.  Checked before the parallel
+    // wavelength loop (and before the early return of the Rust threading
+    // path) so that the error reaches the caller.
+    if (m_config.multiple_scatter_source() ==
+            sasktran2::Config::MultipleScatterSource::curved_column &&
+        output.reports_derivatives()) {
+        throw std::invalid_argument(
+            "curved_column multiple scatter source does not support "
+            "derivatives; request radiance only");
+    }
+
     // Optical depth depends only on the initialized atmosphere and geometry.
     // Calculate it before the early return used by the Rust wavelength
     // threading path so threaded and non-threaded outputs are identical.

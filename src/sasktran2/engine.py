@@ -194,6 +194,9 @@ class Engine:
             config._config, geometry._geometry, viewing_geometry._viewing_geometry
         )
         self._config = config
+        # The C++ engine copied the configuration; later changes to config
+        # do not change the sources it built.
+        self._multiple_scatter_source = config.multiple_scatter_source
         self._geometry = geometry
         self._viewing_geometry = viewing_geometry
 
@@ -229,8 +232,7 @@ class Engine:
             raise TypeError(msg)
         if (
             derivatives
-            and self._config.multiple_scatter_source
-            == sk.MultipleScatterSource.CurvedColumn
+            and self._multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
         ):
             msg = (
                 "MultipleScatterSource.CurvedColumn does not support "

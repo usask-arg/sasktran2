@@ -144,6 +144,59 @@ def test_rejects_derivatives():
         _radiance(_config(), derivatives=True)
 
 
+def _derivative_engine(multiple_scatter_source):
+    """Config, engine and a derivative-enabled atmosphere."""
+    config = _config()
+    config.multiple_scatter_source = multiple_scatter_source
+    geometry = scenes.geometry(0.5)
+    viewing = sk.ViewingGeometry()
+    viewing.add_ray(sk.GroundViewingSolar(0.5, 0.0, 0.8, 200000))
+    atmosphere = sk.Atmosphere(
+        geometry,
+        config,
+        wavelengths_nm=np.array([450.0]),
+        calculate_derivatives=True,
+    )
+    sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
+    atmosphere["rayleigh"] = sk.constituent.Rayleigh()
+    return config, sk.Engine(config, geometry, viewing), atmosphere
+
+
+def test_rejects_derivatives_after_config_changes():
+    # The engine keeps the sources it was built with, so changing the config
+    # afterwards must not let a derivative request through.
+    config, engine, atmosphere = _derivative_engine(
+        sk.MultipleScatterSource.CurvedColumn
+    )
+    config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
+    with pytest.raises(NotImplementedError, match="calculate_derivatives"):
+        engine.calculate_radiance(atmosphere)
+
+
+def test_allows_derivatives_after_config_changes_to_curved_column():
+    config, engine, atmosphere = _derivative_engine(
+        sk.MultipleScatterSource.DiscreteOrdinates
+    )
+    config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
+    result = engine.calculate_radiance(atmosphere)
+    assert any(str(name).startswith("wf_") for name in result.data_vars)
+
+
+def test_engine_rejects_derivatives_without_the_python_check(capfd):
+    # The C++ engine refuses derivatives itself, which covers callers of the
+    # Rust crate; a radiance-only request on the same atmosphere still works.
+    _, engine, atmosphere = _derivative_engine(sk.MultipleScatterSource.CurvedColumn)
+    with pytest.raises(RuntimeError):
+        engine._calculate_radiance(atmosphere, include_derivatives=True)
+    captured = capfd.readouterr()
+    # spdlog on Windows writes to the stdout handle cached at start-up,
+    # which capfd does not capture.
+    if sys.platform != "win32":
+        assert "does not support derivatives" in captured.out + captured.err
+    radiance = engine.calculate_radiance(atmosphere, derivatives=False)["radiance"]
+    assert np.all(np.isfinite(radiance))
+
+
 def test_rejects_flux_observers(capfd):
     # The source computes no flux, so a flux request would otherwise return
     # fluxes without multiple scattering.  Engine construction fails with a

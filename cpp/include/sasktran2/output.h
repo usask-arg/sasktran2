@@ -119,6 +119,12 @@ namespace sasktran2 {
          */
         int num_deriv() const { return m_nderiv; }
 
+        /** True if this container reports derivatives of the radiance or
+         * flux.  The engine uses it to reject derivative requests for a
+         * configuration that cannot provide them.  Valid after initialize().
+         */
+        virtual bool reports_derivatives() const { return m_nderiv > 0; }
+
         const Eigen::MatrixXd& los_optical_depth() const {
             return m_los_optical_depth;
         }
@@ -248,6 +254,14 @@ namespace sasktran2 {
         OutputC(Eigen::Map<Eigen::VectorXd> radiance,
                 Eigen::Map<Eigen::VectorXd> flux)
             : m_radiance(radiance), m_flux(flux){};
+
+        /** Only the derivatives the caller assigned memory for are reported,
+         * whatever the atmosphere carries. */
+        bool reports_derivatives() const override {
+            return !m_derivatives.empty() || !m_surface_derivatives.empty() ||
+                   !m_flux_derivatives.empty() ||
+                   !m_flux_surface_derivatives.empty();
+        }
 
         void set_derivative_mapping_memory(
             const std::string& name,
