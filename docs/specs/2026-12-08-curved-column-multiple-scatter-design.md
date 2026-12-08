@@ -1,6 +1,6 @@
 # Curved-Column Multiple Scattering for 1D Spherical Atmospheres — Theory and Design
 
-Date: 2026-12-08. Status: theory derived, Python reference solver verified, C++ not started.
+Date: 2026-12-08. Status: theory derived, Python reference solver verified, stage 1 C++ source implemented and measured (section 6).
 Companion plan: `docs/plans/2026-12-08-curved-column-source.md`.
 Reference code: `tools/curved_column/` (see section 10).
 
@@ -53,8 +53,8 @@ error on the same quantity (section 5.4), so the curved-column solver with about
 100 rays per level is more accurate than the default successive-orders
 configuration, not only than discrete ordinates.
 
-**What is not known yet.** No C++ exists, so every cost statement for the
-engine is an estimate from operation counts (section 6). Polarisation, BRDF
+**What is not known yet.** Stage 1 C++ exists and its cost is measured
+(section 6); the cost of the two-level iteration is still an estimate. Polarisation, BRDF
 surfaces, derivatives, refraction of the internal rays, and SZA beyond about
 85° are untested. For phase functions with many Legendre moments the dense
 solve used by the reference is too slow for production and the proposed
@@ -394,8 +394,11 @@ LU         ≈ (N³/3) · Σ_m (L − m)³     flops
 ```
 
 For Rayleigh (`L = 3`, 66 levels) that is about 6e6 + 3e6 flops per wavelength:
-a few milliseconds, independent of the number of SZA columns. For `L = 16` it
-is about 0.6e9 + 1.8e9 flops: fine as a reference, too slow for production.
+a few milliseconds, nearly independent of the number of SZA columns. For
+`L = 16` it is about 0.6e9 + 1.8e9 flops: fine as a reference, too slow for
+production. Measured (66 levels, one thread, section 6): for `L = 3` about 6 ms
+per build plus 0.3 ms per added SZA column; for `L = 16` about 300 ms per build
+plus 4.5 ms per column.
 
 **The effective `L` must be detected per wavelength.** The engine stores
 `num_singlescatter_moments` orders (16 by default) even for pure Rayleigh; use
@@ -606,7 +609,10 @@ successive orders, and its cost is nearly independent of the number of columns
 (6.2 ms at one, 8.4 ms at nine; each added column costs about 0.3 ms). With 16
 moments it costs 320 ms, about 8 times discrete ordinates at five SZA, which is
 the "reference-grade only" regime of the original estimate. The 0.2-0.5 s
-estimate for 16 moments held; the Rayleigh estimate of a few ms held.
+estimate for 16 moments held; the Rayleigh estimate of a few ms held (measured 6.2-8.4 ms for 1 to 9 columns).
+Curved column at `num_sza=1` is 5.45 % (Rayleigh) and 2.17 % (aerosol) from the
+reference on this azimuth-0 geometry, so `num_sza ≥ 5` is needed for the
+quoted accuracy.
 
 Further measurements, from reviewers' scratch builds and runs on the same
 machine (single thread, 66 levels); where they overlap with the table above
@@ -713,7 +719,7 @@ ones and should not be planned in detail before those exist.
 | Stage | Content | Gate |
 |---|---|---|
 | 0 | Theory, reference solver, gates (this document, `tools/curved_column/`) | done |
-| 1 | Scalar C++ source, dense solve, independent columns, exact-angle forcing | done (`docs/plans/2026-12-08-curved-column-source.md`). Port equals the reference to the tolerance of the plan's unit test; the engine tests (20, `tests/engine/test_curved_column.py`) pass. Measured against successive orders with 590 directions on limb rays: 0.46 % of the multiple-scatter signal for Rayleigh and 0.86 % with the 16-moment aerosol at `num_sza=5` (5.45 % and 2.17 % at `num_sza=1`); 7.3 ms and 320 ms per wavelength on one thread, against 10.0 ms and 38.4 ms for discrete ordinates at 5 SZA (section 6) |
+| 1 | Scalar C++ source, dense solve, independent columns, exact-angle forcing | done (`docs/plans/2026-12-08-curved-column-source.md`). Original gate: port equals reference to 1e-8 on the unit case (holds; measured about 1e-15); within 0.2 % of plane-parallel discrete ordinates (holds for the reference solver, section 5.1: -0.015 to +0.088 % Rayleigh, -0.067 to +0.068 % aerosol; not applicable to the engine source, which rejects plane-parallel geometry); within 0.5 % of the reference solver on limb rays (holds: at most 0.12 % Rayleigh over 3 azimuths, 0.31 % aerosol over 2 azimuths, 0.23 % on a non-uniform altitude grid, all with `num_sza=9`, enforced in `tests/engine/test_curved_column.py` at rtol 5e-3); ms per wavelength reported (section 6). Against successive orders with 590 directions on limb rays: 0.46 % of the multiple-scatter signal for Rayleigh and 0.86 % with the 16-moment aerosol at `num_sza=5` (5.45 % and 2.17 % at `num_sza=1`); 590-direction successive orders carries its own error of about 0.15-0.4 % of the multiple-scatter signal (sections 5.2, 5.4). 7.3 ms and 320 ms per wavelength on one thread, against 10.0 ms and 38.4 ms for discrete ordinates at 5 SZA |
 | 2 | Two-level iteration for many moments; delta-M | same answers as dense to 1e-5; measured iterations match section 4.6; cost target a few times discrete ordinates at 5 SZA |
 | 3 | Ladder correction in C++ | reproduces section 5.3; needs a better aerosol reference first (successive orders at ≥ 1202 directions with a direction-convergence check, or Monte Carlo) |
 | 4 | Derivatives | the dense inverse is already held, so adjoint solves are back-substitutions; design after stage 1 fixes the storage layout |
@@ -752,10 +758,10 @@ of the `num_sza` cost of successive orders. Not prototyped.
 7. **Reference quality.** Below 0.5 % nothing here is independently verified
    for aerosols.
 8. **Memory.** The per-mode matrices take about 0.5 MB per thread for Rayleigh
-   and about 50 MB per thread for 16 moments.
+   and, measured for 16 moments at 66 levels, about 76 MB peak RSS per thread; at
+   101 levels about 122 MB of LU storage per thread (section 6).
 
-
-Found during stage 1:
+Problems found and fixed (or noted) while implementing stage 1:
 
 - The plan's code interpolated the source on altitude with
   `gridspacing::constant`, which is wrong on non-uniform grids (errors of
