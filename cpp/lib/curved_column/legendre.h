@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace sasktran2::curved_column {
     /** Normalised associated Legendre functions
@@ -35,6 +36,64 @@ namespace sasktran2::curved_column {
                 std::sqrt(static_cast<double>((l - m) * (l + m)));
         }
     }
+
+    /** pbar() with the recurrence coefficients precomputed for orders below
+     *  max_legendre, for repeated evaluation. */
+    class PbarRecurrence {
+      public:
+        explicit PbarRecurrence(int max_legendre) : m_max(max_legendre) {
+            m_start.resize(max_legendre);
+            m_a.resize(max_legendre * max_legendre);
+            m_b.resize(max_legendre * max_legendre);
+            double start = 1.0;
+            for (int m = 0; m < max_legendre; ++m) {
+                if (m > 0) {
+                    start *= -std::sqrt((2.0 * m - 1.0) / (2.0 * m));
+                }
+                m_start[m] = start;
+                for (int l = m + 2; l < max_legendre; ++l) {
+                    const double d =
+                        std::sqrt(static_cast<double>((l - m) * (l + m)));
+                    m_a[m * max_legendre + l] = (2.0 * l - 1.0) / d;
+                    m_b[m * max_legendre + l] =
+                        std::sqrt(
+                            static_cast<double>((l + m - 1) * (l - m - 1))) /
+                        d;
+                }
+            }
+        }
+
+        int max_legendre() const { return m_max; }
+
+        /** out[l - m] = pbar(l, m, mu) for l = m .. num_legendre - 1;
+         *  requires num_legendre <= max_legendre(). */
+        void evaluate(int num_legendre, int m, double mu, double* out) const {
+            if (m >= num_legendre) {
+                return;
+            }
+            eigen_assert(num_legendre <= m_max);
+            const double s = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+            double pmm = m_start[m];
+            for (int k = 0; k < m; ++k) {
+                pmm *= s;
+            }
+            out[0] = pmm;
+            if (num_legendre - m > 1) {
+                out[1] = mu * std::sqrt(2.0 * m + 1.0) * pmm;
+            }
+            const double* a = m_a.data() + m * m_max;
+            const double* b = m_b.data() + m * m_max;
+            for (int l = m + 2; l < num_legendre; ++l) {
+                out[l - m] = a[l] * mu * out[l - m - 1] - b[l] * out[l - m - 2];
+            }
+        }
+
+      private:
+        int m_max;
+        std::vector<double> m_start; /**< prod_k -sqrt((2k-1)/(2k)) */
+        std::vector<double> m_a;     /**< [m * max + l] */
+        std::vector<double> m_b;
+    };
 
     /** Gauss-Legendre nodes and weights on (0, 1), nodes ascending. */
     inline void gauss_legendre_unit(int n, Eigen::VectorXd& nodes,

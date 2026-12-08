@@ -1,9 +1,11 @@
 #pragma once
 
+#include "legendre.h"
 #include "ray_set.h"
 
 #include <Eigen/Dense>
 
+#include <memory>
 #include <vector>
 
 namespace sasktran2::curved_column {
@@ -60,6 +62,14 @@ namespace sasktran2::curved_column {
          *  azimuthal modes. */
         int num_legendre() const { return m_num_legendre; }
 
+        /** Size of the system factorised for mode m: the moments psi_l^m at
+         *  levels where |ssa * beta_l| exceeds 1e-12, plus the surface for
+         *  m = 0.  The other moments add no source; solve() still returns
+         *  them, computed from the factorised ones. */
+        int num_active(int m) const {
+            return static_cast<int>(m_active.at(m).size());
+        }
+
         /** Column k has solar zenith cosine cos_sza(k) and direct-beam
          *  transmission(j, k) to level j (0 in shadow); its diffuse field goes
          *  to solutions[k].  Throws std::invalid_argument unless transmission
@@ -96,6 +106,7 @@ namespace sasktran2::curved_column {
          *  l < m_table_legendre; depends on the geometry only. */
         std::vector<RowMatrix> m_node_pbar;
         int m_table_legendre = 0;
+        std::unique_ptr<PbarRecurrence> m_recurrence;
         /** Scratch for build(): scaled node responses and projection rows of
          *  one mode, one row per slot.  Kept between builds. */
         std::vector<double> m_flat_buffer;
@@ -114,6 +125,17 @@ namespace sasktran2::curved_column {
 
         Eigen::MatrixXd m_response; /**< [slot, level] isotropic response H */
         Eigen::VectorXd m_ground_response; /**< [slot] GB */
-        std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> m_lu; /**< per m */
+
+        /** Per mode m, unknowns indexed level * (L - m) + (l - m), surface
+         *  last for m = 0.  Active unknowns are sources; inactive ones are
+         *  not, so their columns of K are zero and
+         *  u_inactive = rhs_inactive + K_inactive,active u_active. */
+        std::vector<std::vector<int>> m_active;
+        std::vector<std::vector<int>> m_inactive;
+        /** Factorisation of I - K_active,active (empty if nothing is
+         *  active). */
+        std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> m_lu;
+        /** -K_inactive,active */
+        std::vector<Eigen::MatrixXd> m_coupling;
     };
 } // namespace sasktran2::curved_column

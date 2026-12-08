@@ -42,6 +42,27 @@ TEST_CASE("curved column pbar matches the reference convention",
     REQUIRE(std::abs(b(2) - 0.2726044404004848) < 1e-13);
 }
 
+TEST_CASE("curved column precomputed pbar recurrence matches pbar",
+          "[curved_column]") {
+    const int max_legendre = 40;
+    const sasktran2::curved_column::PbarRecurrence recurrence(max_legendre);
+    REQUIRE(recurrence.max_legendre() == max_legendre);
+    for (const double mu : {-1.0, -0.73, -0.1, 0.0, 0.25, 0.999, 1.0}) {
+        for (const int num_legendre : {1, 2, 3, 17, max_legendre}) {
+            for (int m = 0; m < num_legendre; ++m) {
+                Eigen::VectorXd expected(num_legendre - m);
+                sasktran2::curved_column::pbar(num_legendre, m, mu, expected);
+                std::vector<double> actual(num_legendre - m, -99.0);
+                recurrence.evaluate(num_legendre, m, mu, actual.data());
+                for (int i = 0; i < num_legendre - m; ++i) {
+                    REQUIRE(std::abs(actual[i] - expected(i)) <=
+                            1e-13 * std::max(1.0, std::abs(expected(i))));
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("curved column Gauss-Legendre nodes on the unit interval",
           "[curved_column]") {
     Eigen::VectorXd nodes, weights;

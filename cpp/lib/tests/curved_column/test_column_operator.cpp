@@ -281,3 +281,65 @@ TEST_CASE("curved column solves several SZA columns at once",
     REQUIRE_THROWS_AS(op.solve(cos_sza, transmission.topRows(4), batch),
                       std::invalid_argument);
 }
+
+TEST_CASE("curved column factorises only moments that scatter",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    const Eigen::Map<const Eigen::VectorXd> transmission(kTransmission.data(),
+                                                         5);
+    // Rayleigh-like moments (beta_1 = 0) everywhere, forward-peaked moments
+    // in the lowest two levels only, and no scattering at the top level.
+    ColumnOptics sparse = small_optics(5);
+    sparse.legendre.row(1).setZero();
+    sparse.legendre(1, 0) = 0.6;
+    sparse.legendre(1, 1) = 0.6;
+    sparse.legendre(3, 0) = 0.3;
+    sparse.legendre(3, 1) = 0.3;
+    sparse.legendre(4, 0) = 0.1;
+    sparse.legendre(4, 1) = 0.1;
+    sparse.ssa(4) = 0.0;
+
+    ColumnOperator op(rays);
+    op.build(sparse);
+    REQUIRE(op.num_legendre() == 5);
+    // m = 0: l = 0 and l = 2 on four levels, l = 1, 3, 4 on two, surface
+    REQUIRE(op.num_active(0) == 4 + 4 + 3 * 2 + 1);
+    REQUIRE(op.num_active(1) == 4 + 3 * 2);
+    REQUIRE(op.num_active(3) == 2 * 2);
+    REQUIRE(op.num_active(4) == 2);
+    ColumnSolution pruned;
+    op.solve(0.6, transmission, pruned);
+
+    // The same atmosphere with tiny sources in place of the missing ones
+    // (every ssa * beta_l about 1e-9), which keeps every moment in the
+    // factorised system.
+    ColumnOptics dense = sparse;
+    for (int l = 0; l < 5; ++l) {
+        for (int j = 0; j < 4; ++j) {
+            if (dense.legendre(l, j) == 0.0) {
+                dense.legendre(l, j) = 1e-9;
+            }
+        }
+        if (dense.legendre(l, 4) == 0.0) {
+            dense.legendre(l, 4) = 1.0;
+        }
+    }
+    dense.ssa(4) = 1e-9;
+    ColumnOperator full(rays);
+    full.build(dense);
+    REQUIRE(full.num_active(0) == 5 * 5 + 1);
+    ColumnSolution expected;
+    full.solve(0.6, transmission, expected);
+
+    REQUIRE(pruned.psi.size() == expected.psi.size());
+    for (size_t m = 0; m < expected.psi.size(); ++m) {
+        const double scale = expected.psi[m].cwiseAbs().maxCoeff();
+        REQUIRE(scale > 0.0);
+        // every moment is returned, including those that do not scatter
+        REQUIRE((pruned.psi[m] - expected.psi[m]).cwiseAbs().maxCoeff() <=
+                1e-7 * scale);
+    }
+    REQUIRE(std::abs(pruned.ground_radiance_diffuse -
+                     expected.ground_radiance_diffuse) <=
+            1e-7 * expected.ground_radiance_diffuse);
+}
