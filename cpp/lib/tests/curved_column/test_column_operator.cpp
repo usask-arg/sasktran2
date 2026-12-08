@@ -282,6 +282,63 @@ TEST_CASE("curved column solves several SZA columns at once",
                       std::invalid_argument);
 }
 
+TEST_CASE("curved column caps the moments that multiply scatter",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, small_altitudes(), 4);
+    const Eigen::Map<const Eigen::VectorXd> transmission(kTransmission.data(),
+                                                         5);
+    ColumnOptics optics = small_optics(5);
+    optics.legendre.row(3).setConstant(0.2);
+    optics.legendre.row(4).setConstant(0.1);
+
+    ColumnOperator uncapped(rays);
+    uncapped.build(optics);
+    ColumnSolution expected;
+    uncapped.solve(0.6, transmission, expected);
+
+    // A cap at or above the moments in use changes nothing
+    ColumnOperator loose(rays);
+    loose.set_max_source_legendre(5);
+    loose.build(optics);
+    REQUIRE(loose.num_active(0) == uncapped.num_active(0));
+    ColumnSolution same;
+    loose.solve(0.6, transmission, same);
+    for (size_t m = 0; m < expected.psi.size(); ++m) {
+        REQUIRE((same.psi[m] - expected.psi[m]).cwiseAbs().maxCoeff() == 0.0);
+    }
+
+    // Orders 3 and 4 scatter only once: modes 3 and 4 have no sources and
+    // keep their first-order moments
+    ColumnOperator capped(rays);
+    capped.set_max_source_legendre(3);
+    capped.build(optics);
+    REQUIRE(capped.num_legendre() == 5);
+    REQUIRE(capped.num_active(0) == 5 * 3 + 1);
+    REQUIRE(capped.num_active(2) == 5);
+    REQUIRE(capped.num_active(3) == 0);
+    REQUIRE(capped.num_active(4) == 0);
+    ColumnSolution solution;
+    capped.solve(0.6, transmission, solution);
+    REQUIRE(solution.psi.size() == 5);
+    for (size_t m = 0; m < 5; ++m) {
+        REQUIRE(solution.psi[m].rows() == 5);
+        REQUIRE(solution.psi[m].cols() == static_cast<Eigen::Index>(5 - m));
+        REQUIRE(solution.psi[m].allFinite());
+        REQUIRE(solution.psi[m].cwiseAbs().maxCoeff() > 0.0);
+    }
+    // The isotropic moment loses only the multiple scattering through orders
+    // 3 and 4
+    const double scale = expected.psi[0].col(0).cwiseAbs().maxCoeff();
+    REQUIRE((solution.psi[0].col(0) - expected.psi[0].col(0))
+                .cwiseAbs()
+                .maxCoeff() < 0.05 * scale);
+    REQUIRE((solution.psi[0].col(0) - expected.psi[0].col(0))
+                .cwiseAbs()
+                .maxCoeff() > 0.0);
+
+    REQUIRE_THROWS_AS(capped.set_max_source_legendre(0), std::invalid_argument);
+}
+
 TEST_CASE("curved column factorises only moments that scatter",
           "[curved_column]") {
     const RaySet rays(6372000.0, small_altitudes(), 4);

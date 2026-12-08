@@ -95,7 +95,8 @@ def run_engine(
     """Scalar radiance [wavelength, ray] for optical properties written straight into the storage.
 
     source: "none" (single scatter only), "do" (discrete ordinates), "so" (successive orders)
-    or "cc" (curved column; exists only once the C++ source is implemented).
+    or "cc" (curved column).  num_streams is the stream count for "do" and the cap on the
+    orders that scatter more than once for "cc".
     solar_azimuth rotates the model frame; rays defined by solar angles see the same scene.
     Returns (radiance, wall seconds including engine construction).
     """
@@ -116,6 +117,7 @@ def run_engine(
         config.num_streams = num_streams
     elif source == "cc":
         config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
+        config.num_streams = num_streams
     elif source == "none":
         config.multiple_scatter_source = sk.MultipleScatterSource.NoSource
     else:

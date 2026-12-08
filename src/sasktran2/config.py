@@ -279,10 +279,17 @@ class Config:
 
             ``num_sza`` sets the number of columns. With the default of 1, limb
             rays are off by several percent of the multiple-scatter signal; use
-            ``num_sza`` >= 5. The cost grows about
-            as L^4 in the number L of Legendre moments in use (a 16-moment
-            aerosol costs about 40 times Rayleigh), so ``num_singlescatter_moments``
-            is the main cost lever; ``num_streams`` is not used.
+            ``num_sza`` >= 5.
+
+            ``num_streams`` caps the Legendre orders that scatter the diffuse
+            field again; higher orders still enter the first scattering and
+            the last scattering towards the observer. The cost grows about as
+            the fourth power of the number of orders that scatter again
+            (moments whose coefficient is zero at a level, for example where
+            there is no aerosol, cost nothing). Measured for a forward-peaked
+            aerosol on limb rays: ``num_streams`` = 8 is within 0.03 % of the
+            multiple-scatter signal of using all 16 or 32 moments, at a
+            quarter of the cost or less; 16 matches 32 moments.
 
             Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
             ``delta_m_scaling``, a non-Lambertian or spatially varying surface,
@@ -318,10 +325,17 @@ class Config:
 
             ``num_sza`` sets the number of columns. With the default of 1, limb
             rays are off by several percent of the multiple-scatter signal; use
-            ``num_sza`` >= 5. The cost grows about
-            as L^4 in the number L of Legendre moments in use (a 16-moment
-            aerosol costs about 40 times Rayleigh), so ``num_singlescatter_moments``
-            is the main cost lever; ``num_streams`` is not used.
+            ``num_sza`` >= 5.
+
+            ``num_streams`` caps the Legendre orders that scatter the diffuse
+            field again; higher orders still enter the first scattering and
+            the last scattering towards the observer. The cost grows about as
+            the fourth power of the number of orders that scatter again
+            (moments whose coefficient is zero at a level, for example where
+            there is no aerosol, cost nothing). Measured for a forward-peaked
+            aerosol on limb rays: ``num_streams`` = 8 is within 0.03 % of the
+            multiple-scatter signal of using all 16 or 32 moments, at a
+            quarter of the cost or less; 16 matches 32 moments.
 
             Rejected: ``num_stokes`` = 3, non-spherical geometry, ``Geometry2D``,
             ``delta_m_scaling``, a non-Lambertian or spatially varying surface,
@@ -671,6 +685,9 @@ class Config:
         The number of streams to use in the discrete ordinates method. This is the number of streams
         in full space, i.e. each hemisphere has num_streams / 2 angular discretizations.  Must
         be an even number. Default to 16.
+
+        For ``MultipleScatterSource.CurvedColumn`` it is instead the number of Legendre orders
+        that scatter the diffuse field more than once; see ``multiple_scatter_source``.
         """
         return self._config.num_streams
 

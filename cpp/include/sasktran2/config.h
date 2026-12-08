@@ -69,9 +69,10 @@ namespace sasktran2 {
          * solar-zenith-angle columns (the coupling between columns is
          * neglected).  num_do_sza sets the number of columns; with 1, limb
          * rays are off by several percent of the multiple-scatter signal, so
-         * use 5 or more.  Cost grows about as L^4 in
-         * the number L of Legendre moments in use (a 16-moment aerosol costs
-         * about 40 times Rayleigh); num_do_streams is not used.  Rejects
+         * use 5 or more.  num_do_streams caps the Legendre orders that
+         * scatter the diffuse field again (higher orders still enter the
+         * first scattering and the last scattering towards the observer);
+         * cost grows about as the fourth power of the orders that do.  Rejects
          * NSTOKES = 3, non-spherical geometry, Geometry2D, delta-M scaling, a
          * non-Lambertian or spatially varying surface, flux observers and
          * derivatives.  Ignores solar_refraction and

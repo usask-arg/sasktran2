@@ -325,6 +325,7 @@ namespace sasktran2::curved_column {
             const int num_columns = static_cast<int>(m_sza_grid->grid().size());
             for (auto& storage : m_thread_storage) {
                 storage.op = std::make_unique<ColumnOperator>(*m_rays);
+                storage.op->set_max_source_legendre(m_config->num_do_streams());
                 storage.optics.extinction.resize(num_levels);
                 storage.optics.ssa.resize(num_levels);
                 storage.transmission.resize(num_levels, num_columns);

@@ -5,6 +5,7 @@
 
 #include <Eigen/Dense>
 
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -62,10 +63,17 @@ namespace sasktran2::curved_column {
          *  azimuthal modes. */
         int num_legendre() const { return m_num_legendre; }
 
+        /** Only Legendre orders below max_source_legendre are sources in the
+         *  operator, i.e. scatter the diffuse field again.  Higher orders
+         *  still enter the first-order forcing and the returned moments, so
+         *  the last scattering towards an observer keeps them.  Applies from
+         *  the next build().  Throws std::invalid_argument unless >= 1. */
+        void set_max_source_legendre(int max_source_legendre);
+
         /** Size of the system factorised for mode m: the moments psi_l^m at
-         *  levels where |ssa * beta_l| exceeds 1e-12, plus the surface for
-         *  m = 0.  The other moments add no source; solve() still returns
-         *  them, computed from the factorised ones. */
+         *  levels where |ssa * beta_l| exceeds 1e-12 with l below the source
+         *  cap, plus the surface for m = 0.  The other moments add no source;
+         * solve() still returns them, computed from the factorised ones. */
         int num_active(int m) const {
             return static_cast<int>(m_active.at(m).size());
         }
@@ -95,6 +103,7 @@ namespace sasktran2::curved_column {
         const RaySet& m_rays;
         double m_max_step;
         double m_max_dtau;
+        int m_max_source_legendre = std::numeric_limits<int>::max();
         std::vector<char> m_is_ground_out; /**< [node] */
         /** Nodes grouped by level: slot of each node, and the first slot of
          *  each level ([N + 1]).  Per-node arrays below are by slot. */

@@ -106,9 +106,9 @@ namespace sasktran2 {
             sasktran2::validation::throw_configuration_error();
         }
 
-        // curved_column does not use num_streams: nothing it or the exact
-        // single-scatter source allocates depends on it, and delta-M scaling
-        // (which uses it) is rejected below.
+        // curved_column uses num_streams only to cap the orders that scatter
+        // more than once, so fewer stored moments than streams loses nothing;
+        // delta-M scaling (which needs them) is rejected below.
         if (m_nsinglescatter_moments < m_ndostreams &&
             m_multiple_scatter_source != MultipleScatterSource::none &&
             m_multiple_scatter_source != MultipleScatterSource::curved_column &&

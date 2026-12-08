@@ -46,6 +46,14 @@ namespace sasktran2::curved_column {
         }
     }
 
+    void ColumnOperator::set_max_source_legendre(int max_source_legendre) {
+        if (max_source_legendre < 1) {
+            throw std::invalid_argument(
+                "ColumnOperator::set_max_source_legendre requires >= 1");
+        }
+        m_max_source_legendre = max_source_legendre;
+    }
+
     void ColumnOperator::build_node_pbar(int num_legendre) {
         Eigen::VectorXd values(num_legendre);
         m_node_pbar.resize(num_legendre);
@@ -187,8 +195,9 @@ namespace sasktran2::curved_column {
             std::vector<int>& active = m_active[m];
             std::vector<int>& inactive = m_inactive[m];
             for (int i = 0; i < core; ++i) {
-                (std::abs(scale_flat(i)) > kNoSource ? active : inactive)
-                    .push_back(i);
+                const bool source = std::abs(scale_flat(i)) > kNoSource &&
+                                    m + i % lm < m_max_source_legendre;
+                (source ? active : inactive).push_back(i);
             }
             const int num_sources = static_cast<int>(active.size());
             if (m == 0) {

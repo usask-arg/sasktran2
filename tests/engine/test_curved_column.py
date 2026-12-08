@@ -323,8 +323,9 @@ def test_observer_on_the_surface_looking_down():
 
 
 def test_accepts_fewer_moments_than_streams():
-    # num_streams is not used by this source, so lowering the moment count
-    # (the main cost lever) must not require lowering num_streams as well.
+    # num_streams only caps the orders that scatter more than once, so a
+    # moment count below it changes nothing and must not require lowering
+    # num_streams as well.
     optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]), nmom=8)[0]
 
     def radiance(num_streams):
@@ -348,3 +349,25 @@ def test_accepts_fewer_moments_than_streams():
 
     assert sk.Config().num_streams > 8
     np.testing.assert_allclose(radiance(None), radiance(8), rtol=1e-12)
+
+
+def test_num_streams_caps_the_orders_that_scatter_again():
+    # Orders >= num_streams scatter only once more, towards the observer.
+    # With 16 aerosol moments a cap of 8 moves the limb multiple scatter by
+    # about 0.03 % (tools measurement); a cap of 2 by about 3 %.
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]))
+    c0 = np.cos(np.radians(60.0))
+    rays = scenes.limb_rays(60.0, 0.0)
+    single, _ = scenes.run_engine(optics, c0, rays, "none", num_threads=1)
+
+    def multiple_scatter(num_streams):
+        total, _ = scenes.run_engine(
+            optics, c0, rays, "cc", num_sza=5, num_streams=num_streams, num_threads=1
+        )
+        return total - single
+
+    full = multiple_scatter(16)
+    eight = np.max(np.abs(multiple_scatter(8) - full) / full)
+    two = np.max(np.abs(multiple_scatter(2) - full) / full)
+    assert 0.0 < eight < 1e-3
+    assert two > 1e-2
