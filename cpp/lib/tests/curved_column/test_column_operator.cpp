@@ -196,11 +196,16 @@ TEST_CASE("curved column operator can be rebuilt", "[curved_column]") {
     const Eigen::Map<const Eigen::VectorXd> transmission(kTransmission.data(),
                                                          5);
 
-    // One operator and one solution reused across builds with a different
-    // number of moments, as the engine does per thread across wavelengths.
+    // One operator and one solution reused across builds, as the engine does
+    // per thread across wavelengths.  Every input build() uses differs
+    // between the two builds (moments, extinction and so the sub-step grid,
+    // ssa, albedo), so stale state from the first build would show.
     ColumnOptics five = small_optics(5);
     five.legendre.row(3).setConstant(0.2);
     five.legendre.row(4).setConstant(0.1);
+    five.extinction *= 3.0;
+    five.ssa *= 0.9;
+    five.albedo = 0.1;
     ColumnOperator op(rays);
     ColumnSolution solution;
     op.build(five);
