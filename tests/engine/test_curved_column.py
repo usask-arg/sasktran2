@@ -172,3 +172,29 @@ def test_nonuniform_altitude_grid_matches_reference_solver(monkeypatch):
     engine = _engine_limb_ms(optics, 60.0, 90.0, num_sza=9)[0]
     reference = _reference_limb_ms(optics[0], 60.0, 90.0)
     np.testing.assert_allclose(engine, reference, rtol=5e-3)
+
+
+@pytest.mark.parametrize("num_threads", [1, 2])
+def test_rejects_non_lambertian_surface(num_threads, capfd):
+    # The surface must be checked before the wavelength-parallel loop: an
+    # exception that escapes an OpenMP parallel region terminates the
+    # process, and the Rust thread pool drops the reason.
+    config = _config()
+    config.num_threads = num_threads
+    geometry = scenes.geometry(0.5)
+    viewing = sk.ViewingGeometry()
+    viewing.add_ray(sk.GroundViewingSolar(0.5, 0.0, 0.8, 200000))
+    atmosphere = sk.Atmosphere(
+        geometry,
+        config,
+        wavelengths_nm=np.array([450.0, 500.0, 550.0, 600.0]),
+        calculate_derivatives=False,
+    )
+    sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
+    atmosphere["rayleigh"] = sk.constituent.Rayleigh()
+    atmosphere["surface"] = sk.constituent.brdf.modis.MODIS(0.3, 0.1, 0.05)
+    engine = sk.Engine(config, geometry, viewing)
+    with pytest.raises(RuntimeError):
+        engine.calculate_radiance(atmosphere)
+    captured = capfd.readouterr()
+    assert "requires a Lambertian surface" in captured.out + captured.err

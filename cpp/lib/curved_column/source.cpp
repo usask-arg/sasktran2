@@ -89,9 +89,31 @@ namespace sasktran2::curved_column {
             // (Engine.calculate_radiance) and through supports_linearization;
             // an atmosphere that merely carries derivative mappings is fine
             // for a radiance-only calculation.
+            //
+            // Every check of the atmosphere belongs here, not in calculate():
+            // calculate() runs inside the engine's wavelength-parallel loop,
+            // where an escaping exception terminates the process (OpenMP) or
+            // loses its message (Rust thread pool).  The engine has already
+            // checked that extinction and ssa have one row per level.
             void initialize_atmosphere(
                 const sasktran2::atmosphere::Atmosphere<NSTOKES>& atmosphere)
                 override {
+                const auto& surface = atmosphere.surface();
+                if (surface.max_azimuthal_order() != 1) {
+                    throw std::invalid_argument(
+                        "curved_column multiple scatter source requires a "
+                        "Lambertian surface");
+                }
+                if (surface.has_spatial_lambertian_albedo()) {
+                    throw std::invalid_argument(
+                        "curved_column multiple scatter source requires a "
+                        "horizontally uniform surface albedo");
+                }
+                if (atmosphere.storage().leg_coeff.dimension(0) < 1) {
+                    throw std::invalid_argument(
+                        "curved_column multiple scatter source requires at "
+                        "least one Legendre coefficient");
+                }
                 m_atmosphere = &atmosphere;
             }
 
@@ -303,12 +325,8 @@ namespace sasktran2::curved_column {
                 }
             }
             // Lambertian albedo = pi * BRDF (Surface::brdf,
-            // cpp/include/sasktran2/atmosphere/surface.h:432).
-            if (m_atmosphere->surface().max_azimuthal_order() != 1) {
-                throw std::invalid_argument(
-                    "curved_column multiple scatter source requires a "
-                    "Lambertian surface");
-            }
+            // cpp/include/sasktran2/atmosphere/surface.h:432); the surface
+            // type was checked in initialize_atmosphere.
             storage.optics.albedo = kPi * m_atmosphere->surface().brdf(
                                               wavelidx, 1.0, 1.0, 0.0)(0, 0);
 
