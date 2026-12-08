@@ -608,8 +608,9 @@ SZA columns, against 10.0 ms for discrete ordinates and 75.8 ms for default
 successive orders, and its cost is nearly independent of the number of columns
 (6.2 ms at one, 8.4 ms at nine; each added column costs about 0.3 ms). With 16
 moments it costs 320 ms, about 8 times discrete ordinates at five SZA, which is
-the "reference-grade only" regime of the original estimate. The 0.2-0.5 s
-estimate for 16 moments held; the Rayleigh estimate of a few ms held (measured 6.2-8.4 ms for 1 to 9 columns).
+the "reference-grade only" regime of the estimate made before stage 1. The
+0.2-0.5 s estimate for 16 moments held; the Rayleigh estimate of a few ms held
+(measured 6.2-8.4 ms for 1 to 9 columns).
 Curved column at `num_sza=1` is 5.45 % (Rayleigh) and 2.17 % (aerosol) from the
 reference on this azimuth-0 geometry, so `num_sza ≥ 5` is needed for the
 quoted accuracy.
