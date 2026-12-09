@@ -517,6 +517,71 @@ rejections are gone from `engine.py`, `orbital.py` and `engine.cpp`.
     streams, and an earlier run that included those configurations used
     about 48 GB.
 
+### 5.10 Speed
+
+The radiance path was reworked after §5.9 so that the curved column is
+clearly faster than successive orders. Derivative paths are unchanged apart
+from sharing the new solver.
+
+- **Iterative solve** (`cpp/lib/curved_column/column_iterative.cpp`). Each mode
+  solves (I − K_m) u = r without assembling K_m.
+  - K_m = P S D is applied matrix-free from per-segment angular tables.
+  - The tables are W_lo and W_hi for P, and also for R and T when
+    `num_stokes` = 3.
+  - The solver is restarted GMRES over the SZA columns: restart 40, at most
+    400 applications, relative residual 1e-10. It typically needs 4-9
+    applications per mode.
+  - The transposed solves use the same kernels, transposed.
+  - The dense LU stays available as `ColumnOperator::Solver::dense` and is
+    the reference in the C++ tests. The two solves agree to about 1e-10 of
+    the largest moment.
+- **Kernels.**
+  - The sweep and projection are fused and templated on the Stokes and column
+    counts.
+  - The table build steps the Legendre and d^l_{m,±2} recurrences of all modes
+    together and accumulates each segment contiguously over the modes. That
+    is 2.7× faster for scalar and 1.8× for vector.
+  - Per-segment orders follow the levels' highest scattering order, so pruned
+    orders also skip sweep work.
+- **Sub-step length** (`kMaxSubstep` in `source.cpp`). The limit is 10 km
+  instead of 2 km; the optical-depth limit stays at 0.2. Limb multiple
+  scatter changes by at most 0.005 % of itself (Rayleigh and Rayleigh plus
+  aerosol, relative azimuth 0 and 90). The table build is 2-4× faster.
+- **Tangent-ray stride** (`kTangentStride` in `source.cpp`,
+  `RaySet(..., tangent_stride)`). The engine keeps every second tangent ray,
+  plus the topmost.
+  - Levels that no kept ray is tangent to have no μ = 0 node. Their
+    trapezoid spans the gap between the closest ± nodes.
+  - Difference from all tangent rays, as % of the limb multiple scatter:
+
+    | Stride | Rayleigh | Rayleigh + aerosol |
+    |---|---|---|
+    | 2 | 0.08-0.09 | 0.09-0.13 |
+    | 3 | 0.21-0.22 | 0.20-0.22 |
+    | 4 | 0.40-0.42 | 0.26-0.31 |
+
+    For comparison, the curved column with all rays is self-converged to
+    under 0.01 %, SO-590 is off by about 0.4 % and SO-1202 by about 0.15 %.
+    Stride 2 makes each application about a third cheaper.
+- **Engine cost** after these changes. Same scene as §5.9, radiance only, one
+  thread, ms per wavelength. The machine was loaded, and the two runs
+  disagree by up to 2× for DO and the scalar curved column.
+
+  | Source | Stokes | Streams | `num_sza` | ms |
+  |---|---|---|---|---|
+  | SO | 1 | 16 | 5 | 182-186 |
+  | DO | 1 | 16 | 5 | 105-205 |
+  | CC | 1 | 16 | 5 | 37-62 |
+  | CC | 1 | 8 | 5 | 23-36 |
+  | SO | 3 | 16 | 5 | 581-582 |
+  | DO | 3 | 16 | 5 | 952-1003 |
+  | CC | 3 | 16 | 5 | 112-116 |
+  | CC | 3 | 8 | 5 | 63-64 |
+
+  So the curved column is 3-5× faster than successive orders for scalar and
+  5× for vector. Before this work, under similar load, the scalar curved
+  column took 124 ms against 288 ms for successive orders.
+
 ## 6. Risks and open points
 
 1. **Sign of U.** Section 4.3; settled by gates P2 and P4, not by derivation.

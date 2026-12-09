@@ -9,7 +9,7 @@
 
 namespace sasktran2::curved_column {
     RaySet::RaySet(double radius_ground, const Eigen::VectorXd& altitudes,
-                   int num_core)
+                   int num_core, int tangent_stride)
         : m_radius_ground(radius_ground), m_altitudes(altitudes) {
         const int n = static_cast<int>(altitudes.size());
         if (n < 2) {
@@ -18,6 +18,9 @@ namespace sasktran2::curved_column {
         if (num_core < 1) {
             throw std::invalid_argument(
                 "RaySet needs at least one core ray (num_core >= 1)");
+        }
+        if (tangent_stride < 1) {
+            throw std::invalid_argument("RaySet needs tangent_stride >= 1");
         }
         if (altitudes(0) != 0.0) {
             throw std::invalid_argument("RaySet requires altitudes(0) == 0");
@@ -59,6 +62,9 @@ namespace sasktran2::curved_column {
 
         // Tangent rays: tangent point exactly on level i.
         for (int i = 0; i < n; ++i) {
+            if (i % tangent_stride != 0 && i != n - 1) {
+                continue;
+            }
             const double p2 = m_radii(i) * m_radii(i);
             auto t_of = [&](int j) {
                 return std::sqrt(std::max(m_radii(j) * m_radii(j) - p2, 0.0));

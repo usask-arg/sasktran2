@@ -24,6 +24,17 @@
 namespace sasktran2::curved_column {
     namespace {
         constexpr int kNumCore = 16;
+        /** Longest sub-step along a segment [m].  Sub-steps also stay below
+         *  ColumnOperator's optical-depth limit (0.2).  10 km instead of the
+         *  operator's 2 km default changes limb multiple scatter by less
+         *  than 0.01 % of itself and cuts the table build by 2 to 4 times;
+         *  the source along long near-tangent segments is smooth. */
+        constexpr double kMaxSubstep = 10000.0;
+        /** Every second tangent ray: about a third less work per kernel
+         *  application for about 0.1 % of the limb multiple scatter (against
+         *  under 0.01 % with all of them, and 0.4 % for successive orders
+         *  with 590 directions). */
+        constexpr int kTangentStride = 2;
         constexpr double kPi = 3.14159265358979323846;
         /** Below this spread of cos(SZA) over the rays one column is used. */
         constexpr double kMinCosSzaSpread = 1e-10;
@@ -313,7 +324,8 @@ namespace sasktran2::curved_column {
             // 1. Ray set.  RaySet wants altitudes above the surface.
             m_rays = std::make_unique<RaySet>(
                 earth_radius + altitudes(0),
-                (altitudes.array() - altitudes(0)).matrix(), kNumCore);
+                (altitudes.array() - altitudes(0)).matrix(), kNumCore,
+                kTangentStride);
 
             // 2. SZA grid, as DOSource::generate_sza_grid
             //    (cpp/lib/sktran_disco/source_term/do_source.cpp:61-92),
@@ -442,7 +454,8 @@ namespace sasktran2::curved_column {
             // 5. Per-thread storage.
             const int num_columns = static_cast<int>(m_sza_grid->grid().size());
             for (auto& storage : m_thread_storage) {
-                storage.op = std::make_unique<ColumnOperator>(*m_rays, NSTOKES);
+                storage.op = std::make_unique<ColumnOperator>(*m_rays, NSTOKES,
+                                                              kMaxSubstep);
                 storage.op->set_max_source_legendre(m_config->num_do_streams());
                 storage.optics.extinction.resize(num_levels);
                 storage.optics.ssa.resize(num_levels);

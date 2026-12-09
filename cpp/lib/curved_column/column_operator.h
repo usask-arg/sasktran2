@@ -5,6 +5,8 @@
 
 #include <Eigen/Dense>
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -68,11 +70,15 @@ namespace sasktran2::curved_column {
 
     /** Curved-column operator of one wavelength.
      *
-     *  build() sweeps the rays, assembles (I - K) for every azimuthal mode and
-     *  factorises it.  solve() forms the first-order forcing of each SZA
-     *  column (exact scattering angle, column solar transmission) and
-     *  back-substitutes all columns together.  Nothing in build() depends on
-     *  the sun.
+     *  build() splits the ray segments into sub-steps and, with the default
+     *  iterative solver, sums each segment's sub-step weights times the
+     *  angular functions into per-mode tables (the dense solver instead
+     *  assembles (I - K) for every azimuthal mode and factorises it).
+     *  solve() forms the first-order forcing of each SZA column (exact
+     *  scattering angle, column solar transmission) and solves every mode
+     *  for all columns together: GMRES with K applied matrix-free (one table
+     *  sweep per application), or back-substitution.  Nothing in build()
+     *  depends on the sun.
      *
      *  Port of _substeps, node_response, CurvedColumnSolver.__init__,
      *  first_order and solve_forcing in tools/curved_column/curved_column.py.
@@ -212,6 +218,26 @@ namespace sasktran2::curved_column {
             return m_seg_trans;
         }
 
+        /** How (I - K_m) u = r is solved.  iterative (the default) applies
+         *  K_m matrix-free with per-segment angular tables and solves with
+         *  GMRES to the relative residual tolerance(); dense assembles K_m
+         *  and factorises it (exact, much slower with many moments; kept as
+         *  a reference).  Applies from the next build(). */
+        enum class Solver { iterative, dense };
+        void set_solver(Solver solver) { m_solver = solver; }
+        Solver solver() const { return m_solver; }
+
+        /** Relative residual at which the iterative solves stop, per mode
+         *  and column (default 1e-10).  Throws std::invalid_argument unless
+         *  positive. */
+        void set_tolerance(double tolerance);
+        double tolerance() const { return m_tolerance; }
+
+        /** Operator applications of the iterative solves so far (summed
+         *  over modes; one per GMRES step and column block), for
+         *  diagnostics. */
+        long num_applications() const { return m_applications.load(); }
+
       private:
         /** Which moments a sweep integrates: orders m .. m + num_orders - 1
          *  of mode m, `components` Stokes components each, or (isotropic) one
@@ -226,14 +252,70 @@ namespace sasktran2::curved_column {
         void build_substeps(const ColumnOptics& optics);
         void build_node_functions(int num_legendre);
 
-        /** -(w / 2) Pi^T projection of node radiances, rad[slot,
+        /** (w / 2) Pi^T projection of node radiances, rad[slot,
          *  s * cols + k], onto the moments of mode m, plus the surface row
-         *  for m = 0: rhs[core (+ 1), cols]. */
+         *  for m = 0: rhs[core (+ 1), cols].  With num_orders >= 0 only the
+         *  orders m .. m + num_orders - 1, rows (level * num_orders + li) *
+         *  S + s (surface last). */
         void project(int m, const RowMatrix& radiance, int num_columns,
-                     Eigen::MatrixXd& rhs) const;
+                     Eigen::MatrixXd& rhs, int num_orders = -1) const;
         /** Transpose of project(). */
         void project_transpose(int m, const Eigen::MatrixXd& moments,
-                               int num_columns, RowMatrix& radiance) const;
+                               int num_columns, RowMatrix& radiance,
+                               int num_orders = -1) const;
+
+        // Iterative solver (column_iterative.cpp).  Mode m's source space
+        // holds the orders below the cap, rows (level * ns + li) * S + s
+        // with ns = num_source_orders(m), and for m = 0 the surface last.
+
+        /** Per-segment angular tables, the isotropic tables, the masked
+         *  scattering coefficients and the surface response. */
+        void build_tables(bool per_mode);
+        /** sigma = D x for the source space x (surface row ignored), and
+         *  x_bar = D^T sigma_bar (surface row left for the caller). */
+        void apply_source(int m, const Eigen::MatrixXd& x,
+                          RowMatrix& sigma) const;
+        void apply_source_transpose(int m, const RowMatrix& sigma_bar,
+                                    Eigen::MatrixXd& x_bar) const;
+        /** P_m S_m: the node radiance from sources sigma[(level * ns + li)
+         *  * S + s, k] of mode m and the surface radiance boundary(k) (I,
+         *  may be empty) at the surface nodes, swept with the tables and
+         *  projected onto num_orders orders per level (and for m = 0 the
+         *  surface) as it is reached. */
+        void sweep_project(int m, const RowMatrix& sigma,
+                           const Eigen::RowVectorXd& boundary, int num_orders,
+                           RowMatrix& out) const;
+        /** Transpose of sweep_project(): sets sigma_bar and (if not null)
+         *  boundary_bar from the cotangent y of out. */
+        void sweep_project_transpose(int m, const RowMatrix& y, int num_orders,
+                                     RowMatrix& sigma_bar,
+                                     Eigen::RowVectorXd* boundary_bar) const;
+        /** The moments (and m = 0 surface row) of the first-order radiance:
+         *  project() of add_forcing_radiance() plus the reflected direct
+         *  beam, one node at a time.  forcing as add_forcing_radiance(),
+         *  row-major. */
+        void first_order_moments(int m, const Eigen::MatrixXd& coefficients,
+                                 const RowMatrix& forcing,
+                                 const Eigen::RowVectorXd& direct,
+                                 Eigen::MatrixXd& rhs) const;
+        /** out[slot, p] = sum_level H[slot, level] sources(level, p): the
+         *  path integrals of isotropic sources. */
+        Eigen::MatrixXd isotropic_sweep(const Eigen::MatrixXd& sources) const;
+        /** sources_bar = H^T out_bar. */
+        Eigen::MatrixXd
+        isotropic_sweep_transpose(const Eigen::MatrixXd& out_bar) const;
+        /** out = P_m S_m D x (out with num_orders orders per level, -1 for
+         *  all) for x in the source space, and its transpose. */
+        void apply_kernel(int m, const Eigen::MatrixXd& x, int num_orders,
+                          Eigen::MatrixXd& out) const;
+        void apply_kernel_transpose(int m, const Eigen::MatrixXd& y,
+                                    int num_orders, Eigen::MatrixXd& out) const;
+        Eigen::MatrixXd iterative_inverse(int m,
+                                          const Eigen::MatrixXd& rhs) const;
+        Eigen::MatrixXd
+        iterative_inverse_transpose(int m, const Eigen::MatrixXd& rhs) const;
+        /** Rows of the source space of mode m. */
+        int source_rows(int m) const;
         /** u = (I - K_m)^{-1} rhs, and its transpose. */
         Eigen::MatrixXd apply_inverse(int m, const Eigen::MatrixXd& rhs) const;
         Eigen::MatrixXd
@@ -346,8 +428,26 @@ namespace sasktran2::curved_column {
         std::vector<double> m_sub_dc;
         Eigen::VectorXd m_extinction; /**< as built */
 
-        RowMatrix m_response; /**< [slot, level] isotropic response H */
         Eigen::VectorXd m_ground_response; /**< [slot] GB */
+
+        Solver m_solver = Solver::iterative;
+        double m_tolerance = 1e-10;
+        mutable std::atomic<long> m_applications{0};
+        /** Per mode, [segment][kind][li] with ns = m_table_orders[m] orders
+         *  and kinds (P lo, P hi) or, with num_stokes = 3, (P lo, P hi, R lo,
+         *  R hi, T lo, T hi): sum over the segment's sub-steps of the
+         *  lower/upper level weight times the angular function at the
+         *  sub-step. */
+        std::vector<std::vector<double>> m_tables;
+        std::vector<int> m_table_orders;
+        /** Per segment and mode, orders of the table actually used: those
+         *  with a source at either bounding level. */
+        std::vector<std::vector<int>> m_segment_orders;
+        std::vector<double> m_iso_lo; /**< [segment] sum of lower weights */
+        std::vector<double> m_iso_hi;
+        /** [level * L + l] masked ssa * (a1, b1 (column 0), b1 (column 1),
+         *  a2, a3): entries of D, zero where build() would prune. */
+        std::vector<std::array<double, 5>> m_source_coefficients;
 
         /** Per mode m, unknowns indexed
          *  (level * (L - m) + (l - m)) * S_m + s, surface last for m = 0.

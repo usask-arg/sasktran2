@@ -25,8 +25,10 @@ namespace sasktran2::curved_column {
      */
     class RaySet {
       public:
+        /** tangent_stride k keeps the tangent rays i with i % k == 0 and
+         *  the topmost one; k = 1 keeps all of them. */
         RaySet(double radius_ground, const Eigen::VectorXd& altitudes,
-               int num_core);
+               int num_core, int tangent_stride = 1);
 
         int num_levels() const { return static_cast<int>(m_radii.size()); }
         int num_nodes() const { return static_cast<int>(m_node_level.size()); }

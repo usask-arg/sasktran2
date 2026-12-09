@@ -65,18 +65,36 @@ namespace sasktran2::curved_column {
 
         int max_legendre() const { return m_max; }
 
+        /** pbar(m, m, mu) = start(m) sin^m; pbar(m + 1, m) = mu sqrt(2m + 1)
+         *  pbar(m, m); pbar(l, m) = a(m, l) mu pbar(l - 1, m) - b(m, l)
+         *  pbar(l - 2, m) for l >= m + 2. */
+        double start(int m) const { return m_start[m]; }
+        double a(int m, int l) const { return m_a[m * m_max + l]; }
+        double b(int m, int l) const { return m_b[m * m_max + l]; }
+
         /** out[l - m] = pbar(l, m, mu) for l = m .. num_legendre - 1;
          *  requires num_legendre <= max_legendre(). */
         void evaluate(int num_legendre, int m, double mu, double* out) const {
             if (m >= num_legendre) {
                 return;
             }
-            eigen_assert(num_legendre <= m_max);
             const double s = std::sqrt(std::max(0.0, 1.0 - mu * mu));
-            double pmm = m_start[m];
+            double power = 1.0;
             for (int k = 0; k < m; ++k) {
-                pmm *= s;
+                power *= s;
             }
+            evaluate_sectoral(num_legendre, m, mu, power, out);
+        }
+
+        /** evaluate() with s_power = (1 - mu^2)^(m / 2) given, for callers
+         *  that loop over m at one mu. */
+        void evaluate_sectoral(int num_legendre, int m, double mu,
+                               double s_power, double* out) const {
+            if (m >= num_legendre) {
+                return;
+            }
+            eigen_assert(num_legendre <= m_max);
+            const double pmm = m_start[m] * s_power;
             out[0] = pmm;
             if (num_legendre - m > 1) {
                 out[1] = mu * std::sqrt(2.0 * m + 1.0) * pmm;
@@ -153,6 +171,15 @@ namespace sasktran2::curved_column {
 
         int max_legendre() const { return m_max; }
 
+        const PbarRecurrence& pbar() const { return m_pbar; }
+        /** d^l_{m,n} for n = +2 (k = 0) and -2 (k = 1): at l0 = max(m, 2)
+         *  start(k, m) sqrt(1 - mu)^|m - n| sqrt(1 + mu)^|m + n|, then
+         *  d^l = (a mu - b) d^{l-1} - c d^{l-2}. */
+        double start(int k, int m) const { return m_start[k][m]; }
+        double a(int k, int m, int l) const { return m_a[k][m * m_max + l]; }
+        double b(int k, int m, int l) const { return m_b[k][m * m_max + l]; }
+        double c(int k, int m, int l) const { return m_c[k][m * m_max + l]; }
+
         /** Requires num_legendre <= max_legendre(); p, r and t must hold
          *  num_legendre - m values each. */
         void evaluate(int num_legendre, int m, double mu, double* p, double* r,
@@ -160,8 +187,28 @@ namespace sasktran2::curved_column {
             if (m >= num_legendre) {
                 return;
             }
+            const double s = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+            const double s_minus = std::sqrt(std::max(0.0, 1.0 - mu));
+            const double s_plus = std::sqrt(std::max(0.0, 1.0 + mu));
+            evaluate_powers(
+                num_legendre, m, mu, ipow(s, m), ipow(s_minus, std::abs(m - 2)),
+                ipow(s_plus, std::abs(m + 2)), ipow(s_minus, std::abs(m + 2)),
+                ipow(s_plus, std::abs(m - 2)), p, r, t);
+        }
+
+        /** evaluate() with the powers given: s_power = sin^m, and for
+         *  d^l_{m,2} minus_a = sqrt(1 - mu)^|m - 2|, plus_a = sqrt(1 +
+         *  mu)^|m + 2|, for d^l_{m,-2} minus_b = sqrt(1 - mu)^|m + 2|,
+         *  plus_b = sqrt(1 + mu)^|m - 2|. */
+        void evaluate_powers(int num_legendre, int m, double mu, double s_power,
+                             double minus_a, double plus_a, double minus_b,
+                             double plus_b, double* p, double* r,
+                             double* t) const {
+            if (m >= num_legendre) {
+                return;
+            }
             eigen_assert(num_legendre <= m_max);
-            m_pbar.evaluate(num_legendre, m, mu, p);
+            m_pbar.evaluate_sectoral(num_legendre, m, mu, s_power, p);
             const int l0 = std::max(m, 2);
             for (int l = m; l < std::min(l0, num_legendre); ++l) {
                 r[l - m] = 0.0;
@@ -170,15 +217,9 @@ namespace sasktran2::curved_column {
             if (l0 >= num_legendre) {
                 return;
             }
-            const double s_minus = std::sqrt(std::max(0.0, 1.0 - mu));
-            const double s_plus = std::sqrt(std::max(0.0, 1.0 + mu));
             double previous[2] = {0.0, 0.0};
-            double current[2];
-            for (int k = 0; k < 2; ++k) {
-                const int n = k == 0 ? 2 : -2;
-                current[k] = m_start[k][m] * ipow(s_minus, std::abs(m - n)) *
-                             ipow(s_plus, std::abs(m + n));
-            }
+            double current[2] = {m_start[0][m] * minus_a * plus_a,
+                                 m_start[1][m] * minus_b * plus_b};
             for (int l = l0;; ++l) {
                 r[l - m] = -0.5 * (current[0] + current[1]);
                 t[l - m] = -0.5 * (current[0] - current[1]);

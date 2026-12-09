@@ -1,5 +1,6 @@
 // Gate D1 (operator): the tangent of ColumnOperator::solve against central
-// finite differences, and the adjoint identity <J t, c> = <t, J^T c>.
+// finite differences, and the adjoint identity <J t, c> = <t, J^T c>, for
+// both solvers; and the iterative solve against the dense one.
 
 #include "../../curved_column/column_operator.h"
 #include "../../curved_column/ray_set.h"
@@ -66,11 +67,17 @@ namespace {
         return s;
     }
 
+    using Solver = ColumnOperator::Solver;
+
     std::vector<ColumnSolution> solve(const RaySet& rays, const ColumnOptics& o,
                                       const Setup& s, int num_stokes, int cap,
+                                      Solver solver,
                                       ColumnOperator* keep = nullptr) {
         ColumnOperator local(rays, num_stokes);
         ColumnOperator& op = keep != nullptr ? *keep : local;
+        op.set_solver(solver);
+        // tight enough that the adjoint identity holds to 1e-12
+        op.set_tolerance(1e-14);
         op.set_max_source_legendre(cap);
         op.set_min_legendre(static_cast<int>(o.legendre.rows()));
         op.build(o);
@@ -185,13 +192,14 @@ namespace {
         return total;
     }
 
-    void check(int num_stokes, int cap, Part part) {
+    void check(int num_stokes, int cap, Part part, Solver solver) {
         const RaySet rays(6372000.0, altitudes(), 4);
         const ColumnOptics base = optics(num_stokes);
         const Setup s = setup();
         std::mt19937 rng(17 + static_cast<int>(part) + 10 * num_stokes + cap);
         ColumnOperator op(rays, num_stokes);
-        const auto solutions = solve(rays, base, s, num_stokes, cap, &op);
+        const auto solutions =
+            solve(rays, base, s, num_stokes, cap, solver, &op);
         Eigen::MatrixXd d_transmission;
         const ColumnOptics d = direction(base, part, rng, d_transmission, s);
         std::vector<ColumnSolution> tangent;
@@ -204,9 +212,10 @@ namespace {
         Setup minus = s;
         plus.transmission += h * d_transmission;
         minus.transmission -= h * d_transmission;
-        const auto up = solve(rays, axpy(base, h, d), plus, num_stokes, cap);
+        const auto up =
+            solve(rays, axpy(base, h, d), plus, num_stokes, cap, solver);
         const auto down =
-            solve(rays, axpy(base, -h, d), minus, num_stokes, cap);
+            solve(rays, axpy(base, -h, d), minus, num_stokes, cap, solver);
         for (size_t k = 0; k < solutions.size(); ++k) {
             for (size_t m = 0; m < solutions[k].psi.size(); ++m) {
                 const Eigen::MatrixXd fd =
@@ -258,7 +267,9 @@ TEST_CASE("curved column operator tangent matches finite differences",
         for (int cap : {1000, 2}) {
             for (Part part : {Part::extinction, Part::ssa, Part::moments,
                               Part::albedo, Part::transmission, Part::all}) {
-                check(num_stokes, cap, part);
+                for (Solver solver : {Solver::iterative, Solver::dense}) {
+                    check(num_stokes, cap, part, solver);
+                }
             }
         }
     }
@@ -270,7 +281,8 @@ TEST_CASE("curved column operator tangent is zero along a zero direction",
     const ColumnOptics base = optics(3);
     const Setup s = setup();
     ColumnOperator op(rays, 3);
-    const auto solutions = solve(rays, base, s, 3, 1000, &op);
+    const auto solutions =
+        solve(rays, base, s, 3, 1000, Solver::iterative, &op);
     ColumnOptics d;
     d.extinction.setZero(5);
     d.ssa.setZero(5);
@@ -282,5 +294,50 @@ TEST_CASE("curved column operator tangent is zero along a zero direction",
             REQUIRE(psi.isZero(0.0));
         }
         REQUIRE(column.ground_radiance_diffuse == 0.0);
+    }
+}
+
+TEST_CASE("curved column iterative solve matches the dense solve",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, altitudes(), 4);
+    const Setup s = setup();
+    for (int num_stokes : {1, 3}) {
+        for (int cap : {1000, 3, 2}) {
+            // thin, and thick enough that every order scatters many times
+            for (double scale : {1.0, 300.0}) {
+                ColumnOptics o = optics(num_stokes);
+                o.extinction *= scale;
+                std::vector<ColumnSolution> result[2];
+                for (int which = 0; which < 2; ++which) {
+                    ColumnOperator op(rays, num_stokes);
+                    op.set_solver(which == 0
+                                      ? ColumnOperator::Solver::dense
+                                      : ColumnOperator::Solver::iterative);
+                    op.set_max_source_legendre(cap);
+                    op.build(o);
+                    op.solve(s.cos_sza, s.transmission, result[which]);
+                }
+                double largest = 0.0;
+                double difference = 0.0;
+                for (size_t k = 0; k < result[0].size(); ++k) {
+                    for (size_t m = 0; m < result[0][k].psi.size(); ++m) {
+                        largest = std::max(
+                            largest, result[0][k].psi[m].cwiseAbs().maxCoeff());
+                        difference = std::max(difference, (result[0][k].psi[m] -
+                                                           result[1][k].psi[m])
+                                                              .cwiseAbs()
+                                                              .maxCoeff());
+                    }
+                    const double ground = result[0][k].ground_radiance_diffuse;
+                    REQUIRE(std::abs(result[1][k].ground_radiance_diffuse -
+                                     ground) <= 1e-8 * std::abs(ground));
+                }
+                INFO("stokes " << num_stokes << " cap " << cap << " scale "
+                               << scale << " difference " << difference
+                               << " largest " << largest);
+                // default tolerance 1e-10 on the residual of each mode
+                REQUIRE(difference <= 1e-8 * largest);
+            }
+        }
     }
 }

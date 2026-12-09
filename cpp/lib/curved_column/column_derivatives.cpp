@@ -21,8 +21,8 @@
 // The tangent of u along the optics is (I - K_m)^{-1} applied to the tangent
 // of the right-hand side with u held fixed; the adjoint applies the
 // transposed solve to the cotangent of u and pulls the result back through
-// the same pieces.  The sweeps are matrix-free; the factorisation of build()
-// is reused.
+// the same pieces.  The sweeps are matrix-free; the solves use the operator's
+// solver (GMRES on K or its transpose, or the dense factorisation).
 
 #include "column_operator.h"
 
@@ -515,8 +515,8 @@ namespace sasktran2::curved_column {
             forcing_sources(m_ssa, d_optics.legendre, d_optics.b1,
                             transmission) +
             forcing_sources(m_ssa, m_legendre, m_b1, d_transmission);
-        const Eigen::MatrixXd forcing = m_response * sources;
-        Eigen::MatrixXd d_forcing = m_response * d_sources;
+        const Eigen::MatrixXd forcing = isotropic_sweep(sources);
+        Eigen::MatrixXd d_forcing = isotropic_sweep(d_sources);
         {
             RowMatrix d_response_sources;
             SweepTerms isotropic;
@@ -665,7 +665,7 @@ namespace sasktran2::curved_column {
         }
         const Eigen::MatrixXd sources =
             forcing_sources(m_ssa, m_legendre, m_b1, transmission);
-        const Eigen::MatrixXd forcing = m_response * sources;
+        const Eigen::MatrixXd forcing = isotropic_sweep(sources);
         Eigen::MatrixXd forcing_bar =
             Eigen::MatrixXd::Zero(forcing.rows(), forcing.cols());
 
@@ -746,7 +746,7 @@ namespace sasktran2::curved_column {
 
         // F = H Y
         const Eigen::MatrixXd sources_bar =
-            m_response.transpose() * forcing_bar;
+            isotropic_sweep_transpose(forcing_bar);
         {
             SweepTerms isotropic;
             isotropic.isotropic = true;

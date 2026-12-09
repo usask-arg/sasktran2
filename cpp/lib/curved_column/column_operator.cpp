@@ -88,6 +88,14 @@ namespace sasktran2::curved_column {
         m_max_source_legendre = max_source_legendre;
     }
 
+    void ColumnOperator::set_tolerance(double tolerance) {
+        if (!(tolerance > 0.0)) {
+            throw std::invalid_argument(
+                "ColumnOperator::set_tolerance requires a positive tolerance");
+        }
+        m_tolerance = tolerance;
+    }
+
     void ColumnOperator::build_node_functions(int num_legendre) {
         const bool vector = m_num_stokes == 3;
         Eigen::VectorXd values(num_legendre);
@@ -194,7 +202,6 @@ namespace sasktran2::curved_column {
 
     void ColumnOperator::build(const ColumnOptics& optics) {
         const int n = m_rays.num_levels();
-        const int num_nodes = m_rays.num_nodes();
         const bool vector = m_num_stokes == 3;
         if (optics.extinction.size() != n) {
             throw std::invalid_argument("ColumnOperator::build requires "
@@ -257,8 +264,7 @@ namespace sasktran2::curved_column {
             build_node_functions(num_legendre);
         }
 
-        m_response.setZero(num_nodes, n);
-        m_ground_response.setZero(num_nodes);
+        build_tables(m_solver == Solver::iterative);
         m_active.assign(num_legendre, {});
         m_inactive.assign(num_legendre, {});
         m_lu.assign(num_legendre, {});
@@ -327,7 +333,8 @@ namespace sasktran2::curved_column {
                 active.push_back(core);
             }
             const int num_active = static_cast<int>(active.size());
-            if (num_active == 0) { // no source: solve() returns u = rhs
+            if (num_active == 0 || // no source: solve() returns u = rhs
+                m_solver == Solver::iterative) {
                 continue;
             }
             // Active sources are level-major: those on level j are
@@ -455,8 +462,6 @@ namespace sasktran2::curved_column {
                 Eigen::RowVectorXd::Zero(vector ? num_sources : 0);
             Eigen::RowVectorXd path_t =
                 Eigen::RowVectorXd::Zero(vector ? num_sources : 0);
-            Eigen::RowVectorXd isotropic =
-                Eigen::RowVectorXd::Zero(m == 0 ? n : 0);
             double ground = 0.0;
 
             // Stores the node's scaled (I, Q, U) response: the source
@@ -485,8 +490,6 @@ namespace sasktran2::curved_column {
                     if (components == 2) {
                         flat(row + 1, num_sources) = 0.0;
                     }
-                    m_response.row(slot) = isotropic;
-                    m_ground_response(slot) = ground;
                     const int c = m_slot_ground_in[slot];
                     if (c >= 0) { // surface diffuse radiance row
                         kernel.row(core).head(num_sources) -=
@@ -509,7 +512,6 @@ namespace sasktran2::curved_column {
                     path_p.setZero();
                     path_r.setZero();
                     path_t.setZero();
-                    isotropic.setZero();
                     ground = m_is_ground_out[a] ? 1.0 : 0.0;
                     deposit(a);
                 }
@@ -518,13 +520,6 @@ namespace sasktran2::curved_column {
                 path_r *= trans;
                 path_t *= trans;
                 ground *= trans;
-                if (m == 0) {
-                    isotropic *= trans;
-                    for (int q = m_seg_ptr[s]; q < m_seg_ptr[s + 1]; ++q) {
-                        isotropic(j0) += m_sub_lo[q];
-                        isotropic(j0 + 1) += m_sub_hi[q];
-                    }
-                }
                 const int max_li =
                     std::max(level_max_li[j0], level_max_li[j0 + 1]);
                 if (max_li >= 0) {
@@ -582,9 +577,10 @@ namespace sasktran2::curved_column {
     }
 
     void ColumnOperator::project(int m, const RowMatrix& radiance,
-                                 int num_columns, Eigen::MatrixXd& rhs) const {
+                                 int num_columns, Eigen::MatrixXd& rhs,
+                                 int num_orders) const {
         const int n = m_rays.num_levels();
-        const int lm = m_num_legendre - m;
+        const int lm = num_orders >= 0 ? num_orders : m_num_legendre - m;
         const int components = num_components(m);
         const int per_level = lm * components;
         const int core = n * per_level;
@@ -641,10 +637,10 @@ namespace sasktran2::curved_column {
 
     void ColumnOperator::project_transpose(int m,
                                            const Eigen::MatrixXd& moments,
-                                           int num_columns,
-                                           RowMatrix& radiance) const {
+                                           int num_columns, RowMatrix& radiance,
+                                           int num_orders) const {
         const int n = m_rays.num_levels();
-        const int lm = m_num_legendre - m;
+        const int lm = num_orders >= 0 ? num_orders : m_num_legendre - m;
         const int components = num_components(m);
         const int per_level = lm * components;
         const int core = n * per_level;
@@ -694,6 +690,9 @@ namespace sasktran2::curved_column {
 
     Eigen::MatrixXd
     ColumnOperator::apply_inverse(int m, const Eigen::MatrixXd& rhs) const {
+        if (m_solver == Solver::iterative) {
+            return iterative_inverse(m, rhs);
+        }
         const std::vector<int>& active = m_active[m];
         const std::vector<int>& inactive = m_inactive[m];
         if (active.empty()) {
@@ -722,6 +721,9 @@ namespace sasktran2::curved_column {
     Eigen::MatrixXd
     ColumnOperator::apply_inverse_transpose(int m,
                                             const Eigen::MatrixXd& rhs) const {
+        if (m_solver == Solver::iterative) {
+            return iterative_inverse_transpose(m, rhs);
+        }
         // (I - K)^T with K = [[K_aa, 0], [K_ia, 0]]: lambda_i = rhs_i and
         // (I - K_aa)^T lambda_a = rhs_a + K_ia^T lambda_i.
         const std::vector<int>& active = m_active[m];
@@ -885,28 +887,22 @@ namespace sasktran2::curved_column {
         }
 
         // path integrals of the singly scattered source per order and column
-        const Eigen::MatrixXd forcing =
-            m_response * forcing_sources(m_ssa, m_legendre, m_b1, transmission);
+        const Eigen::MatrixXd forcing = isotropic_sweep(
+            forcing_sources(m_ssa, m_legendre, m_b1, transmission));
 
-        RowMatrix radiance;
+        const RowMatrix forcing_rows = forcing;
+        const Eigen::RowVectorXd direct_row = direct.transpose();
         Eigen::MatrixXd rhs;
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
             const int components = num_components(m);
             const int per_level = lm * components;
             const int core = n * per_level;
+            // moments at every level, and the surface flux, of the
             // first-order radiance at every node: exact scattering angle,
             // Pi_l(mu_node) B_l Pi_l(-mu0) e_I
-            radiance.setZero(m_rays.num_nodes(), components * num_columns);
-            add_forcing_radiance(m, forcing_coefficients(m, cos_sza), forcing,
-                                 radiance);
-            if (m == 0) {
-                for (int k = 0; k < num_columns; ++k) {
-                    radiance.col(k) += m_ground_response * direct(k);
-                }
-            }
-            // its moments at every level, and the surface flux
-            project(m, radiance, num_columns, rhs);
+            first_order_moments(m, forcing_coefficients(m, cos_sza),
+                                forcing_rows, direct_row, rhs);
             const Eigen::MatrixXd u = apply_inverse(m, rhs);
             for (int k = 0; k < num_columns; ++k) {
                 solutions[k].psi[m] =

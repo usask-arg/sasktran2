@@ -109,6 +109,34 @@ TEST_CASE("curved column ray set matches the reference layout",
     }
 }
 
+TEST_CASE("curved column ray set keeps every k-th tangent ray",
+          "[curved_column]") {
+    const RaySet full(6372000.0, small_altitudes(), 4);
+    const RaySet thin(6372000.0, small_altitudes(), 4, 2);
+
+    // tangent rays 0, 2 and 4 (the topmost is always kept): 9 + 5 + 1
+    // tangent nodes and 8 + 4 segments; the core rays are unchanged
+    REQUIRE(thin.num_nodes() == 15 + 2 * 5 * 4);
+    REQUIRE(thin.num_segments() == 12 + 32);
+    for (int level = 0; level < 5; ++level) {
+        double w = 0.0;
+        double w_full = 0.0;
+        bool horizontal = false;
+        for (int node : thin.nodes_on_level()[level]) {
+            w += thin.node_weight()[node];
+            horizontal = horizontal || thin.node_mu()[node] == 0.0;
+        }
+        for (int node : full.nodes_on_level()[level]) {
+            w_full += full.node_weight()[node];
+        }
+        // only the levels a kept ray is tangent to have a mu = 0 node
+        REQUIRE(horizontal == (level % 2 == 0));
+        REQUIRE(std::abs(w - w_full) < 1e-2);
+    }
+    REQUIRE_THROWS_AS(RaySet(6372000.0, small_altitudes(), 4, 0),
+                      std::invalid_argument);
+}
+
 TEST_CASE("curved column segments join adjacent levels in sweep order",
           "[curved_column]") {
     const RaySet rays(6372000.0, small_altitudes(), 4);
