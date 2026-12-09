@@ -1,6 +1,6 @@
 # Curved-Column Multiple Scattering for 1D Spherical Atmospheres — Theory and Design
 
-Date: 2026-12-08. Status: theory derived, Python reference solver verified, stage 1 C++ source implemented and measured (section 6), then sped up by pruning and capping the moments that scatter (section 6.1). Delta-M supported (section 6.2).
+Date: 2026-12-08. Status: theory derived, Python reference solver verified, stage 1 C++ source implemented and measured (section 6), then sped up by pruning and capping the moments that scatter (section 6.1). Delta-M supported (section 6.2). Polarisation (`num_stokes` = 3) supported (section 6.3).
 Companion plan: `docs/plans/2026-12-08-curved-column-source.md`.
 Next: delta-M, polarisation and derivatives are designed in
 `docs/specs/2026-12-08-curved-column-polarisation-derivatives-design.md`.
@@ -838,6 +838,49 @@ Gate M3 (`docs/specs/2026-12-08-curved-column-polarisation-derivatives-design.md
 - not met for g = 0.85 at N = 16, azimuth 90;
 - at N = 16 with g = 0.7, delta-M equals the cap.
 
+### 6.3 Polarisation
+
+With `num_stokes` = 3 the operator carries (I, Q) per order for m = 0 and
+(I, Q, U) for m ≥ 1, coupled only through `ω B_l`
+(`docs/specs/2026-12-08-curved-column-polarisation-derivatives-design.md` §4,
+which also has the plane-parallel results). The conventions are discrete
+ordinates'. The line of sight puts U on `−sin(m φ)`.
+
+Measured with `gate_polarisation.py`:
+
+- limb rays, SZA 60, 4 wavelengths 450-750 nm, 16 moments, 5 SZA columns, one
+  thread;
+- the error is the largest difference of the multiple-scatter I, Q and U from
+  successive orders with 590 directions and `num_stokes` = 3, in percent of the
+  multiple-scatter I;
+- times include engine construction.
+
+| Scene | relative azimuth | I | Q | U | ms / wavelength, scalar | ms / wavelength, vector |
+|---|---|---|---|---|---|---|
+| Rayleigh | 0 | 0.64 | 0.65 | 0.09 | 3.9 | 12.2 |
+| Rayleigh | 90 | 0.40 | 0.23 | 0.57 | 4.3 | 14.6 |
+| + HG g = 0.7 (a1 only) | 0 | 0.80 | 0.51 | 0.07 | 139 | 460 |
+| + HG g = 0.7 (a1 only) | 90 | 0.58 | 0.23 | 0.51 | 140 | 474 |
+| + Mie H2SO4 (all four coefficients) | 0 | 0.94 | 0.74 | 0.09 | 116 | 1804 |
+| + Mie H2SO4 (all four coefficients) | 90 | 0.86 | 0.40 | 0.52 | 120 | 1820 |
+
+- Gate P3 (Q and U within 1 %) is met: at most 0.74 %. I is at the scalar
+  level (0.46 % Rayleigh and 0.86 % aerosol in stage 1, section 8). The
+  successive-orders reference carries 0.15-0.4 % error of its own on scalar
+  multiple scatter (section 5.4).
+- **Cost depends on which Greek coefficients are non-zero.** Pruning (section
+  6.1) drops a Q or U moment where its column of `ω B_l` is zero. Rayleigh has
+  a2 and b1 only up to l = 2, and the HG aerosol none at all, so their vector
+  systems are little larger than the scalar ones: 3.1-3.4× the time. The Mie
+  aerosol has all four coefficients at every order and level where it exists,
+  so the systems are 3× the size (2× for m = 0): 15× the time.
+- Peak memory for the Mie scene on one thread (66 levels, 16 moments, 5
+  columns): the run adds about 100 MB scalar and 540 MB vector, most of it LU
+  storage.
+- Not optimised. The obvious lever is a separate, lower cap on the orders
+  whose Q and U scatter again, as `num_streams` caps them for I (section 6.1),
+  but it is not measured.
+
 ---
 
 ## 7. Engine integration design
@@ -922,7 +965,7 @@ ones and should not be planned in detail before those exist.
 | 2 | Two-level iteration for many moments; delta-M | superseded for now by pruning and the `num_streams` cap (section 6.1): within 0.03 % of no cap at a cap of 8, 16-moment aerosol 38-41 ms per wavelength against 38.7 ms for discrete ordinates at 5 SZA. The iteration remains the option if a cap of 8-16 proves too coarse (thick cloud, strongly peaked phase functions); delta-M was not needed. Delta-M has since been implemented anyway, for consistency with the other sources (section 6.2). With many moments it is cheaper than the cap, but less accurate at the same N |
 | 3 | Ladder correction in C++ | reproduces section 5.3; needs a better aerosol reference first (successive orders at ≥ 1202 directions with a direction-convergence check, or Monte Carlo) |
 | 4 | Derivatives | the dense inverse is already held, so adjoint solves are back-substitutions; design after stage 1 fixes the storage layout |
-| 5 | Polarisation and BRDF | needs a trustworthy polarised reference; the ray's meridian plane is invariant along a straight ray (it contains the planet centre), so no Stokes rotation is needed *along* a ray |
+| 5 | Polarisation and BRDF | polarisation done (section 6.3; `docs/plans/2026-12-08-curved-column-polarisation.md`): within 0.15 % of discrete ordinates for Q and U in the plane-parallel limit, within 0.74 % of successive orders on the limb. BRDF not started. The ray's meridian plane is invariant along a straight ray (it contains the planet centre), so no Stokes rotation is needed *along* a ray |
 | 6 | Twilight | beyond about 85° fall back to coupled successive orders, or use curved columns as its starting guess |
 
 Cheap side experiment, independent of the stages: a switch that makes
@@ -964,7 +1007,19 @@ of the `num_sza` cost of successive orders. Not prototyped.
    101 levels about 122 MB of LU storage per thread (section 6). At 201 levels
    and 16 moments the peak is 340 MB per thread with aerosol on 20 levels and
    about 790 MB with aerosol at every level, most of it LU storage (section
-   6.1); the cap is what keeps this bounded for more moments.
+   6.1); the cap is what keeps this bounded for more moments. With
+   polarisation and an aerosol that has all four Greek coefficients it is about
+   5× the scalar memory (section 6.3).
+9. **Plane-parallel residual grows with optical depth.** Against
+   plane-parallel discrete ordinates at a planet radius of 1e9 m, the scalar
+   multiple-scatter I is off by 0.11-0.25 % for the HG aerosol and 0.32 % for a
+   Mie aerosol, both with aerosol optical depth 0.085, mostly in a 1.5 km
+   scale-height boundary layer. Scaling the Mie extinction up gives 1.3 % at
+   optical depth 0.26 and 6.3 % at 2.2 (ground-viewing rays, 450 nm). Discrete ordinates is converged in streams there, and the curved
+   column in `num_sza`. Not yet explained; the 1 km levels under a 1.5 km
+   scale-height boundary layer (source linear in altitude) are the first
+   suspect, but neither the cause nor which model is closer to the truth has
+   been checked.
 
 Problems found and fixed (or noted) while implementing stage 1:
 
@@ -1003,6 +1058,7 @@ repository root, for example `pixi run python tools/curved_column/gate_oracle.py
 | `gate_rates.py` | section 4.6 |
 | `gate_cap.py` | section 6.1, the `num_streams` cap (engine) |
 | `gate_delta_m.py` | section 6.2, delta-M and the cap against successive orders (engine) |
+| `gate_polarisation.py` | section 6.3, `num_stokes` = 3 against successive orders, and the vector cost (engine) |
 | `benchmark_engine.py` | sections 6 and 6.1, engine timing and accuracy |
 | `make_cpp_reference.py` | numbers for the C++ unit tests |
 

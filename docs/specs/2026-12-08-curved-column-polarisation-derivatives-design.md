@@ -1,6 +1,6 @@
 # Curved-Column Delta-M, Polarisation and Derivatives — Design
 
-Date: 2026-12-08. Status: design agreed. Steps 0 (rebase) and 1 (scalar delta-M) are implemented; gate M3 is not met as written (§3.3). Steps 2 and 3 are not started.
+Date: 2026-12-08. Status: design agreed. Steps 0 (rebase), 1 (scalar delta-M) and 2 (polarisation) are implemented. Gate M3 is not met as written (§3.3). P2's I gate is not met as written for the Mie scene: the scalar residual (§4.4). P1, P3 and P4 are met. Step 3 is not started.
 Builds on: `docs/specs/2026-12-08-curved-column-multiple-scatter-design.md`
 (the "main spec"; its sections are cited as "main §n").
 
@@ -253,6 +253,73 @@ The Python reference solver stays scalar: a second implementation of the same
 derivation would not be independent; discrete ordinates and successive orders
 are.
 
+**Results (step 2).** C++ tests are in `cpp/lib/tests/curved_column/`, engine
+tests in `tests/engine/test_curved_column.py` unless named otherwise.
+
+- **Conventions:** `test_legendre.cpp` checks that P equals `pbar` (1e-14), that
+  R and T match `WignerDCalculator` (1e-12), and that `Π B Π` equals
+  `lp_triple_product` with discrete ordinates' negated b1 (1e-12). The Rayleigh
+  mode sum gives `I = ¾ (1 + cos²Θ) / 4π` and a degree of polarisation
+  `sin²Θ / (1 + cos²Θ)` (1e-12).
+- **P1:** met. With only a1 non-zero the vector operator's I equals the scalar
+  operator's to 1e-12, and Q = U = 0 exactly (`test_column_operator.cpp`).
+  Negating b1 negates Q and U and leaves I unchanged.
+- **Sign of U** (§4.3): the line of sight puts U on `−sin(m φ)`. The modes'
+  azimuth is `saz − π`, so `φ = π − saz` runs the other way; I and Q cannot
+  tell the difference, but U can. With `+sin(m φ)`, U had the wrong sign off
+  the principal plane (errors of 7.6-84 % of I at 45° and 90°); with `−sin(m φ)`
+  it matches discrete ordinates to 1.5e-3 of I.
+- **P2:** met for Q and U; the I gate is not met as written. With
+  `test_vector_matches_discrete_ordinates_in_the_plane_parallel_limit`, 450 nm,
+  cos_sza 0.6 and ground-viewing rays, the largest difference from discrete
+  ordinates, as a fraction of the multiple-scatter I, is:
+
+  | Scene | I | Q | U | polarisation correction to I |
+  |---|---|---|---|---|
+  | Rayleigh, albedo 0 | 1.3e-3 | 5.8e-4 | 4.1e-4 | 3.4e-4 |
+  | Rayleigh, albedo 0.3 | 1.1e-3 | 3.5e-4 | 1.4e-4 | 9e-5 |
+  | + HG aerosol (g = 0.7, a1 only) | 3.0e-3 | 9.6e-4 | 1.5e-3 | 8.7e-4 |
+  | + Mie H2SO4 aerosol (all four coefficients) | 3.6e-3 | 6.6e-4 | 2.8e-4 | 6.1e-4 |
+  | + HG g = 0.85, 64 moments, delta-M of order 16 | 1.7e-3 | 9.8e-4 | 1.4e-3 | 8.4e-4 |
+
+  - Both aerosols have optical depth 0.085 at 450 nm. The Mie aerosol is
+    lognormal, median radius 80 nm and width 1.6.
+  - The last column is the curved column's change in I from `num_stokes` = 1 to
+    3, minus discrete ordinates' change. Polarisation changes the
+    multiple-scatter I by 5-21 % in these scenes.
+  - The 0.2 % of the original gate holds for Q and U. For I it holds in the
+    Rayleigh and delta-M scenes, but not in the two 16-moment aerosol scenes.
+    The plan's 3e-3 holds except for the Mie scene. There the scalar residual
+    alone is 3.2e-3, so the test allows 4e-3 for it.
+  - **The scalar residual grows with the aerosol optical depth.** In the Mie
+    scene it is 0.32 % at an optical depth of 0.085, 1.3 % at 0.26 and 6.3 % at
+    2.2. Discrete ordinates is converged there (16 and 32 streams agree to
+    2e-5), and so is `num_sza` (5 and 9 agree). With `num_stokes` = 3 the
+    curved-column I residual changes by at most 0.07 % of I. This is a
+    scalar-source limitation, not a polarisation one; it is followed up
+    separately.
+  - **Gate M2, vector:** met (the delta-M row).
+    `test_delta_m_uses_the_scaled_truncated_phase_function` with
+    `num_stokes` = 3 pins the convention: a2 and a3 are truncated like a1, and
+    b1 is only divided by `1 − f`. The curved column matches the hand-scaled
+    optics to 1e-8. Discrete ordinates matches to 1.5e-7 of I, against 3e-9
+    for scalar: its own precision.
+- **P3:** met. Q and U are within 0.74 % of the multiple-scatter I of
+  successive orders (590 directions) on limb rays for Rayleigh, Rayleigh + HG
+  and Rayleigh + Mie at azimuth 0 and 90 (`tools/curved_column/gate_polarisation.py`,
+  table in main §6.3). I is at 0.40-0.94 %, as for the scalar source.
+- **P4:** met. `tests/engine/test_stokes_basis.py::test_stokes_basis_rotated_scene`
+  passes with the curved column for all three Stokes bases.
+- **Risk 2 (sign of b1):** with production optics (us76 Rayleigh, Mie), the
+  curved column agrees with discrete ordinates (P2) and successive orders (P3)
+  on the sign of Q and U. So the three multiple-scatter sources agree with
+  each other; their agreement with the single-scatter source was not checked
+  separately.
+- **Cost (§4.5):** 3.1-3.4× the scalar time where only Rayleigh polarises
+  (pruning drops the zero Q and U moments of the HG aerosol), 15× with the Mie
+  aerosol: 1.8 s per wavelength on one thread at 66 levels and 16 moments,
+  about 540 MB. Main §6.3.
+
 ### 4.5 Cost
 
 The LU per mode grows up to 27× and its memory up to 9× (fewer with pruning).
@@ -384,6 +451,7 @@ later speed-up.
 ## 6. Risks and open points
 
 1. **Sign of U.** Section 4.3; settled by gates P2 and P4, not by derivation.
+   Settled: U on `−sin(m φ)` (§4.4 results).
 2. **Sign of b1.** Production Rayleigh stores `b1_2 = +√6 (1 − δ)/(2 + δ)`;
    the discrete-ordinates test harness stores the negative
    (`cpp/lib/tests/sktran_disco/test_util.cpp:89-90`), and no existing test
