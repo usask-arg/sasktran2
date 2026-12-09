@@ -29,7 +29,6 @@ def _config(num_stokes=1, delta_m_scaling=False):
 def _radiance(
     config,
     geometry_type=sk.GeometryType.Spherical,
-    derivatives=False,
     flux_observer=False,
 ):
     geometry = scenes.geometry(0.5, geometry_type)
@@ -41,7 +40,7 @@ def _radiance(
     if flux_observer:
         viewing.add_flux_observer(sk.FluxObserverSolar(0.5, 10000.0))
     atmosphere = sk.Atmosphere(
-        geometry, config, numwavel=1, calculate_derivatives=derivatives
+        geometry, config, numwavel=1, calculate_derivatives=False
     )
     optics = scenes.rayleigh_optics([450.0])[0]
     atmosphere.storage.total_extinction[:, 0] = optics["k"]
@@ -139,64 +138,6 @@ def test_result_is_independent_of_thread_count():
     one = _engine_limb_ms(optics, 60.0, 90.0, num_sza=5, num_threads=1)
     many = _engine_limb_ms(optics, 60.0, 90.0, num_sza=5, num_threads=3)
     np.testing.assert_allclose(one, many, rtol=1e-12)
-
-
-def test_rejects_derivatives():
-    with pytest.raises(NotImplementedError, match="calculate_derivatives"):
-        _radiance(_config(), derivatives=True)
-
-
-def _derivative_engine(multiple_scatter_source):
-    """Config, engine and a derivative-enabled atmosphere."""
-    config = _config()
-    config.multiple_scatter_source = multiple_scatter_source
-    geometry = scenes.geometry(0.5)
-    viewing = sk.ViewingGeometry()
-    viewing.add_ray(sk.GroundViewingSolar(0.5, 0.0, 0.8, 200000))
-    atmosphere = sk.Atmosphere(
-        geometry,
-        config,
-        wavelengths_nm=np.array([450.0]),
-        calculate_derivatives=True,
-    )
-    sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
-    atmosphere["rayleigh"] = sk.constituent.Rayleigh()
-    return config, sk.Engine(config, geometry, viewing), atmosphere
-
-
-def test_rejects_derivatives_after_config_changes():
-    # The engine keeps the sources it was built with, so changing the config
-    # afterwards must not let a derivative request through.
-    config, engine, atmosphere = _derivative_engine(
-        sk.MultipleScatterSource.CurvedColumn
-    )
-    config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
-    with pytest.raises(NotImplementedError, match="calculate_derivatives"):
-        engine.calculate_radiance(atmosphere)
-
-
-def test_allows_derivatives_after_config_changes_to_curved_column():
-    config, engine, atmosphere = _derivative_engine(
-        sk.MultipleScatterSource.DiscreteOrdinates
-    )
-    config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
-    result = engine.calculate_radiance(atmosphere)
-    assert any(str(name).startswith("wf_") for name in result.data_vars)
-
-
-def test_engine_rejects_derivatives_without_the_python_check(capfd):
-    # The C++ engine refuses derivatives itself, which covers callers of the
-    # Rust crate; a radiance-only request on the same atmosphere still works.
-    _, engine, atmosphere = _derivative_engine(sk.MultipleScatterSource.CurvedColumn)
-    with pytest.raises(RuntimeError):
-        engine._calculate_radiance(atmosphere, include_derivatives=True)
-    captured = capfd.readouterr()
-    # spdlog on Windows writes to the stdout handle cached at start-up,
-    # which capfd does not capture.
-    if sys.platform != "win32":
-        assert "does not support derivatives" in captured.out + captured.err
-    radiance = engine.calculate_radiance(atmosphere, derivatives=False)["radiance"]
-    assert np.all(np.isfinite(radiance))
 
 
 def test_rejects_flux_observers(capfd):
@@ -466,10 +407,13 @@ def test_delta_m_uses_the_scaled_truncated_phase_function(source, num_stokes):
     # own precision: a convention error would show at the percent level, and
     # the curved column agrees to 1e-8.
     atol = 1e-6 if (source, num_stokes) == ("do", 3) else 1e-12
+    # Discrete ordinates' scalar agreement depends on the platform: 3e-9 where
+    # this was written, 1.2e-8 on another Linux build.
+    rtol = 3e-8 if source == "do" else 1e-8
     np.testing.assert_allclose(
         actual,
         multiple_scatter(_delta_m_scaled(optics, order), False),
-        rtol=1e-8,
+        rtol=rtol,
         atol=atol * np.abs(intensity(actual)).max(),
     )
     # f = 0.7**8 = 0.058 in the aerosol, so delta-M visibly changes the

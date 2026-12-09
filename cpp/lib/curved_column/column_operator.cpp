@@ -72,10 +72,12 @@ namespace sasktran2::curved_column {
         for (int s = 0; s < rays.num_segments(); ++s) {
             if (rays.seg_from()[s] != previous) {
                 visit(rays.seg_from()[s]);
+                m_ray_start.push_back(s);
             }
             visit(rays.seg_to()[s]);
             previous = rays.seg_to()[s];
         }
+        m_ray_start.push_back(rays.num_segments());
     }
 
     void ColumnOperator::set_max_source_legendre(int max_source_legendre) {
@@ -130,9 +132,13 @@ namespace sasktran2::curved_column {
         const int num_segments = m_rays.num_segments();
         m_seg_ptr.assign(1, 0);
         m_seg_trans.resize(num_segments);
+        m_seg_dt.resize(num_segments);
         m_sub_mu.clear();
         m_sub_lo.clear();
         m_sub_hi.clear();
+        m_sub_frac.clear();
+        m_sub_c.clear();
+        m_sub_dc.clear();
         std::vector<double> dtau;
         for (int s = 0; s < num_segments; ++s) {
             const int j0 = m_rays.seg_layer()[s];
@@ -166,14 +172,21 @@ namespace sasktran2::curved_column {
                 m_sub_mu.push_back(t / std::sqrt(p2 + t * t));
                 m_sub_lo.push_back(1.0 - f);
                 m_sub_hi.push_back(f);
+                m_sub_frac.push_back(f);
             }
+            m_sub_c.resize(m_sub_mu.size());
+            m_sub_dc.resize(m_sub_mu.size());
             double tau_after = 0.0;
             for (int q = n - 1; q >= 0; --q) {
-                const double c = std::exp(-tau_after) * (-std::expm1(-dtau[q]));
+                const double after = std::exp(-tau_after);
+                const double c = after * (-std::expm1(-dtau[q]));
                 m_sub_lo[start + q] *= c;
                 m_sub_hi[start + q] *= c;
+                m_sub_c[start + q] = c;
+                m_sub_dc[start + q] = after * std::exp(-dtau[q]);
                 tau_after += dtau[q];
             }
+            m_seg_dt[s] = dt;
             m_seg_trans[s] = std::exp(-total);
             m_seg_ptr.push_back(static_cast<int>(m_sub_mu.size()));
         }
@@ -225,7 +238,11 @@ namespace sasktran2::curved_column {
                 num_legendre = l + 1;
             }
         }
+        num_legendre = std::max(
+            num_legendre,
+            std::min(m_min_legendre, static_cast<int>(optics.legendre.rows())));
         m_num_legendre = num_legendre;
+        m_extinction = optics.extinction;
         m_albedo = optics.albedo;
         m_ssa = optics.ssa;
         m_legendre = optics.legendre.topRows(num_legendre);
@@ -564,6 +581,283 @@ namespace sasktran2::curved_column {
         m_built = true;
     }
 
+    void ColumnOperator::project(int m, const RowMatrix& radiance,
+                                 int num_columns, Eigen::MatrixXd& rhs) const {
+        const int n = m_rays.num_levels();
+        const int lm = m_num_legendre - m;
+        const int components = num_components(m);
+        const int per_level = lm * components;
+        const int core = n * per_level;
+        rhs.resize(core + (m == 0 ? 1 : 0), num_columns);
+        const RowMatrix weighted = m_slot_half_weight.asDiagonal() * radiance;
+        const auto node_pbar = m_node_pbar[m].leftCols(lm);
+        Eigen::MatrixXd moment(lm, num_columns);
+        for (int level = 0; level < n; ++level) {
+            const int start = m_level_ptr[level];
+            const int count = m_level_ptr[level + 1] - start;
+            const auto w = weighted.middleRows(start, count);
+            const auto p = node_pbar.middleRows(start, count);
+            moment.noalias() = p.transpose() * w.leftCols(num_columns);
+            for (int li = 0; li < lm; ++li) {
+                rhs.row(level * per_level + li * components) = moment.row(li);
+            }
+            if (components == 1) {
+                continue;
+            }
+            // psi_Q = 1/2 sum w (R Q - T U), psi_U = 1/2 sum w (-T Q + R U)
+            const auto r = m_node_r[m].leftCols(lm).middleRows(start, count);
+            const auto t = m_node_t[m].leftCols(lm).middleRows(start, count);
+            const auto wq = w.middleCols(num_columns, num_columns);
+            moment.noalias() = r.transpose() * wq;
+            if (components == 3) {
+                const auto wu = w.middleCols(2 * num_columns, num_columns);
+                moment.noalias() -= t.transpose() * wu;
+            }
+            for (int li = 0; li < lm; ++li) {
+                rhs.row(level * per_level + li * components + 1) =
+                    moment.row(li);
+            }
+            if (components == 3) {
+                const auto wu = w.middleCols(2 * num_columns, num_columns);
+                moment.noalias() = r.transpose() * wu;
+                moment.noalias() -= t.transpose() * wq;
+                for (int li = 0; li < lm; ++li) {
+                    rhs.row(level * per_level + li * components + 2) =
+                        moment.row(li);
+                }
+            }
+        }
+        if (m == 0) {
+            // surface radiance from the diffuse illumination (I only)
+            rhs.row(core).setZero();
+            for (int c = 0; c < m_rays.num_core(); ++c) {
+                rhs.row(core) +=
+                    (2.0 * m_albedo * m_rays.core_weight()(c) *
+                     m_rays.core_mu()(c)) *
+                    radiance.row(m_ground_in_slot[c]).head(num_columns);
+            }
+        }
+    }
+
+    void ColumnOperator::project_transpose(int m,
+                                           const Eigen::MatrixXd& moments,
+                                           int num_columns,
+                                           RowMatrix& radiance) const {
+        const int n = m_rays.num_levels();
+        const int lm = m_num_legendre - m;
+        const int components = num_components(m);
+        const int per_level = lm * components;
+        const int core = n * per_level;
+        radiance.setZero(m_rays.num_nodes(), components * num_columns);
+        const auto node_pbar = m_node_pbar[m].leftCols(lm);
+        std::vector<Eigen::MatrixXd> moment(components,
+                                            Eigen::MatrixXd(lm, num_columns));
+        for (int level = 0; level < n; ++level) {
+            const int start = m_level_ptr[level];
+            const int count = m_level_ptr[level + 1] - start;
+            for (int li = 0; li < lm; ++li) {
+                for (int s = 0; s < components; ++s) {
+                    moment[s].row(li) =
+                        moments.row(level * per_level + li * components + s);
+                }
+            }
+            auto out = radiance.middleRows(start, count);
+            const auto p = node_pbar.middleRows(start, count);
+            out.leftCols(num_columns).noalias() = p * moment[0];
+            if (components > 1) {
+                const auto r =
+                    m_node_r[m].leftCols(lm).middleRows(start, count);
+                const auto t =
+                    m_node_t[m].leftCols(lm).middleRows(start, count);
+                out.middleCols(num_columns, num_columns).noalias() =
+                    r * moment[1];
+                if (components == 3) {
+                    out.middleCols(num_columns, num_columns).noalias() -=
+                        t * moment[2];
+                    out.middleCols(2 * num_columns, num_columns).noalias() =
+                        r * moment[2];
+                    out.middleCols(2 * num_columns, num_columns).noalias() -=
+                        t * moment[1];
+                }
+            }
+            out = m_slot_half_weight.segment(start, count).asDiagonal() * out;
+        }
+        if (m == 0) {
+            for (int c = 0; c < m_rays.num_core(); ++c) {
+                radiance.row(m_ground_in_slot[c]).head(num_columns) +=
+                    (2.0 * m_albedo * m_rays.core_weight()(c) *
+                     m_rays.core_mu()(c)) *
+                    moments.row(core);
+            }
+        }
+    }
+
+    Eigen::MatrixXd
+    ColumnOperator::apply_inverse(int m, const Eigen::MatrixXd& rhs) const {
+        const std::vector<int>& active = m_active[m];
+        const std::vector<int>& inactive = m_inactive[m];
+        if (active.empty()) {
+            return rhs;
+        }
+        if (inactive.empty()) {
+            return m_lu[m].solve(rhs);
+        }
+        Eigen::MatrixXd u = rhs;
+        Eigen::MatrixXd rhs_active(active.size(), rhs.cols());
+        for (size_t k = 0; k < active.size(); ++k) {
+            rhs_active.row(k) = rhs.row(active[k]);
+        }
+        const Eigen::MatrixXd u_active = m_lu[m].solve(rhs_active);
+        for (size_t k = 0; k < active.size(); ++k) {
+            u.row(active[k]) = u_active.row(k);
+        }
+        // u_inactive = rhs_inactive + K_inactive,active u_active
+        const Eigen::MatrixXd coupled = m_coupling[m] * u_active;
+        for (size_t k = 0; k < inactive.size(); ++k) {
+            u.row(inactive[k]) -= coupled.row(k);
+        }
+        return u;
+    }
+
+    Eigen::MatrixXd
+    ColumnOperator::apply_inverse_transpose(int m,
+                                            const Eigen::MatrixXd& rhs) const {
+        // (I - K)^T with K = [[K_aa, 0], [K_ia, 0]]: lambda_i = rhs_i and
+        // (I - K_aa)^T lambda_a = rhs_a + K_ia^T lambda_i.
+        const std::vector<int>& active = m_active[m];
+        const std::vector<int>& inactive = m_inactive[m];
+        if (active.empty()) {
+            return rhs;
+        }
+        if (inactive.empty()) {
+            return m_lu[m].transpose().solve(rhs);
+        }
+        Eigen::MatrixXd lambda = rhs;
+        Eigen::MatrixXd rhs_inactive(inactive.size(), rhs.cols());
+        for (size_t k = 0; k < inactive.size(); ++k) {
+            rhs_inactive.row(k) = rhs.row(inactive[k]);
+        }
+        Eigen::MatrixXd rhs_active(active.size(), rhs.cols());
+        for (size_t k = 0; k < active.size(); ++k) {
+            rhs_active.row(k) = rhs.row(active[k]);
+        }
+        rhs_active.noalias() -= m_coupling[m].transpose() * rhs_inactive;
+        const Eigen::MatrixXd lambda_active =
+            m_lu[m].transpose().solve(rhs_active);
+        for (size_t k = 0; k < active.size(); ++k) {
+            lambda.row(active[k]) = lambda_active.row(k);
+        }
+        return lambda;
+    }
+
+    Eigen::MatrixXd ColumnOperator::forcing_coefficients(
+        int m, const Eigen::Ref<const Eigen::VectorXd>& cos_sza) const {
+        const int lm = m_num_legendre - m;
+        const double norm = (m == 0 ? 1.0 : 2.0) / (4.0 * kPi);
+        Eigen::MatrixXd coefficients(cos_sza.size(), lm);
+        Eigen::VectorXd ps(m_num_legendre);
+        for (Eigen::Index k = 0; k < cos_sza.size(); ++k) {
+            // Pi_l(mu_node) B_l Pi_l(-mu0) e_I: pbar(l, m, -mu0) =
+            // (-1)^(l + m) pbar(l, m, mu0)
+            pbar(m_num_legendre, m, cos_sza(k), ps.head(lm));
+            for (int li = 0; li < lm; ++li) {
+                const double sign = ((m + li) % 2 == 0) ? 1.0 : -1.0;
+                coefficients(k, li) = norm * sign * ps(li);
+            }
+        }
+        return coefficients;
+    }
+
+    Eigen::MatrixXd ColumnOperator::forcing_sources(
+        const Eigen::VectorXd& ssa, const Eigen::MatrixXd& a1,
+        const Eigen::MatrixXd& b1,
+        const Eigen::Ref<const Eigen::MatrixXd>& transmission) const {
+        const int n = m_rays.num_levels();
+        const int num_legendre = m_num_legendre;
+        const int num_columns = static_cast<int>(transmission.cols());
+        const int channels = m_num_stokes == 3 ? 2 : 1;
+        Eigen::MatrixXd sources =
+            Eigen::MatrixXd::Zero(n, channels * num_columns * num_legendre);
+        for (int b = 0; b < channels; ++b) {
+            const Eigen::MatrixXd& coefficient = b == 0 ? a1 : b1;
+            const int rows =
+                std::min(num_legendre, static_cast<int>(coefficient.rows()));
+            for (int k = 0; k < num_columns; ++k) {
+                for (int l = 0; l < rows; ++l) {
+                    sources.col((b * num_columns + k) * num_legendre + l) =
+                        (ssa.array() * coefficient.row(l).transpose().array() *
+                         transmission.col(k).array())
+                            .matrix();
+                }
+            }
+        }
+        return sources;
+    }
+
+    void ColumnOperator::add_forcing_radiance(
+        int m, const Eigen::MatrixXd& coefficients,
+        const Eigen::MatrixXd& forcing, RowMatrix& radiance) const {
+        const int lm = m_num_legendre - m;
+        const int num_legendre = m_num_legendre;
+        const int num_columns = static_cast<int>(coefficients.rows());
+        const int components = num_components(m);
+        const auto node_pbar = m_node_pbar[m].leftCols(lm);
+        for (int k = 0; k < num_columns; ++k) {
+            const Eigen::VectorXd coefficient = coefficients.row(k).transpose();
+            radiance.col(k).noalias() +=
+                (node_pbar.array() *
+                 forcing.middleCols(k * num_legendre + m, lm).array())
+                    .matrix() *
+                coefficient;
+            if (components > 1) {
+                // the sun scatters into P_l(-mu0) (a1_l, b1_l, 0)
+                const auto f_b1 =
+                    forcing.middleCols((num_columns + k) * num_legendre + m, lm)
+                        .array();
+                radiance.col(num_columns + k).noalias() +=
+                    (m_node_r[m].leftCols(lm).array() * f_b1).matrix() *
+                    coefficient;
+                if (components == 3) {
+                    radiance.col(2 * num_columns + k).noalias() -=
+                        (m_node_t[m].leftCols(lm).array() * f_b1).matrix() *
+                        coefficient;
+                }
+            }
+        }
+    }
+
+    void ColumnOperator::forcing_radiance_transpose(
+        int m, const Eigen::MatrixXd& coefficients, const RowMatrix& radiance,
+        Eigen::MatrixXd& forcing) const {
+        const int lm = m_num_legendre - m;
+        const int num_legendre = m_num_legendre;
+        const int num_columns = static_cast<int>(coefficients.rows());
+        const int components = num_components(m);
+        const auto node_pbar = m_node_pbar[m].leftCols(lm);
+        for (int k = 0; k < num_columns; ++k) {
+            const Eigen::RowVectorXd coefficient = coefficients.row(k);
+            forcing.middleCols(k * num_legendre + m, lm).array() +=
+                node_pbar.array() * (radiance.col(k) * coefficient).array();
+            if (components > 1) {
+                auto f_b1 = forcing.middleCols(
+                    (num_columns + k) * num_legendre + m, lm);
+                f_b1.array() +=
+                    m_node_r[m].leftCols(lm).array() *
+                    (radiance.col(num_columns + k) * coefficient).array();
+                if (components == 3) {
+                    f_b1.array() -=
+                        m_node_t[m].leftCols(lm).array() *
+                        (radiance.col(2 * num_columns + k) * coefficient)
+                            .array();
+                }
+            }
+        }
+    }
+
+    int ColumnOperator::num_source_orders(int m) const {
+        return std::clamp(m_max_source_legendre - m, 0, m_num_legendre - m);
+    }
+
     void
     ColumnOperator::solve(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
                           const Eigen::Ref<const Eigen::MatrixXd>& transmission,
@@ -575,7 +869,6 @@ namespace sasktran2::curved_column {
         const int n = m_rays.num_levels();
         const int num_legendre = m_num_legendre;
         const int num_columns = static_cast<int>(cos_sza.size());
-        const bool vector = m_num_stokes == 3;
         if (transmission.rows() != n || transmission.cols() != num_columns) {
             throw std::invalid_argument(
                 "ColumnOperator::solve requires transmission to be "
@@ -591,145 +884,30 @@ namespace sasktran2::curved_column {
             solutions[k].ground_radiance_diffuse = 0.0;
         }
 
-        // forcing(slot, k * L + l) = H (ssa * a1_l * T_k): path integral of
-        // the singly scattered source for Legendre order l in column k;
-        // forcing_b1 likewise with b1.  The unpolarised sun scatters into
-        // B_l Pi_l(-mu0) e_I = P_l(-mu0) (a1_l, b1_l, 0).
-        auto path_integrals = [&](const Eigen::MatrixXd& coefficients) {
-            Eigen::MatrixXd weights(n, num_columns * num_legendre);
-            for (int k = 0; k < num_columns; ++k) {
-                for (int l = 0; l < num_legendre; ++l) {
-                    weights.col(k * num_legendre + l) =
-                        (m_ssa.array() *
-                         coefficients.row(l).transpose().array() *
-                         transmission.col(k).array())
-                            .matrix();
-                }
-            }
-            return Eigen::MatrixXd(m_response * weights);
-        };
-        const Eigen::MatrixXd forcing = path_integrals(m_legendre);
-        const Eigen::MatrixXd forcing_b1 =
-            vector ? path_integrals(m_b1) : Eigen::MatrixXd();
+        // path integrals of the singly scattered source per order and column
+        const Eigen::MatrixXd forcing =
+            m_response * forcing_sources(m_ssa, m_legendre, m_b1, transmission);
 
-        Eigen::VectorXd ps(num_legendre);
-        Eigen::VectorXd coefficient(num_legendre);
-        Eigen::MatrixXd radiance(m_rays.num_nodes(), num_columns);
-        Eigen::MatrixXd radiance_q(vector ? m_rays.num_nodes() : 0,
-                                   num_columns);
-        Eigen::MatrixXd radiance_u(vector ? m_rays.num_nodes() : 0,
-                                   num_columns);
+        RowMatrix radiance;
+        Eigen::MatrixXd rhs;
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
             const int components = num_components(m);
             const int per_level = lm * components;
             const int core = n * per_level;
-            const auto node_pbar = m_node_pbar[m].leftCols(lm);
-            const double norm = (m == 0 ? 1.0 : 2.0) / (4.0 * kPi);
             // first-order radiance at every node: exact scattering angle,
             // Pi_l(mu_node) B_l Pi_l(-mu0) e_I
-            for (int k = 0; k < num_columns; ++k) {
-                pbar(num_legendre, m, cos_sza(k), ps.head(lm));
-                for (int li = 0; li < lm; ++li) {
-                    const double sign = ((m + li) % 2 == 0) ? 1.0 : -1.0;
-                    coefficient(li) = norm * sign * ps(li);
-                }
-                radiance.col(k).noalias() =
-                    (node_pbar.array() *
-                     forcing.middleCols(k * num_legendre + m, lm).array())
-                        .matrix() *
-                    coefficient.head(lm);
-                if (m == 0) {
+            radiance.setZero(m_rays.num_nodes(), components * num_columns);
+            add_forcing_radiance(m, forcing_coefficients(m, cos_sza), forcing,
+                                 radiance);
+            if (m == 0) {
+                for (int k = 0; k < num_columns; ++k) {
                     radiance.col(k) += m_ground_response * direct(k);
                 }
-                if (vector) {
-                    const auto f_b1 =
-                        forcing_b1.middleCols(k * num_legendre + m, lm).array();
-                    radiance_q.col(k).noalias() =
-                        (m_node_r[m].leftCols(lm).array() * f_b1).matrix() *
-                        coefficient.head(lm);
-                    radiance_u.col(k).noalias() =
-                        -(m_node_t[m].leftCols(lm).array() * f_b1).matrix() *
-                        coefficient.head(lm);
-                }
             }
-
             // its moments at every level, and the surface flux
-            Eigen::MatrixXd rhs(core + (m == 0 ? 1 : 0), num_columns);
-            const Eigen::MatrixXd weighted =
-                m_slot_half_weight.asDiagonal() * radiance;
-            if (!vector) {
-                for (int level = 0; level < n; ++level) {
-                    const int start = m_level_ptr[level];
-                    const int count = m_level_ptr[level + 1] - start;
-                    rhs.middleRows(level * lm, lm).noalias() =
-                        node_pbar.middleRows(start, count).transpose() *
-                        weighted.middleRows(start, count);
-                }
-            } else {
-                // psi_I = 1/2 sum w P I, psi_Q = 1/2 sum w (R Q - T U),
-                // psi_U = 1/2 sum w (-T Q + R U)
-                const Eigen::MatrixXd weighted_q =
-                    m_slot_half_weight.asDiagonal() * radiance_q;
-                const Eigen::MatrixXd weighted_u =
-                    m_slot_half_weight.asDiagonal() * radiance_u;
-                const auto node_r = m_node_r[m].leftCols(lm);
-                const auto node_t = m_node_t[m].leftCols(lm);
-                for (int level = 0; level < n; ++level) {
-                    const int start = m_level_ptr[level];
-                    const int count = m_level_ptr[level + 1] - start;
-                    const auto p = node_pbar.middleRows(start, count);
-                    const auto r = node_r.middleRows(start, count);
-                    const auto t = node_t.middleRows(start, count);
-                    const auto wi = weighted.middleRows(start, count);
-                    const auto wq = weighted_q.middleRows(start, count);
-                    const auto wu = weighted_u.middleRows(start, count);
-                    const Eigen::MatrixXd moment_i = p.transpose() * wi;
-                    const Eigen::MatrixXd moment_q =
-                        r.transpose() * wq - t.transpose() * wu;
-                    const Eigen::MatrixXd moment_u =
-                        r.transpose() * wu - t.transpose() * wq;
-                    for (int li = 0; li < lm; ++li) {
-                        const int row = level * per_level + li * components;
-                        rhs.row(row) = moment_i.row(li);
-                        rhs.row(row + 1) = moment_q.row(li);
-                        if (components == 3) {
-                            rhs.row(row + 2) = moment_u.row(li);
-                        }
-                    }
-                }
-            }
-            if (m == 0) {
-                rhs.row(core).setZero();
-                for (int c = 0; c < m_rays.num_core(); ++c) {
-                    rhs.row(core) += (2.0 * m_albedo * m_rays.core_weight()(c) *
-                                      m_rays.core_mu()(c)) *
-                                     radiance.row(m_ground_in_slot[c]);
-                }
-            }
-
-            const std::vector<int>& active = m_active[m];
-            const std::vector<int>& inactive = m_inactive[m];
-            Eigen::MatrixXd u;
-            if (inactive.empty()) {
-                u = m_lu[m].solve(rhs);
-            } else {
-                u = rhs;
-                if (!active.empty()) {
-                    Eigen::MatrixXd rhs_active(active.size(), num_columns);
-                    for (size_t k = 0; k < active.size(); ++k) {
-                        rhs_active.row(k) = rhs.row(active[k]);
-                    }
-                    const Eigen::MatrixXd u_active = m_lu[m].solve(rhs_active);
-                    for (size_t k = 0; k < active.size(); ++k) {
-                        u.row(active[k]) = u_active.row(k);
-                    }
-                    const Eigen::MatrixXd coupled = m_coupling[m] * u_active;
-                    for (size_t k = 0; k < inactive.size(); ++k) {
-                        u.row(inactive[k]) -= coupled.row(k);
-                    }
-                }
-            }
+            project(m, radiance, num_columns, rhs);
+            const Eigen::MatrixXd u = apply_inverse(m, rhs);
             for (int k = 0; k < num_columns; ++k) {
                 solutions[k].psi[m] =
                     Eigen::Map<const RowMatrix>(u.col(k).data(), n, per_level);

@@ -1,0 +1,286 @@
+// Gate D1 (operator): the tangent of ColumnOperator::solve against central
+// finite differences, and the adjoint identity <J t, c> = <t, J^T c>.
+
+#include "../../curved_column/column_operator.h"
+#include "../../curved_column/ray_set.h"
+
+#include <sasktran2/test_helper.h>
+
+#include <cmath>
+#include <random>
+#include <string>
+#include <vector>
+
+using sasktran2::curved_column::ColumnOperator;
+using sasktran2::curved_column::ColumnOptics;
+using sasktran2::curved_column::ColumnSolution;
+using sasktran2::curved_column::RaySet;
+
+namespace {
+    Eigen::VectorXd altitudes() {
+        Eigen::VectorXd z(5);
+        z << 0.0, 10e3, 20e3, 30e3, 40e3;
+        return z;
+    }
+
+    /** Four stored orders; order 3 of a1 and (vector) a2 at order 1 are
+     *  zero somewhere, so their components are pruned but differentiable. */
+    ColumnOptics optics(int num_stokes) {
+        ColumnOptics o;
+        o.extinction.resize(5);
+        o.extinction << 4e-5, 2e-5, 9e-6, 3e-6, 1e-6;
+        o.ssa.resize(5);
+        o.ssa << 0.90, 0.92, 0.85, 0.96, 0.98;
+        o.legendre.setZero(4, 5);
+        o.legendre.row(0).setConstant(1.0);
+        o.legendre.row(1) << 0.3, 0.4, 0.2, 0.5, 0.1;
+        o.legendre.row(2) << 0.5, 0.6, 0.4, 0.7, 0.5;
+        o.legendre.row(3) << 0.2, 0.0, 0.1, 0.3, 0.0;
+        if (num_stokes == 3) {
+            o.a2.setZero(4, 5);
+            o.a3.setZero(4, 5);
+            o.b1.setZero(4, 5);
+            o.a2.row(1) << 0.0, 0.1, 0.0, 0.2, 0.0;
+            o.a2.row(2) << 2.0, 1.5, 1.8, 2.1, 1.2;
+            o.a3.row(2) << 0.3, 0.2, 0.4, 0.1, 0.3;
+            o.a3.row(3) << 0.1, 0.0, 0.2, 0.0, 0.1;
+            o.b1.row(2) << 0.9, 0.7, 0.8, 0.6, 1.0;
+            o.b1.row(3) << -0.2, 0.1, 0.0, 0.3, 0.1;
+        }
+        o.albedo = 0.3;
+        return o;
+    }
+
+    struct Setup {
+        Eigen::VectorXd cos_sza;
+        Eigen::MatrixXd transmission;
+    };
+
+    Setup setup() {
+        Setup s;
+        s.cos_sza.resize(2);
+        s.cos_sza << 0.6, 0.25;
+        s.transmission.resize(5, 2);
+        s.transmission.col(0) << 0.74, 0.92, 0.98, 0.995, 1.0;
+        s.transmission.col(1) << 0.45, 0.78, 0.93, 0.985, 1.0;
+        return s;
+    }
+
+    std::vector<ColumnSolution> solve(const RaySet& rays, const ColumnOptics& o,
+                                      const Setup& s, int num_stokes, int cap,
+                                      ColumnOperator* keep = nullptr) {
+        ColumnOperator local(rays, num_stokes);
+        ColumnOperator& op = keep != nullptr ? *keep : local;
+        op.set_max_source_legendre(cap);
+        op.set_min_legendre(static_cast<int>(o.legendre.rows()));
+        op.build(o);
+        std::vector<ColumnSolution> solutions;
+        op.solve(s.cos_sza, s.transmission, solutions);
+        return solutions;
+    }
+
+    double inner(const std::vector<ColumnSolution>& a,
+                 const std::vector<ColumnSolution>& b) {
+        double total = 0.0;
+        for (size_t k = 0; k < a.size(); ++k) {
+            for (size_t m = 0; m < a[k].psi.size(); ++m) {
+                total += a[k].psi[m].cwiseProduct(b[k].psi[m]).sum();
+            }
+            total +=
+                a[k].ground_radiance_direct * b[k].ground_radiance_direct +
+                a[k].ground_radiance_diffuse * b[k].ground_radiance_diffuse;
+        }
+        return total;
+    }
+
+    std::vector<ColumnSolution>
+    random_like(const std::vector<ColumnSolution>& a, std::mt19937& rng) {
+        std::uniform_real_distribution<double> u(-1.0, 1.0);
+        std::vector<ColumnSolution> c = a;
+        for (auto& solution : c) {
+            for (auto& psi : solution.psi) {
+                for (Eigen::Index i = 0; i < psi.size(); ++i) {
+                    psi.data()[i] = u(rng);
+                }
+            }
+            solution.ground_radiance_direct = u(rng);
+            solution.ground_radiance_diffuse = u(rng);
+        }
+        return c;
+    }
+
+    enum class Part { extinction, ssa, moments, albedo, transmission, all };
+
+    /** A tangent of one kind, scaled to each quantity's size. */
+    ColumnOptics direction(const ColumnOptics& o, Part part, std::mt19937& rng,
+                           Eigen::MatrixXd& d_transmission, const Setup& s) {
+        std::uniform_real_distribution<double> u(-1.0, 1.0);
+        ColumnOptics d;
+        d.extinction.setZero(5);
+        d.ssa.setZero(5);
+        d.albedo = 0.0;
+        d_transmission.setZero(5, s.cos_sza.size());
+        const bool all = part == Part::all;
+        if (all || part == Part::extinction) {
+            for (int j = 0; j < 5; ++j) {
+                d.extinction(j) = u(rng) * o.extinction(j);
+            }
+        }
+        if (all || part == Part::ssa) {
+            for (int j = 0; j < 5; ++j) {
+                d.ssa(j) = 0.05 * u(rng);
+            }
+        }
+        if (all || part == Part::moments) {
+            for (Eigen::MatrixXd* greek : {&d.legendre, &d.a2, &d.a3, &d.b1}) {
+                const Eigen::MatrixXd& base = greek == &d.legendre ? o.legendre
+                                              : greek == &d.a2     ? o.a2
+                                              : greek == &d.a3     ? o.a3
+                                                                   : o.b1;
+                greek->setZero(base.rows(), base.cols());
+                for (Eigen::Index i = 0; i < greek->size(); ++i) {
+                    greek->data()[i] = 0.1 * u(rng);
+                }
+            }
+        }
+        if (all || part == Part::albedo) {
+            d.albedo = 0.1;
+        }
+        if (all || part == Part::transmission) {
+            for (Eigen::Index i = 0; i < d_transmission.size(); ++i) {
+                d_transmission.data()[i] = 0.05 * u(rng);
+            }
+        }
+        return d;
+    }
+
+    ColumnOptics axpy(const ColumnOptics& o, double h, const ColumnOptics& d) {
+        ColumnOptics r = o;
+        r.extinction += h * d.extinction;
+        r.ssa += h * d.ssa;
+        r.albedo += h * d.albedo;
+        if (d.legendre.size() > 0) {
+            r.legendre += h * d.legendre;
+        }
+        if (d.a2.size() > 0) {
+            r.a2 += h * d.a2;
+            r.a3 += h * d.a3;
+            r.b1 += h * d.b1;
+        }
+        return r;
+    }
+
+    double optics_inner(const ColumnOptics& gradient, const ColumnOptics& d) {
+        double total = gradient.extinction.dot(d.extinction) +
+                       gradient.ssa.dot(d.ssa) + gradient.albedo * d.albedo;
+        for (auto [g, t] :
+             {std::pair{&gradient.legendre, &d.legendre},
+              std::pair{&gradient.a2, &d.a2}, std::pair{&gradient.a3, &d.a3},
+              std::pair{&gradient.b1, &d.b1}}) {
+            const Eigen::Index rows = std::min(g->rows(), t->rows());
+            if (rows > 0) {
+                total += g->topRows(rows).cwiseProduct(t->topRows(rows)).sum();
+            }
+        }
+        return total;
+    }
+
+    void check(int num_stokes, int cap, Part part) {
+        const RaySet rays(6372000.0, altitudes(), 4);
+        const ColumnOptics base = optics(num_stokes);
+        const Setup s = setup();
+        std::mt19937 rng(17 + static_cast<int>(part) + 10 * num_stokes + cap);
+        ColumnOperator op(rays, num_stokes);
+        const auto solutions = solve(rays, base, s, num_stokes, cap, &op);
+        Eigen::MatrixXd d_transmission;
+        const ColumnOptics d = direction(base, part, rng, d_transmission, s);
+        std::vector<ColumnSolution> tangent;
+        op.solve_tangent(s.cos_sza, s.transmission, solutions, d,
+                         d_transmission, tangent);
+
+        // central differences
+        const double h = 1e-5;
+        Setup plus = s;
+        Setup minus = s;
+        plus.transmission += h * d_transmission;
+        minus.transmission -= h * d_transmission;
+        const auto up = solve(rays, axpy(base, h, d), plus, num_stokes, cap);
+        const auto down =
+            solve(rays, axpy(base, -h, d), minus, num_stokes, cap);
+        for (size_t k = 0; k < solutions.size(); ++k) {
+            for (size_t m = 0; m < solutions[k].psi.size(); ++m) {
+                const Eigen::MatrixXd fd =
+                    (up[k].psi[m] - down[k].psi[m]) / (2.0 * h);
+                const double scale =
+                    std::max(solutions[k].psi[m].cwiseAbs().maxCoeff(), 1e-30);
+                const double error =
+                    (tangent[k].psi[m] - fd).cwiseAbs().maxCoeff();
+                INFO("stokes " << num_stokes << " cap " << cap << " part "
+                               << static_cast<int>(part) << " column " << k
+                               << " mode " << m << " error " << error
+                               << " scale " << scale << " fd max "
+                               << fd.cwiseAbs().maxCoeff());
+                REQUIRE(error <= 1e-6 * scale);
+            }
+            const double fd_ground = (up[k].ground_radiance_diffuse -
+                                      down[k].ground_radiance_diffuse) /
+                                     (2.0 * h);
+            INFO("ground " << tangent[k].ground_radiance_diffuse << " "
+                           << fd_ground);
+            REQUIRE(std::abs(tangent[k].ground_radiance_diffuse - fd_ground) <=
+                    1e-6 * solutions[k].ground_radiance_diffuse);
+            const double fd_direct = (up[k].ground_radiance_direct -
+                                      down[k].ground_radiance_direct) /
+                                     (2.0 * h);
+            REQUIRE(std::abs(tangent[k].ground_radiance_direct - fd_direct) <=
+                    1e-6 * solutions[k].ground_radiance_direct);
+        }
+
+        // adjoint identity
+        const auto cotangent = random_like(solutions, rng);
+        ColumnOptics gradient;
+        Eigen::MatrixXd transmission_gradient;
+        op.solve_adjoint(s.cos_sza, s.transmission, solutions, cotangent,
+                         gradient, transmission_gradient);
+        const double forward = inner(tangent, cotangent);
+        const double reverse =
+            optics_inner(gradient, d) +
+            transmission_gradient.cwiseProduct(d_transmission).sum();
+        INFO("forward " << forward << " reverse " << reverse);
+        REQUIRE(std::abs(forward - reverse) <=
+                1e-12 * std::max(std::abs(forward), 1e-300) + 1e-300);
+    }
+} // namespace
+
+TEST_CASE("curved column operator tangent matches finite differences",
+          "[curved_column]") {
+    for (int num_stokes : {1, 3}) {
+        for (int cap : {1000, 2}) {
+            for (Part part : {Part::extinction, Part::ssa, Part::moments,
+                              Part::albedo, Part::transmission, Part::all}) {
+                check(num_stokes, cap, part);
+            }
+        }
+    }
+}
+
+TEST_CASE("curved column operator tangent is zero along a zero direction",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, altitudes(), 4);
+    const ColumnOptics base = optics(3);
+    const Setup s = setup();
+    ColumnOperator op(rays, 3);
+    const auto solutions = solve(rays, base, s, 3, 1000, &op);
+    ColumnOptics d;
+    d.extinction.setZero(5);
+    d.ssa.setZero(5);
+    std::vector<ColumnSolution> tangent;
+    op.solve_tangent(s.cos_sza, s.transmission, solutions, d,
+                     Eigen::MatrixXd::Zero(5, 2), tangent);
+    for (const auto& column : tangent) {
+        for (const auto& psi : column.psi) {
+            REQUIRE(psi.isZero(0.0));
+        }
+        REQUIRE(column.ground_radiance_diffuse == 0.0);
+    }
+}

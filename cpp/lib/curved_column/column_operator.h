@@ -42,6 +42,30 @@ namespace sasktran2::curved_column {
         double ground_radiance_diffuse = 0.0;
     };
 
+    /** out(j, li * S + s) = (ssa_j B_l psi_l(j))_s for l = m + li,
+     *  li < num_orders, S = components (1: a1 only; 2: I, Q; 3: I, Q, U),
+     *  B_l = [[a1, b1, 0], [b1, a2, 0], [0, 0, a3]] from coefficients
+     *  (legendre = a1, a2, a3, b1; rows past their end are zero).  psi has
+     *  the same layout and at least num_orders * S columns.  With
+     *  accumulate the product is added to out, which must then have the
+     *  right shape.  B_l is symmetric, so this is also its own transpose. */
+    void apply_scattering(int m, int num_orders, int components,
+                          const Eigen::VectorXd& ssa,
+                          const ColumnOptics& coefficients,
+                          const Eigen::MatrixXd& psi, Eigen::MatrixXd& out,
+                          bool accumulate = false);
+
+    /** Adds to gradient.ssa and gradient.legendre (and a2, a3, b1 with
+     *  S > 1) the cotangent of ssa and coefficients from out_bar, the
+     *  cotangent of out in apply_scattering().  gradient must have enough
+     *  rows. */
+    void scattering_gradient(int m, int num_orders, int components,
+                             const Eigen::VectorXd& ssa,
+                             const ColumnOptics& coefficients,
+                             const Eigen::MatrixXd& psi,
+                             const Eigen::MatrixXd& out_bar,
+                             ColumnOptics& gradient);
+
     /** Curved-column operator of one wavelength.
      *
      *  build() sweeps the rays, assembles (I - K) for every azimuthal mode and
@@ -136,19 +160,136 @@ namespace sasktran2::curved_column {
                    const Eigen::Ref<const Eigen::VectorXd>& transmission,
                    ColumnSolution& solution) const;
 
+        /** Tangent of solve(): d_solutions[k] is the derivative of
+         *  solutions[k] along the optics tangent d_optics and the
+         *  transmission tangent d_transmission (num_levels x cos_sza.size()).
+         *  solutions must be what solve() returned for cos_sza and
+         *  transmission since the last build().
+         *
+         *  d_optics has the fields of ColumnOptics: extinction and ssa with
+         *  one entry per level, legendre (and with num_stokes = 3 a2, a3 and
+         *  b1) with one column per level; rows past num_legendre() are
+         *  ignored and missing rows (or an empty a2, a3 or b1) are zero.
+         *
+         *  The model is differentiated as computed: moments are pruned and
+         *  capped as in build(), the number of sub-steps of a segment is
+         *  held fixed, and orders at or above num_legendre() do not exist.
+         *  A moment that build() pruned because it is zero still has a
+         *  derivative.  Throws as solve() does, and std::invalid_argument
+         *  for mismatched shapes. */
+        void
+        solve_tangent(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                      const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+                      const std::vector<ColumnSolution>& solutions,
+                      const ColumnOptics& d_optics,
+                      const Eigen::Ref<const Eigen::MatrixXd>& d_transmission,
+                      std::vector<ColumnSolution>& d_solutions) const;
+
+        /** Adjoint of solve_tangent(): for cotangents of the solutions
+         *  (psi, ground_radiance_direct and ground_radiance_diffuse of every
+         *  column, shaped as solutions), sets gradient to the cotangent of
+         *  the optics (extinction, ssa, albedo, and legendre, plus a2, a3
+         *  and b1 with num_stokes = 3, with num_legendre() rows) and
+         *  d_transmission to that of the transmission. */
+        void
+        solve_adjoint(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                      const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+                      const std::vector<ColumnSolution>& solutions,
+                      const std::vector<ColumnSolution>& cotangents,
+                      ColumnOptics& gradient,
+                      Eigen::MatrixXd& d_transmission) const;
+
+        /** Keep at least this many Legendre orders (as far as the optics
+         *  have rows) even if the higher ones are zero, so that their
+         *  derivatives exist.  Applies from the next build(). */
+        void set_min_legendre(int min_legendre) {
+            m_min_legendre = min_legendre;
+        }
+
+        int max_source_legendre() const { return m_max_source_legendre; }
+
         const std::vector<double>& segment_transmission() const {
             return m_seg_trans;
         }
 
       private:
+        /** Which moments a sweep integrates: orders m .. m + num_orders - 1
+         *  of mode m, `components` Stokes components each, or (isotropic) one
+         *  direction-independent value per level. */
+        struct SweepTerms {
+            int m = 0;
+            int num_orders = 0;
+            int components = 1;
+            bool isotropic = false;
+        };
+
         void build_substeps(const ColumnOptics& optics);
         void build_node_functions(int num_legendre);
+
+        /** -(w / 2) Pi^T projection of node radiances, rad[slot,
+         *  s * cols + k], onto the moments of mode m, plus the surface row
+         *  for m = 0: rhs[core (+ 1), cols]. */
+        void project(int m, const RowMatrix& radiance, int num_columns,
+                     Eigen::MatrixXd& rhs) const;
+        /** Transpose of project(). */
+        void project_transpose(int m, const Eigen::MatrixXd& moments,
+                               int num_columns, RowMatrix& radiance) const;
+        /** u = (I - K_m)^{-1} rhs, and its transpose. */
+        Eigen::MatrixXd apply_inverse(int m, const Eigen::MatrixXd& rhs) const;
+        Eigen::MatrixXd
+        apply_inverse_transpose(int m, const Eigen::MatrixXd& rhs) const;
+        /** coefficient(k, l - m) of the singly scattered radiance of mode m
+         *  in column k. */
+        Eigen::MatrixXd forcing_coefficients(
+            int m, const Eigen::Ref<const Eigen::VectorXd>& cos_sza) const;
+        /** Node radiance of the first-order source of mode m, added to
+         *  radiance[slot, s * cols + k]; forcing[slot, (b1 * cols + k) * L +
+         *  l] are the path integrals of ssa a1_l T_k (b1 = 0) and ssa b1_l
+         *  T_k (b1 = 1). */
+        void add_forcing_radiance(int m, const Eigen::MatrixXd& coefficients,
+                                  const Eigen::MatrixXd& forcing,
+                                  RowMatrix& radiance) const;
+        void forcing_radiance_transpose(int m,
+                                        const Eigen::MatrixXd& coefficients,
+                                        const RowMatrix& radiance,
+                                        Eigen::MatrixXd& forcing) const;
+        /** ssa a1_l T_k and ssa b1_l T_k at the levels, the sources of
+         *  forcing: [N, 2 * cols * L] (b1 columns only with num_stokes = 3,
+         *  otherwise [N, cols * L]). */
+        Eigen::MatrixXd forcing_sources(
+            const Eigen::VectorXd& ssa, const Eigen::MatrixXd& a1,
+            const Eigen::MatrixXd& b1,
+            const Eigen::Ref<const Eigen::MatrixXd>& transmission) const;
+
+        /** Integrates sigma[(level * num_orders + li) * components + s, k]
+         *  along every ray: radiance[slot, s * cols + k], starting from
+         *  boundary(k) (I) at the surface nodes when boundary is not empty.
+         *  With d_extinction, d_sigma or d_boundary (any may be null) also
+         *  the tangent d_radiance.  radiance or d_radiance may be null. */
+        void sweep(const SweepTerms& terms, const Eigen::MatrixXd& sigma,
+                   const Eigen::RowVectorXd& boundary,
+                   const Eigen::VectorXd* d_extinction,
+                   const Eigen::MatrixXd* d_sigma,
+                   const Eigen::RowVectorXd* d_boundary, RowMatrix* radiance,
+                   RowMatrix* d_radiance) const;
+        /** Transpose of the tangent of sweep(): from radiance_bar, adds to
+         *  sigma_bar (if not null), boundary_bar (if not null and boundary is
+         *  not empty) and extinction_bar.  radiance (if not null) receives
+         *  the forward values. */
+        void sweep_adjoint(
+            const SweepTerms& terms, const Eigen::MatrixXd& sigma,
+            const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
+            Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
+            Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const;
+        /** Number of orders of mode m that are sources (below the cap). */
+        int num_source_orders(int m) const;
 
         const RaySet& m_rays;
         int m_num_stokes;
         double m_max_step;
         double m_max_dtau;
         int m_max_source_legendre = std::numeric_limits<int>::max();
+        int m_min_legendre = 1;
         std::size_t m_assembly_bytes = std::size_t{16} << 20;
         std::vector<char> m_is_ground_out; /**< [node] */
         /** Nodes grouped by level: slot of each node, and the first slot of
@@ -188,11 +329,22 @@ namespace sasktran2::curved_column {
         Eigen::MatrixXd m_a3;
         Eigen::MatrixXd m_b1;
 
+        /** First segment of each ray, in sweep order, and num_segments. */
+        std::vector<int> m_ray_start;
         std::vector<int> m_seg_ptr;      /**< [segments + 1] */
         std::vector<double> m_seg_trans; /**< [segments] */
+        std::vector<double> m_seg_dt;    /**< sub-step length per segment */
         std::vector<double> m_sub_mu;    /**< propagation cosine per sub-step */
         std::vector<double> m_sub_lo;    /**< weight on the lower level */
         std::vector<double> m_sub_hi;    /**< weight on the upper level */
+        /** Per sub-step q: altitude fraction f_q (dtau_q = ((1 - f_q) k_lo +
+         *  f_q k_hi) dt), its weight c_q = exp(-tau_after) (1 - exp(-dtau_q))
+         *  (lo = (1 - f) c, hi = f c) and dc_q / d dtau_q =
+         *  exp(-tau_after - dtau_q). */
+        std::vector<double> m_sub_frac;
+        std::vector<double> m_sub_c;
+        std::vector<double> m_sub_dc;
+        Eigen::VectorXd m_extinction; /**< as built */
 
         RowMatrix m_response; /**< [slot, level] isotropic response H */
         Eigen::VectorXd m_ground_response; /**< [slot] GB */

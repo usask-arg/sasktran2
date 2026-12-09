@@ -48,6 +48,9 @@ namespace sasktran2::curved_column {
             int num_sza = 0;
         };
 
+        /** table[column][m](level, (l - m) * S_m + s) */
+        using Table = std::vector<std::vector<Eigen::MatrixXd>>;
+
         struct ThreadStorage {
             ColumnOptics optics;
             std::unique_ptr<ColumnOperator> op;
@@ -55,11 +58,24 @@ namespace sasktran2::curved_column {
             Eigen::MatrixXd transmission; /**< [level, column] */
             /** coefficients[column][m](level, (l - m) * S_m + s) =
              *  (ssa B_l psi_l^m)_s, S_m = op->num_components(m) */
-            std::vector<std::vector<Eigen::MatrixXd>> coefficients;
+            Table coefficients;
             Eigen::VectorXd ground; /**< [column] diffuse surface radiance */
             int num_legendre = 0;
+            int wavelength = -1; /**< of the current tables */
             /** P, R and T at the line-of-sight cosines (NSTOKES = 3) */
             std::unique_ptr<GeneralisedRecurrence> functions;
+            /** JVP: tangents of coefficients and ground */
+            Table d_coefficients;
+            Eigen::VectorXd d_ground;
+        };
+
+        /** Per ray thread: VJP cotangents of the tables, and in Jacobian
+         *  mode the layers of the line of sight being integrated. */
+        struct RayStorage {
+            Table coefficient_bar;
+            Eigen::VectorXd ground_bar;
+            std::vector<int> layer_index;
+            std::vector<double> layer_od;
         };
 
         template <int NSTOKES>
@@ -80,17 +96,13 @@ namespace sasktran2::curved_column {
             void initialize_config(const sasktran2::Config& config) override {
                 m_config = &config;
                 m_thread_storage.resize(config.num_threads());
+                m_ray_storage.resize(config.num_threads());
             }
 
             void initialize_geometry(
                 const sasktran2::viewinggeometry::InternalViewingGeometry&
                     internal_viewing) override;
 
-            // Derivative requests are rejected in Python
-            // (Engine.calculate_radiance) and through supports_linearization;
-            // an atmosphere that merely carries derivative mappings is fine
-            // for a radiance-only calculation.
-            //
             // Every check of the atmosphere belongs here, not in calculate():
             // calculate() runs inside the engine's wavelength-parallel loop,
             // where an escaping exception terminates the process (OpenMP) or
@@ -154,19 +166,114 @@ namespace sasktran2::curved_column {
                                    sasktran2::WavelengthBlockDual<NSTOKES>&
                                        block_source) const override;
 
-            void start_of_ray_source(
-                const sasktran2::WavelengthBlock<>&, int, int, int,
-                sasktran2::WavelengthBlockDual<NSTOKES>&) const override {}
+            /** Jacobian mode: the derivatives of the tables, which depend
+             *  on the whole atmosphere, enter here through one adjoint per
+             *  Stokes component, from the layers integrated_source recorded.
+             *  Nothing is attenuated after this hook. */
+            void start_of_ray_source(const sasktran2::WavelengthBlock<>& block,
+                                     int losidx, int wavel_threadidx,
+                                     int threadidx,
+                                     sasktran2::WavelengthBlockDual<NSTOKES>&
+                                         block_source) const override;
 
             bool supports_linearization(
                 sasktran2::LinearizationMode) const override {
-                return false;
+                return true;
             }
+
+            void calculate_jvp(
+                const sasktran2::WavelengthBlock<>& block, int threadidx,
+                Eigen::Ref<const Eigen::VectorXd> native_tangent) override;
+
+            void calculate_vjp(const sasktran2::WavelengthBlock<>& block,
+                               int threadidx) override;
+
+            void finalize_vjp(
+                const sasktran2::WavelengthBlock<>& block, int threadidx,
+                Eigen::Ref<Eigen::MatrixXd> native_gradient) const override;
+
+            void integrated_source_jvp(
+                int wavelength, int losidx, int layeridx, int wavel_threadidx,
+                int threadidx, const sasktran2::raytracing::TracedLayer& layer,
+                const sasktran2::raytracing::GridWeightStencilView&,
+                const sasktran2::raytracing::GridWeightStencilView&,
+                const sasktran2::WavelengthBlockODView& shell_od,
+                Eigen::Ref<const Eigen::VectorXd> native_tangent,
+                sasktran2::RadianceJVP<NSTOKES>& radiance) const override;
+
+            void end_of_ray_source_jvp(
+                int wavelength, int losidx, int wavel_threadidx, int threadidx,
+                Eigen::Ref<const Eigen::VectorXd> native_tangent,
+                sasktran2::RadianceJVP<NSTOKES>& radiance) const override;
+
+            void start_of_ray_source_jvp(
+                int, int, int, int, Eigen::Ref<const Eigen::VectorXd>,
+                sasktran2::RadianceJVP<NSTOKES>&) const override {}
+
+            void integrated_source_vjp(
+                int wavelength, int losidx, int layeridx, int wavel_threadidx,
+                int threadidx, const sasktran2::raytracing::TracedLayer& layer,
+                const sasktran2::raytracing::GridWeightStencilView&,
+                const sasktran2::raytracing::GridWeightStencilView&,
+                const sasktran2::WavelengthBlockODView& shell_od,
+                const Eigen::Vector<double, NSTOKES>& value_before,
+                Eigen::Vector<double, NSTOKES>& cotangent,
+                Eigen::Ref<Eigen::VectorXd> native_gradient) const override;
+
+            void end_of_ray_source_vjp(
+                int wavelength, int losidx, int wavel_threadidx, int threadidx,
+                const Eigen::Vector<double, NSTOKES>& value_before,
+                Eigen::Vector<double, NSTOKES>& cotangent,
+                Eigen::Ref<Eigen::VectorXd> native_gradient) const override;
+
+            void start_of_ray_source_vjp(
+                int, int, int, int, const Eigen::Vector<double, NSTOKES>&,
+                Eigen::Vector<double, NSTOKES>&,
+                Eigen::Ref<Eigen::VectorXd>) const override {}
 
           private:
             Eigen::Matrix<double, NSTOKES, 1>
-            source_value(const ThreadStorage& storage,
+            source_value(const ThreadStorage& storage, const Table& table,
                          const LayerSample& sample) const;
+            /** Adds weight^T dJ/dtable at the sample to table_bar. */
+            void source_value_adjoint(
+                const ThreadStorage& storage, const LayerSample& sample,
+                const Eigen::Matrix<double, NSTOKES, 1>& weight,
+                Table& table_bar) const;
+            /** Highest Legendre order (plus one) whose derivative is not
+             *  zero at this wavelength, at most num_used. */
+            int derivative_orders(int wavelidx, int num_used) const;
+            /** Tangent of the optics and of the solar transmission along a
+             *  native tangent. */
+            void optics_tangent(const ThreadStorage& storage, int wavelidx,
+                                Eigen::Ref<const Eigen::VectorXd> tangent,
+                                ColumnOptics& d_optics,
+                                Eigen::MatrixXd& d_transmission) const;
+            /** Pulls cotangents of the tables back to the native
+             *  parameters, adding to native_gradient. */
+            void
+            table_adjoint(const ThreadStorage& storage, int wavelidx,
+                          const Table& coefficient_bar,
+                          const Eigen::VectorXd& ground_bar,
+                          Eigen::Ref<Eigen::VectorXd> native_gradient) const;
+            void check_wavelength(const ThreadStorage& storage,
+                                  int wavelidx) const {
+                if (storage.wavelength != wavelidx) {
+                    throw std::logic_error(
+                        "curved_column source tables are for another "
+                        "wavelength");
+                }
+            }
+            static void zero_like(const Table& shape, Table& table) {
+                table.resize(shape.size());
+                for (size_t k = 0; k < shape.size(); ++k) {
+                    table[k].resize(shape[k].size());
+                    for (size_t m = 0; m < shape[k].size(); ++m) {
+                        table[k][m].setZero(shape[k][m].rows(),
+                                            shape[k][m].cols());
+                    }
+                }
+            }
 
             const sasktran2::raytracing::RayTracerBase& m_raytracer;
             const sasktran2::Geometry1D& m_geometry;
@@ -183,6 +290,7 @@ namespace sasktran2::curved_column {
             std::vector<std::vector<LayerSample>> m_layer_samples;
             std::vector<GroundSample> m_ground_samples;
             std::vector<ThreadStorage> m_thread_storage;
+            mutable std::vector<RayStorage> m_ray_storage;
         };
 
         template <int NSTOKES>
@@ -404,6 +512,12 @@ namespace sasktran2::curved_column {
             storage.optics.albedo = kPi * m_atmosphere->surface().brdf(
                                               wavelidx, 1.0, 1.0, 0.0)(0, 0);
 
+            // With derivatives, orders whose moments are zero but whose
+            // derivatives are not must exist in the operator.
+            storage.op->set_min_legendre(
+                m_atmosphere->num_deriv() > 0
+                    ? derivative_orders(wavelidx, num_used)
+                    : 1);
             storage.op->build(optics);
             storage.num_legendre = storage.op->num_legendre();
             if constexpr (NSTOKES == 3) {
@@ -431,37 +545,15 @@ namespace sasktran2::curved_column {
             for (int k = 0; k < num_columns; ++k) {
                 storage.coefficients[k].resize(storage.num_legendre);
                 for (int m = 0; m < storage.num_legendre; ++m) {
-                    const Eigen::MatrixXd& psi = storage.solutions[k].psi[m];
-                    Eigen::MatrixXd& c = storage.coefficients[k][m];
-                    c.resize(psi.rows(), psi.cols());
-                    const int components = storage.op->num_components(m);
-                    const int lm = storage.num_legendre - m;
-                    for (int j = 0; j < num_levels; ++j) {
-                        const double ssa = optics.ssa(j);
-                        for (int li = 0; li < lm; ++li) {
-                            const int l = m + li;
-                            const int col = li * components;
-                            if (components == 1) {
-                                c(j, col) =
-                                    ssa * optics.legendre(l, j) * psi(j, col);
-                                continue;
-                            }
-                            const double psi_i = psi(j, col);
-                            const double psi_q = psi(j, col + 1);
-                            c(j, col) = ssa * (optics.legendre(l, j) * psi_i +
-                                               optics.b1(l, j) * psi_q);
-                            c(j, col + 1) = ssa * (optics.b1(l, j) * psi_i +
-                                                   optics.a2(l, j) * psi_q);
-                            if (components == 3) {
-                                c(j, col + 2) =
-                                    ssa * optics.a3(l, j) * psi(j, col + 2);
-                            }
-                        }
-                    }
+                    apply_scattering(m, storage.num_legendre - m,
+                                     storage.op->num_components(m), optics.ssa,
+                                     optics, storage.solutions[k].psi[m],
+                                     storage.coefficients[k][m]);
                 }
                 storage.ground(k) =
                     storage.solutions[k].ground_radiance_diffuse;
             }
+            storage.wavelength = wavelidx;
         }
 
         // J = sum_m sum_l Pi_l^m(mu) c_l^m(z, sza), with I and Q on
@@ -478,7 +570,8 @@ namespace sasktran2::curved_column {
         template <int NSTOKES>
         Eigen::Matrix<double, NSTOKES, 1>
         CurvedColumnSource<NSTOKES>::source_value(
-            const ThreadStorage& storage, const LayerSample& sample) const {
+            const ThreadStorage& storage, const Table& table,
+            const LayerSample& sample) const {
             const int num_legendre = storage.num_legendre;
             Eigen::Matrix<double, NSTOKES, 1> value;
             value.setZero();
@@ -490,7 +583,7 @@ namespace sasktran2::curved_column {
                     double mode = 0.0;
                     for (int ks = 0; ks < sample.num_sza; ++ks) {
                         const Eigen::MatrixXd& c =
-                            storage.coefficients[sample.sza_index[ks]][m];
+                            table[sample.sza_index[ks]][m];
                         for (int ka = 0; ka < sample.num_alt; ++ka) {
                             mode += sample.sza_weight[ks] *
                                     sample.alt_weight[ka] *
@@ -511,7 +604,7 @@ namespace sasktran2::curved_column {
                     Eigen::Vector3d mode = Eigen::Vector3d::Zero();
                     for (int ks = 0; ks < sample.num_sza; ++ks) {
                         const Eigen::MatrixXd& c =
-                            storage.coefficients[sample.sza_index[ks]][m];
+                            table[sample.sza_index[ks]][m];
                         for (int ka = 0; ka < sample.num_alt; ++ka) {
                             const double weight =
                                 sample.sza_weight[ks] * sample.alt_weight[ka];
@@ -538,41 +631,584 @@ namespace sasktran2::curved_column {
         }
 
         template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::source_value_adjoint(
+            const ThreadStorage& storage, const LayerSample& sample,
+            const Eigen::Matrix<double, NSTOKES, 1>& weight,
+            Table& table_bar) const {
+            const int num_legendre = storage.num_legendre;
+            if constexpr (NSTOKES == 1) {
+                Eigen::VectorXd p(num_legendre);
+                for (int m = 0; m < num_legendre; ++m) {
+                    const int lm = num_legendre - m;
+                    pbar(num_legendre, m, sample.mu, p.head(lm));
+                    const double mode_bar =
+                        std::cos(m * sample.phi) * weight(0);
+                    for (int ks = 0; ks < sample.num_sza; ++ks) {
+                        Eigen::MatrixXd& c_bar =
+                            table_bar[sample.sza_index[ks]][m];
+                        for (int ka = 0; ka < sample.num_alt; ++ka) {
+                            c_bar.row(sample.alt_index[ka]) +=
+                                (sample.sza_weight[ks] * sample.alt_weight[ka] *
+                                 mode_bar) *
+                                p.head(lm).transpose();
+                        }
+                    }
+                }
+            } else {
+                std::vector<double> p(num_legendre);
+                std::vector<double> r(num_legendre);
+                std::vector<double> t(num_legendre);
+                for (int m = 0; m < num_legendre; ++m) {
+                    const int lm = num_legendre - m;
+                    const int components = storage.op->num_components(m);
+                    storage.functions->evaluate(num_legendre, m, sample.mu,
+                                                p.data(), r.data(), t.data());
+                    // cotangents of the mode sums in source_value()
+                    const double cos_m = std::cos(m * sample.phi);
+                    const double bar_i = cos_m * weight(0);
+                    const double bar_q = cos_m * weight(1);
+                    const double bar_u = -std::sin(m * sample.phi) * weight(2);
+                    for (int ks = 0; ks < sample.num_sza; ++ks) {
+                        Eigen::MatrixXd& c_bar =
+                            table_bar[sample.sza_index[ks]][m];
+                        for (int ka = 0; ka < sample.num_alt; ++ka) {
+                            const double w =
+                                sample.sza_weight[ks] * sample.alt_weight[ka];
+                            auto row = c_bar.row(sample.alt_index[ka]);
+                            for (int li = 0; li < lm; ++li) {
+                                const int col = li * components;
+                                row(col) += w * p[li] * bar_i;
+                                row(col + 1) +=
+                                    w * (r[li] * bar_q - t[li] * bar_u);
+                                if (components == 3) {
+                                    row(col + 2) +=
+                                        w * (r[li] * bar_u - t[li] * bar_q);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        template <int NSTOKES>
         void CurvedColumnSource<NSTOKES>::integrated_source(
             const sasktran2::WavelengthBlock<>&, int losidx, int layeridx,
-            int wavel_threadidx, int,
+            int wavel_threadidx, int threadidx,
             const sasktran2::raytracing::TracedLayer& layer,
             const sasktran2::raytracing::GridWeightStencilView&,
             const sasktran2::raytracing::GridWeightStencilView&,
             const sasktran2::WavelengthBlockODView& shell_od,
             sasktran2::WavelengthBlockDual<NSTOKES>& block_source,
             typename SourceTermInterface<NSTOKES>::IntegrationDirection) const {
+            sasktran2::WavelengthBlockLaneDualView<NSTOKES> source(block_source,
+                                                                   0);
+            const bool jacobian = source.derivative_size() > 0;
+            if (jacobian) {
+                // every layer attenuates, with or without a source
+                RayStorage& ray = m_ray_storage.at(threadidx);
+                ray.layer_index.push_back(
+                    layer.layer_distance < MINIMUM_SHELL_SIZE_M ? -1
+                                                                : layeridx);
+                ray.layer_od.push_back(shell_od.od(0));
+            }
             if (layer.layer_distance < MINIMUM_SHELL_SIZE_M) {
                 return;
             }
-            sasktran2::WavelengthBlockLaneDualView<NSTOKES> source(block_source,
-                                                                   0);
+            const ThreadStorage& storage = m_thread_storage[wavel_threadidx];
             // The table already contains the single scatter albedo.
-            source.value += (1.0 - shell_od.exp_minus_od(0)) *
-                            source_value(m_thread_storage[wavel_threadidx],
-                                         m_layer_samples[losidx][layeridx]);
+            const Eigen::Matrix<double, NSTOKES, 1> value =
+                source_value(storage, storage.coefficients,
+                             m_layer_samples[losidx][layeridx]);
+            const double attenuation = shell_od.exp_minus_od(0);
+            source.value += (1.0 - attenuation) * value;
+            if (jacobian) {
+                // d(1 - exp(-od)) = exp(-od) d od; the tables' derivatives
+                // are added in start_of_ray_source
+                for (auto it = shell_od.derivative_iterator(); it; ++it) {
+                    source.deriv.col(it.index()) +=
+                        (it.value() * attenuation) * value;
+                }
+            }
         }
 
         template <int NSTOKES>
         void CurvedColumnSource<NSTOKES>::end_of_ray_source(
             const sasktran2::WavelengthBlock<>&, int losidx,
-            int wavel_threadidx, int,
+            int wavel_threadidx, int threadidx,
             sasktran2::WavelengthBlockDual<NSTOKES>& block_source) const {
+            sasktran2::WavelengthBlockLaneDualView<NSTOKES> source(block_source,
+                                                                   0);
+            if (source.derivative_size() > 0) {
+                // a new line of sight starts here
+                RayStorage& ray = m_ray_storage.at(threadidx);
+                ray.layer_index.clear();
+                ray.layer_od.clear();
+            }
             const GroundSample& ground = m_ground_samples[losidx];
             if (!ground.hit) {
                 return;
             }
-            sasktran2::WavelengthBlockLaneDualView<NSTOKES> source(block_source,
-                                                                   0);
             const ThreadStorage& storage = m_thread_storage[wavel_threadidx];
             for (int ks = 0; ks < ground.num_sza; ++ks) {
                 source.value(0) += ground.sza_weight[ks] *
                                    storage.ground(ground.sza_index[ks]);
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::start_of_ray_source(
+            const sasktran2::WavelengthBlock<>& block, int losidx,
+            int wavel_threadidx, int threadidx,
+            sasktran2::WavelengthBlockDual<NSTOKES>& block_source) const {
+            sasktran2::WavelengthBlockLaneDualView<NSTOKES> source(block_source,
+                                                                   0);
+            if (source.derivative_size() == 0) {
+                return;
+            }
+            const ThreadStorage& storage = m_thread_storage[wavel_threadidx];
+            check_wavelength(storage, block.start);
+            RayStorage& ray = m_ray_storage.at(threadidx);
+            // Layers were integrated from the far end towards the observer:
+            // the source of layer i reaches the observer through the layers
+            // after it.
+            const int num_layers = static_cast<int>(ray.layer_od.size());
+            std::vector<double> factor(num_layers);
+            double after = 0.0;
+            for (int i = num_layers - 1; i >= 0; --i) {
+                factor[i] = std::exp(-after) * (-std::expm1(-ray.layer_od[i]));
+                after += ray.layer_od[i];
+            }
+            const GroundSample& ground = m_ground_samples[losidx];
+            Table coefficient_bar;
+            Eigen::VectorXd ground_bar;
+            Eigen::VectorXd gradient(source.derivative_size());
+            for (int s = 0; s < NSTOKES; ++s) {
+                zero_like(storage.coefficients, coefficient_bar);
+                ground_bar.setZero(storage.ground.size());
+                Eigen::Matrix<double, NSTOKES, 1> weight;
+                for (int i = 0; i < num_layers; ++i) {
+                    if (ray.layer_index[i] < 0) {
+                        continue;
+                    }
+                    weight.setZero();
+                    weight(s) = factor[i];
+                    source_value_adjoint(
+                        storage, m_layer_samples[losidx][ray.layer_index[i]],
+                        weight, coefficient_bar);
+                }
+                if (s == 0 && ground.hit) {
+                    for (int ks = 0; ks < ground.num_sza; ++ks) {
+                        ground_bar(ground.sza_index[ks]) +=
+                            std::exp(-after) * ground.sza_weight[ks];
+                    }
+                }
+                gradient.setZero();
+                table_adjoint(storage, block.start, coefficient_bar, ground_bar,
+                              gradient);
+                source.deriv.row(s) += gradient.transpose();
+            }
+            ray.layer_index.clear();
+            ray.layer_od.clear();
+        }
+
+        template <int NSTOKES>
+        int CurvedColumnSource<NSTOKES>::derivative_orders(int wavelidx,
+                                                           int num_used) const {
+            const auto& storage = m_atmosphere->storage();
+            const int num_groups = m_atmosphere->num_scattering_deriv_groups();
+            const int num_levels = m_rays->num_levels();
+            constexpr int stack = NSTOKES == 1 ? 1 : 4;
+            if (num_groups == 0 ||
+                storage.d_leg_coeff.dimension(3) < num_groups) {
+                return 1;
+            }
+            if (storage.applied_f_order > 0) {
+                // d f changes every truncated order
+                for (int g = 0; g < num_groups; ++g) {
+                    for (int j = 0; j < num_levels; ++j) {
+                        if (storage.d_f(j, wavelidx, g) != 0.0) {
+                            return num_used;
+                        }
+                    }
+                }
+            }
+            const int rows = std::min<int>(
+                num_used, storage.d_leg_coeff.dimension(0) / stack);
+            int orders = 1;
+            for (int g = 0; g < num_groups; ++g) {
+                for (int j = 0; j < num_levels; ++j) {
+                    for (int l = rows - 1; l >= orders; --l) {
+                        bool nonzero = false;
+                        for (int c = 0; c < stack; ++c) {
+                            nonzero = nonzero ||
+                                      storage.d_leg_coeff(stack * l + c, j,
+                                                          wavelidx, g) != 0.0;
+                        }
+                        if (nonzero) {
+                            orders = l + 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            return orders;
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::optics_tangent(
+            const ThreadStorage& storage, int wavelidx,
+            Eigen::Ref<const Eigen::VectorXd> tangent, ColumnOptics& d_optics,
+            Eigen::MatrixXd& d_transmission) const {
+            const auto& atmosphere = m_atmosphere->storage();
+            const int num_levels = m_rays->num_levels();
+            const int rows = static_cast<int>(storage.optics.legendre.rows());
+            constexpr int stack = NSTOKES == 1 ? 1 : 4;
+            d_optics.extinction = tangent.head(num_levels);
+            d_optics.ssa = tangent.segment(
+                m_atmosphere->ssa_deriv_start_index(), num_levels);
+            d_optics.legendre.setZero(rows, num_levels);
+            if constexpr (NSTOKES == 3) {
+                d_optics.a2.setZero(rows, num_levels);
+                d_optics.a3.setZero(rows, num_levels);
+                d_optics.b1.setZero(rows, num_levels);
+            }
+            const bool delta_m = atmosphere.applied_f_order > 0;
+            const int scat_start = m_atmosphere->scat_deriv_start_index();
+            for (int g = 0; g < m_atmosphere->num_scattering_deriv_groups();
+                 ++g) {
+                for (int j = 0; j < num_levels; ++j) {
+                    const double direction =
+                        tangent(scat_start + g * num_levels + j);
+                    if (direction == 0.0) {
+                        continue;
+                    }
+                    // moments - (2l + 1) f / (1 - f) (a1, a2, a3)
+                    const double f = delta_m ? atmosphere.f(j, wavelidx) : 0.0;
+                    const double peak = delta_m
+                                            ? atmosphere.d_f(j, wavelidx, g) /
+                                                  ((1.0 - f) * (1.0 - f))
+                                            : 0.0;
+                    for (int l = 0; l < rows; ++l) {
+                        const double removed = (2.0 * l + 1.0) * peak;
+                        d_optics.legendre(l, j) +=
+                            direction *
+                            (atmosphere.d_leg_coeff(stack * l, j, wavelidx, g) -
+                             removed);
+                        if constexpr (NSTOKES == 3) {
+                            d_optics.a2(l, j) +=
+                                direction * (atmosphere.d_leg_coeff(
+                                                 4 * l + 1, j, wavelidx, g) -
+                                             removed);
+                            d_optics.a3(l, j) +=
+                                direction * (atmosphere.d_leg_coeff(
+                                                 4 * l + 2, j, wavelidx, g) -
+                                             removed);
+                            d_optics.b1(l, j) +=
+                                direction * atmosphere.d_leg_coeff(4 * l + 3, j,
+                                                                   wavelidx, g);
+                        }
+                    }
+                }
+            }
+            d_optics.albedo = 0.0;
+            const auto& surface = m_atmosphere->surface();
+            for (int d = 0; d < surface.num_deriv(); ++d) {
+                d_optics.albedo +=
+                    tangent(m_atmosphere->surface_deriv_start_index() + d) *
+                    kPi * surface.d_brdf(wavelidx, 1.0, 1.0, 0.0, d)(0, 0);
+            }
+            // transmission = exp(-M extinction), zero in shadow
+            const Eigen::VectorXd d_od = m_solar_matrix * d_optics.extinction;
+            const int num_columns =
+                static_cast<int>(storage.transmission.cols());
+            d_transmission.resize(num_levels, num_columns);
+            for (int k = 0; k < num_columns; ++k) {
+                for (int j = 0; j < num_levels; ++j) {
+                    d_transmission(j, k) =
+                        -storage.transmission(j, k) * d_od(j + k * num_levels);
+                }
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::table_adjoint(
+            const ThreadStorage& storage, int wavelidx,
+            const Table& coefficient_bar, const Eigen::VectorXd& ground_bar,
+            Eigen::Ref<Eigen::VectorXd> native_gradient) const {
+            const auto& atmosphere = m_atmosphere->storage();
+            const int num_levels = m_rays->num_levels();
+            const int num_columns = static_cast<int>(storage.solutions.size());
+            const int num_legendre = storage.num_legendre;
+            const ColumnOptics& optics = storage.optics;
+
+            // c = D psi with D = ssa B_l symmetric: psi_bar = D c_bar
+            ColumnOptics table_gradient;
+            table_gradient.ssa.setZero(num_levels);
+            table_gradient.legendre.setZero(num_legendre, num_levels);
+            if constexpr (NSTOKES == 3) {
+                table_gradient.a2.setZero(num_legendre, num_levels);
+                table_gradient.a3.setZero(num_legendre, num_levels);
+                table_gradient.b1.setZero(num_legendre, num_levels);
+            }
+            std::vector<ColumnSolution> cotangents(num_columns);
+            for (int k = 0; k < num_columns; ++k) {
+                cotangents[k].psi.resize(num_legendre);
+                for (int m = 0; m < num_legendre; ++m) {
+                    const int lm = num_legendre - m;
+                    const int components = storage.op->num_components(m);
+                    apply_scattering(m, lm, components, optics.ssa, optics,
+                                     coefficient_bar[k][m],
+                                     cotangents[k].psi[m]);
+                    scattering_gradient(m, lm, components, optics.ssa, optics,
+                                        storage.solutions[k].psi[m],
+                                        coefficient_bar[k][m], table_gradient);
+                }
+                cotangents[k].ground_radiance_diffuse = ground_bar(k);
+                cotangents[k].ground_radiance_direct = 0.0;
+            }
+            ColumnOptics gradient;
+            Eigen::MatrixXd transmission_bar;
+            storage.op->solve_adjoint(m_sza_grid->grid(), storage.transmission,
+                                      storage.solutions, cotangents, gradient,
+                                      transmission_bar);
+            gradient.ssa += table_gradient.ssa;
+            gradient.legendre += table_gradient.legendre;
+            if constexpr (NSTOKES == 3) {
+                gradient.a2 += table_gradient.a2;
+                gradient.a3 += table_gradient.a3;
+                gradient.b1 += table_gradient.b1;
+            }
+
+            // transmission = exp(-M extinction)
+            Eigen::VectorXd od_bar(num_levels * num_columns);
+            for (int k = 0; k < num_columns; ++k) {
+                for (int j = 0; j < num_levels; ++j) {
+                    od_bar(j + k * num_levels) =
+                        -storage.transmission(j, k) * transmission_bar(j, k);
+                }
+            }
+            gradient.extinction.noalias() +=
+                m_solar_matrix.transpose() * od_bar;
+
+            native_gradient.head(num_levels) += gradient.extinction;
+            native_gradient.segment(m_atmosphere->ssa_deriv_start_index(),
+                                    num_levels) += gradient.ssa;
+            constexpr int stack = NSTOKES == 1 ? 1 : 4;
+            const bool delta_m = atmosphere.applied_f_order > 0;
+            const int scat_start = m_atmosphere->scat_deriv_start_index();
+            for (int g = 0; g < m_atmosphere->num_scattering_deriv_groups();
+                 ++g) {
+                for (int j = 0; j < num_levels; ++j) {
+                    const double f = delta_m ? atmosphere.f(j, wavelidx) : 0.0;
+                    const double peak = delta_m
+                                            ? atmosphere.d_f(j, wavelidx, g) /
+                                                  ((1.0 - f) * (1.0 - f))
+                                            : 0.0;
+                    double total = 0.0;
+                    for (int l = 0; l < num_legendre; ++l) {
+                        const double removed = (2.0 * l + 1.0) * peak;
+                        total +=
+                            gradient.legendre(l, j) *
+                            (atmosphere.d_leg_coeff(stack * l, j, wavelidx, g) -
+                             removed);
+                        if constexpr (NSTOKES == 3) {
+                            total += gradient.a2(l, j) *
+                                         (atmosphere.d_leg_coeff(4 * l + 1, j,
+                                                                 wavelidx, g) -
+                                          removed) +
+                                     gradient.a3(l, j) *
+                                         (atmosphere.d_leg_coeff(4 * l + 2, j,
+                                                                 wavelidx, g) -
+                                          removed) +
+                                     gradient.b1(l, j) *
+                                         atmosphere.d_leg_coeff(4 * l + 3, j,
+                                                                wavelidx, g);
+                        }
+                    }
+                    native_gradient(scat_start + g * num_levels + j) += total;
+                }
+            }
+            const auto& surface = m_atmosphere->surface();
+            for (int d = 0; d < surface.num_deriv(); ++d) {
+                native_gradient(m_atmosphere->surface_deriv_start_index() +
+                                d) +=
+                    gradient.albedo * kPi *
+                    surface.d_brdf(wavelidx, 1.0, 1.0, 0.0, d)(0, 0);
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::calculate_jvp(
+            const sasktran2::WavelengthBlock<>& block, int threadidx,
+            Eigen::Ref<const Eigen::VectorXd> native_tangent) {
+            calculate(block, threadidx);
+            ThreadStorage& storage = m_thread_storage[threadidx];
+            ColumnOptics d_optics;
+            Eigen::MatrixXd d_transmission;
+            optics_tangent(storage, block.start, native_tangent, d_optics,
+                           d_transmission);
+            std::vector<ColumnSolution> d_solutions;
+            storage.op->solve_tangent(m_sza_grid->grid(), storage.transmission,
+                                      storage.solutions, d_optics,
+                                      d_transmission, d_solutions);
+            // dc = dD psi + D dpsi
+            const int num_columns = static_cast<int>(storage.solutions.size());
+            storage.d_coefficients.resize(num_columns);
+            storage.d_ground.resize(num_columns);
+            for (int k = 0; k < num_columns; ++k) {
+                storage.d_coefficients[k].resize(storage.num_legendre);
+                for (int m = 0; m < storage.num_legendre; ++m) {
+                    const int lm = storage.num_legendre - m;
+                    const int components = storage.op->num_components(m);
+                    Eigen::MatrixXd& dc = storage.d_coefficients[k][m];
+                    apply_scattering(m, lm, components, d_optics.ssa,
+                                     storage.optics,
+                                     storage.solutions[k].psi[m], dc);
+                    apply_scattering(m, lm, components, storage.optics.ssa,
+                                     d_optics, storage.solutions[k].psi[m], dc,
+                                     true);
+                    apply_scattering(m, lm, components, storage.optics.ssa,
+                                     storage.optics, d_solutions[k].psi[m], dc,
+                                     true);
+                }
+                storage.d_ground(k) = d_solutions[k].ground_radiance_diffuse;
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::calculate_vjp(
+            const sasktran2::WavelengthBlock<>& block, int threadidx) {
+            calculate(block, threadidx);
+            const ThreadStorage& storage = m_thread_storage[threadidx];
+            const int last =
+                std::min<int>(threadidx + m_config->num_source_threads(),
+                              static_cast<int>(m_ray_storage.size()));
+            for (int thread = threadidx; thread < last; ++thread) {
+                zero_like(storage.coefficients,
+                          m_ray_storage[thread].coefficient_bar);
+                m_ray_storage[thread].ground_bar.setZero(storage.ground.size());
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::finalize_vjp(
+            const sasktran2::WavelengthBlock<>& block, int threadidx,
+            Eigen::Ref<Eigen::MatrixXd> native_gradient) const {
+            const ThreadStorage& storage = m_thread_storage[threadidx];
+            check_wavelength(storage, block.start);
+            const int last =
+                std::min<int>(threadidx + m_config->num_source_threads(),
+                              static_cast<int>(m_ray_storage.size()));
+            Table coefficient_bar = m_ray_storage[threadidx].coefficient_bar;
+            Eigen::VectorXd ground_bar = m_ray_storage[threadidx].ground_bar;
+            for (int thread = threadidx + 1; thread < last; ++thread) {
+                const RayStorage& ray = m_ray_storage[thread];
+                for (size_t k = 0; k < coefficient_bar.size(); ++k) {
+                    for (size_t m = 0; m < coefficient_bar[k].size(); ++m) {
+                        coefficient_bar[k][m] += ray.coefficient_bar[k][m];
+                    }
+                }
+                ground_bar += ray.ground_bar;
+            }
+            table_adjoint(storage, block.start, coefficient_bar, ground_bar,
+                          native_gradient.col(0));
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::integrated_source_jvp(
+            int wavelength, int losidx, int layeridx, int wavel_threadidx, int,
+            const sasktran2::raytracing::TracedLayer& layer,
+            const sasktran2::raytracing::GridWeightStencilView&,
+            const sasktran2::raytracing::GridWeightStencilView&,
+            const sasktran2::WavelengthBlockODView& shell_od,
+            Eigen::Ref<const Eigen::VectorXd> native_tangent,
+            sasktran2::RadianceJVP<NSTOKES>& radiance) const {
+            if (layer.layer_distance < MINIMUM_SHELL_SIZE_M) {
+                return;
+            }
+            const ThreadStorage& storage = m_thread_storage[wavel_threadidx];
+            check_wavelength(storage, wavelength);
+            const LayerSample& sample = m_layer_samples[losidx][layeridx];
+            const Eigen::Matrix<double, NSTOKES, 1> value =
+                source_value(storage, storage.coefficients, sample);
+            const Eigen::Matrix<double, NSTOKES, 1> d_value =
+                source_value(storage, storage.d_coefficients, sample);
+            double od_jvp = 0.0;
+            for (auto it = shell_od.derivative_iterator(); it; ++it) {
+                od_jvp += it.value() * native_tangent(it.index());
+            }
+            const double attenuation = shell_od.exp_minus_od(0);
+            radiance.value += (1.0 - attenuation) * value;
+            radiance.jvp +=
+                attenuation * od_jvp * value + (1.0 - attenuation) * d_value;
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::end_of_ray_source_jvp(
+            int wavelength, int losidx, int wavel_threadidx, int,
+            Eigen::Ref<const Eigen::VectorXd>,
+            sasktran2::RadianceJVP<NSTOKES>& radiance) const {
+            const GroundSample& ground = m_ground_samples[losidx];
+            if (!ground.hit) {
+                return;
+            }
+            const ThreadStorage& storage = m_thread_storage[wavel_threadidx];
+            check_wavelength(storage, wavelength);
+            for (int ks = 0; ks < ground.num_sza; ++ks) {
+                radiance.value(0) += ground.sza_weight[ks] *
+                                     storage.ground(ground.sza_index[ks]);
+                radiance.jvp(0) += ground.sza_weight[ks] *
+                                   storage.d_ground(ground.sza_index[ks]);
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::integrated_source_vjp(
+            int wavelength, int losidx, int layeridx, int wavel_threadidx,
+            int threadidx, const sasktran2::raytracing::TracedLayer& layer,
+            const sasktran2::raytracing::GridWeightStencilView&,
+            const sasktran2::raytracing::GridWeightStencilView&,
+            const sasktran2::WavelengthBlockODView& shell_od,
+            const Eigen::Vector<double, NSTOKES>&,
+            Eigen::Vector<double, NSTOKES>& cotangent,
+            Eigen::Ref<Eigen::VectorXd> native_gradient) const {
+            if (layer.layer_distance < MINIMUM_SHELL_SIZE_M) {
+                return;
+            }
+            const ThreadStorage& storage = m_thread_storage[wavel_threadidx];
+            check_wavelength(storage, wavelength);
+            const LayerSample& sample = m_layer_samples[losidx][layeridx];
+            const double attenuation = shell_od.exp_minus_od(0);
+            // the layer's own optical depth: d(1 - exp(-od)) = exp(-od) d od
+            const double od_bar =
+                attenuation * cotangent.dot(source_value(
+                                  storage, storage.coefficients, sample));
+            for (auto it = shell_od.derivative_iterator(); it; ++it) {
+                native_gradient(it.index()) += it.value() * od_bar;
+            }
+            // the tables; the source is additive, so cotangent is unchanged
+            source_value_adjoint(storage, sample,
+                                 (1.0 - attenuation) * cotangent,
+                                 m_ray_storage.at(threadidx).coefficient_bar);
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::end_of_ray_source_vjp(
+            int wavelength, int losidx, int wavel_threadidx, int threadidx,
+            const Eigen::Vector<double, NSTOKES>&,
+            Eigen::Vector<double, NSTOKES>& cotangent,
+            Eigen::Ref<Eigen::VectorXd>) const {
+            const GroundSample& ground = m_ground_samples[losidx];
+            if (!ground.hit) {
+                return;
+            }
+            check_wavelength(m_thread_storage[wavel_threadidx], wavelength);
+            Eigen::VectorXd& ground_bar =
+                m_ray_storage.at(threadidx).ground_bar;
+            for (int ks = 0; ks < ground.num_sza; ++ks) {
+                ground_bar(ground.sza_index[ks]) +=
+                    ground.sza_weight[ks] * cotangent(0);
             }
         }
     } // namespace

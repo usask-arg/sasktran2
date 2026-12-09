@@ -78,8 +78,11 @@ namespace sasktran2 {
          * field uses the scaled optics and only the orders below it.
          * NSTOKES = 3 solves for (I, Q, U) with the full Greek
          * coefficients, at several times the cost of NSTOKES = 1.
-         * Rejects non-spherical geometry, Geometry2D, a non-Lambertian or
-         * spatially varying surface, flux observers and derivatives.  Ignores
+         * Supports weighting functions and the native JVP and VJP; the
+         * weighting functions take one adjoint per line of sight and Stokes
+         * component.  Rejects non-spherical geometry, Geometry2D, a
+         * non-Lambertian or spatially varying surface and flux observers.
+         * Ignores
          * solar_refraction and multiple_scatter_refraction: its diffuse rays
          * and solar paths are straight (the single-scatter source still applies
          * solar_refraction).

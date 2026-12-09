@@ -1,6 +1,6 @@
 # Curved-Column Delta-M, Polarisation and Derivatives — Design
 
-Date: 2026-12-08. Status: design agreed. Steps 0 (rebase), 1 (scalar delta-M) and 2 (polarisation) are implemented. Gate M3 is not met as written (§3.3). P2's I gate is not met as written for the Mie scene: the scalar residual (§4.4). P1, P3 and P4 are met. Step 3 is not started.
+Date: 2026-12-08. Status: design agreed. Steps 0 (rebase), 1 (scalar delta-M) and 2 (polarisation) are implemented. Gate M3 is not met as written (§3.3). P2's I gate is not met as written for the Mie scene: the scalar residual (§4.4). P1, P3 and P4 are met. Step 3 (derivatives) is implemented and gates D1-D3 are met; D1's delta-M case is covered at the engine level (§5.9). The full Jacobian costs 4.5-15× a radiance run, well above the estimate of §5.6 (§5.9).
 Builds on: `docs/specs/2026-12-08-curved-column-multiple-scatter-design.md`
 (the "main spec"; its sections are cited as "main §n").
 
@@ -454,6 +454,69 @@ later speed-up.
   `wf_ssa`, `wf_leg_coeff_*` and `wf_albedo` via constituents, as
   `tests/weightingfunctions/test_lowlevel.py:318-480` does for other sources.
 
+### 5.9 Results
+
+Implemented in `cpp/lib/curved_column/column_derivatives.cpp` (tangent and
+reverse sweeps, `ColumnOperator::solve_tangent` and `solve_adjoint`) and
+`cpp/lib/curved_column/source.cpp` (the engine hooks). The derivative
+rejections are gone from `engine.py`, `orbital.py` and `engine.cpp`.
+
+- **D1 (`cpp/lib/tests/curved_column/test_column_derivatives.cpp`):** met. The
+  tangent of the solve matches central differences for extinction,
+  single-scatter albedo, moments (including a moment that is zero), albedo,
+  the solar transmission and all of them at once, for 1 and 3 Stokes
+  components, with the cap off and at 2. The adjoint identity holds to 1e-12
+  relative, and a zero direction gives an exactly zero tangent. The operator
+  test runs without delta-M. Delta-M enters only through the moments and the
+  chain rule in `source.cpp`, which D2 and D3 check with delta-M on.
+- **D2 (`tests/engine/test_curved_column_derivatives.py`):** met. The native
+  backends are reported. For 1 and 3 Stokes components, with and without
+  delta-M:
+  - the adjoint identity holds to 1e-10;
+  - JVP and VJP equal the Jacobian to 1e-9;
+  - the JVP matches central differences on rebuilt atmospheres.
+
+  Two threads, under both threading models, match one thread to 1e-12.
+- **D3 (same file):** met. With 1 and 3 Stokes components, `validate_wf` holds
+  against finite differences for `wf_extinction`, `wf_ssa`, `wf_leg_coeff_*`
+  (including vector rows and a zero moment) and `wf_albedo`. With and without
+  delta-M it also holds for a constituent's `wf_aerosol_extinction`. The
+  integrator applies no attenuation after `start_of_ray_source`, as §5.6
+  assumed.
+  - Where a constituent's extinction is exactly zero, its weighting function
+    has a kink that every source shows, so the test keeps the aerosol
+    positive.
+- **Moments that are zero.** With derivatives on, the operator keeps every
+  order that has a non-zero `d_leg_coeff`, even when its moment is zero, so
+  that order's derivative exists.
+- **Cost:** `tools/curved_column/benchmark_derivatives.py`. Five limb rays,
+  SZA 60°, 66 levels, Rayleigh plus an HG aerosol with 16 moments, one thread;
+  ms per wavelength.
+
+  | Source | Stokes | Streams | Radiance | Jacobian | JVP | VJP |
+  |---|---|---|---|---|---|---|
+  | CC | 1 | 16 | 509 | 2288 | 623 | 799 |
+  | CC | 1 | 8 | 132 | 896 | 195 | 262 |
+  | DO (`num_sza` = 1) | 1 | 16 | 23 | 1887 | | |
+  | CC | 3 | 16 | 1428 | 21902 | 2467 | 2793 |
+  | CC | 3 | 8 | 459 | 7795 | 799 | 938 |
+
+  - The JVP and VJP cost 1.2-2.0× a radiance run.
+  - The Jacobian costs 4.5-15× a radiance run. It runs one adjoint per line of
+    sight and Stokes component, and each costs about one forward solve, so it
+    grows with the number of lines of sight. This is well above the
+    0.1-1 s per wavelength estimated in §5.6. Batching the adjoints across rays
+    (§5.6) is the speed-up to make.
+  - The radiance column uses an atmosphere built with
+    `calculate_derivatives=False`. With `calculate_derivatives=True` the
+    engine computes the full Jacobian even for `derivatives=False`, which only
+    drops the `wf_*` output.
+  - Memory: the curved column peaks at 0.4 GB with or without derivatives.
+    Discrete ordinates is not run for 3 Stokes components or `num_sza` = 5:
+    with derivatives on, its scalar run needs 1.7 GB per solar angle at 16
+    streams, and an earlier run that included those configurations used
+    about 48 GB.
+
 ## 6. Risks and open points
 
 1. **Sign of U.** Section 4.3; settled by gates P2 and P4, not by derivation.
@@ -469,9 +532,10 @@ later speed-up.
 3. **Vector reference quality.** Successive orders with 590 directions has
    0.15-0.4 % error on scalar multiple scatter (main §5.4); for Q and U it is
    not measured. Gate P3 is set at 1 % for that reason.
-4. **Jacobian cost** (section 5.6).
+4. **Jacobian cost** (section 5.6). Measured at 4.5-15× a radiance run with
+   five lines of sight (§5.9). It is still open.
 5. **Unscaled derivatives in `start_of_ray_source`** (section 5.6), confirmed
-   by D3 before it is relied on.
+   by D3 before it is relied on. Settled: D3 is met (§5.9).
 6. **Vector cost and memory** (section 4.5).
 
 ## 7. Files expected to change

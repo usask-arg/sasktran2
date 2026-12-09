@@ -304,10 +304,15 @@ class Config:
             coefficients (a1, a2, a3, b1), at several times the cost of
             ``num_stokes`` = 1.
 
+            Derivatives: weighting functions (``derivatives=True``) and the
+            native JVP and VJP of ``Engine.linearize`` are exact for the
+            model as computed (the number of quadrature steps per ray segment
+            and the SZA grid are held fixed). The weighting functions take
+            one adjoint solve per line of sight and Stokes component, so with
+            many lines of sight ``Engine.linearize`` is much cheaper.
+
             Rejected: non-spherical geometry, ``Geometry2D``,
-            a non-Lambertian or spatially varying surface,
-            flux observers and derivatives (construct the Atmosphere with
-            ``calculate_derivatives=False`` or pass ``derivatives=False``).
+            a non-Lambertian or spatially varying surface and flux observers.
             Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
             diffuse rays and the solar paths of this source are straight (the
             single-scatter source still applies ``solar_refraction``).
@@ -363,10 +368,15 @@ class Config:
             coefficients (a1, a2, a3, b1), at several times the cost of
             ``num_stokes`` = 1.
 
+            Derivatives: weighting functions (``derivatives=True``) and the
+            native JVP and VJP of ``Engine.linearize`` are exact for the
+            model as computed (the number of quadrature steps per ray segment
+            and the SZA grid are held fixed). The weighting functions take
+            one adjoint solve per line of sight and Stokes component, so with
+            many lines of sight ``Engine.linearize`` is much cheaper.
+
             Rejected: non-spherical geometry, ``Geometry2D``,
-            a non-Lambertian or spatially varying surface,
-            flux observers and derivatives (construct the Atmosphere with
-            ``calculate_derivatives=False`` or pass ``derivatives=False``).
+            a non-Lambertian or spatially varying surface and flux observers.
             Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
             diffuse rays and the solar paths of this source are straight (the
             single-scatter source still applies ``solar_refraction``).
