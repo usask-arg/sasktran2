@@ -271,6 +271,47 @@ class Config:
             The successive orders of scattering method is used to estimate the multiple scatter
             signal
 
+        `sasktran2.MultipleScatterSource.CurvedColumn`
+            Solves the diffuse field of every solar zenith angle column on
+            straight rays of constant impact parameter with one shared operator
+            per wavelength: spherical shells, independent solar-zenith-angle
+            columns (the coupling between columns is neglected).
+
+            ``num_sza`` sets the number of columns. With the default of 1, limb
+            rays are off by several percent of the multiple-scatter signal; use
+            ``num_sza`` >= 5.
+
+            ``num_streams`` caps the Legendre orders that scatter the diffuse
+            field again; higher orders still enter the first scattering and
+            the last scattering towards the observer. The cost grows about as
+            the fourth power of the number of orders that scatter again
+            (moments whose coefficient is zero at a level, for example where
+            there is no aerosol, cost nothing). Measured for a forward-peaked
+            aerosol on limb rays: ``num_streams`` = 8 is within 0.03 % of the
+            multiple-scatter signal of using all 16 or 32 moments, at about a
+            quarter (16) or a fourteenth (32) of the cost; 16 matches 32
+            moments. The default of 16 therefore caps runs with more than 16
+            moments; set ``num_streams`` to the number of moments for no cap
+            (it must still be even, and at most 40 in builds without Rust).
+            With ``delta_m_scaling`` (applied when more moments are stored
+            than ``num_streams``), ``num_streams`` is instead the delta-M
+            truncation order: the diffuse field uses the scaled extinction and
+            single-scatter albedo and only the moments below ``num_streams``,
+            as discrete ordinates does, while the single-scatter source keeps
+            the full phase function (TMS).
+
+            With ``num_stokes`` = 3 it solves for I, Q and U with all four Greek
+            coefficients (a1, a2, a3, b1), at several times the cost of
+            ``num_stokes`` = 1.
+
+            Rejected: non-spherical geometry, ``Geometry2D``,
+            a non-Lambertian or spatially varying surface,
+            flux observers and derivatives (construct the Atmosphere with
+            ``calculate_derivatives=False`` or pass ``derivatives=False``).
+            Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
+            diffuse rays and the solar paths of this source are straight (the
+            single-scatter source still applies ``solar_refraction``).
+
         """
         return self._config.multiple_scatter_source
 
@@ -289,6 +330,47 @@ class Config:
             The successive orders of scattering method is used to estimate the multiple scatter
             signal
 
+        `sasktran2.MultipleScatterSource.CurvedColumn`
+            Solves the diffuse field of every solar zenith angle column on
+            straight rays of constant impact parameter with one shared operator
+            per wavelength: spherical shells, independent solar-zenith-angle
+            columns (the coupling between columns is neglected).
+
+            ``num_sza`` sets the number of columns. With the default of 1, limb
+            rays are off by several percent of the multiple-scatter signal; use
+            ``num_sza`` >= 5.
+
+            ``num_streams`` caps the Legendre orders that scatter the diffuse
+            field again; higher orders still enter the first scattering and
+            the last scattering towards the observer. The cost grows about as
+            the fourth power of the number of orders that scatter again
+            (moments whose coefficient is zero at a level, for example where
+            there is no aerosol, cost nothing). Measured for a forward-peaked
+            aerosol on limb rays: ``num_streams`` = 8 is within 0.03 % of the
+            multiple-scatter signal of using all 16 or 32 moments, at about a
+            quarter (16) or a fourteenth (32) of the cost; 16 matches 32
+            moments. The default of 16 therefore caps runs with more than 16
+            moments; set ``num_streams`` to the number of moments for no cap
+            (it must still be even, and at most 40 in builds without Rust).
+            With ``delta_m_scaling`` (applied when more moments are stored
+            than ``num_streams``), ``num_streams`` is instead the delta-M
+            truncation order: the diffuse field uses the scaled extinction and
+            single-scatter albedo and only the moments below ``num_streams``,
+            as discrete ordinates does, while the single-scatter source keeps
+            the full phase function (TMS).
+
+            With ``num_stokes`` = 3 it solves for I, Q and U with all four Greek
+            coefficients (a1, a2, a3, b1), at several times the cost of
+            ``num_stokes`` = 1.
+
+            Rejected: non-spherical geometry, ``Geometry2D``,
+            a non-Lambertian or spatially varying surface,
+            flux observers and derivatives (construct the Atmosphere with
+            ``calculate_derivatives=False`` or pass ``derivatives=False``).
+            Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
+            diffuse rays and the solar paths of this source are straight (the
+            single-scatter source still applies ``solar_refraction``).
+
         """
         self._config.multiple_scatter_source = value
 
@@ -306,6 +388,9 @@ class Config:
     def delta_m_scaling(self) -> bool:
         """
         Controls whether the delta-M scaling is applied to the calculation.  Defaults to False.
+
+        The scaling order is ``num_streams``; it is applied only when more Legendre moments are
+        stored than ``num_streams``.
         """
         return self._config.delta_m_scaling
 
@@ -313,6 +398,9 @@ class Config:
     def delta_m_scaling(self, value: bool):
         """
         Controls whether the delta-M scaling is applied to the calculation.  Defaults to False.
+
+        The scaling order is ``num_streams``; it is applied only when more Legendre moments are
+        stored than ``num_streams``.
         """
         self._config.delta_m_scaling = value
 
@@ -629,6 +717,10 @@ class Config:
         The number of streams to use in the discrete ordinates method. This is the number of streams
         in full space, i.e. each hemisphere has num_streams / 2 angular discretizations.  Must
         be an even number. Default to 16.
+
+        For ``MultipleScatterSource.CurvedColumn`` it is instead the number of Legendre orders
+        that scatter the diffuse field more than once, so the default caps runs with more than 16
+        moments; see ``multiple_scatter_source``.
         """
         return self._config.num_streams
 

@@ -63,13 +63,35 @@ namespace sasktran2 {
          *  'successive_orders' uses the successive orders of scattering
          * implementation.
          *
+         *  'curved_column' solves the diffuse field of each solar zenith angle
+         * column on straight rays of constant impact parameter, sharing one
+         * operator between all columns: spherical shells, independent
+         * solar-zenith-angle columns (the coupling between columns is
+         * neglected).  num_do_sza sets the number of columns; with 1, limb
+         * rays are off by several percent of the multiple-scatter signal, so
+         * use 5 or more.  num_do_streams caps the Legendre orders that
+         * scatter the diffuse field again (higher orders still enter the
+         * first scattering and the last scattering towards the observer);
+         * cost grows about as the fourth power of the orders that do.  With
+         * delta-M scaling (applied when more moments are stored than
+         * num_do_streams) it is the truncation order instead: the diffuse
+         * field uses the scaled optics and only the orders below it.
+         * NSTOKES = 3 solves for (I, Q, U) with the full Greek
+         * coefficients, at several times the cost of NSTOKES = 1.
+         * Rejects non-spherical geometry, Geometry2D, a non-Lambertian or
+         * spatially varying surface, flux observers and derivatives.  Ignores
+         * solar_refraction and multiple_scatter_refraction: its diffuse rays
+         * and solar paths are straight (the single-scatter source still applies
+         * solar_refraction).
+         *
          */
         enum class MultipleScatterSource {
             discrete_ordinates = 0,
             successive_orders_legacy = 1,
             twostream = 2,
             none = 3,
-            successive_orders = 4
+            successive_orders = 4,
+            curved_column = 5
         };
 
         /** Enum that determines the accuracy of the weighting function solution

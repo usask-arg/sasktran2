@@ -1145,6 +1145,7 @@ class OrbitalPlaneEngine(Engine):
             max_horizontal_scale_residual,
         )
         self._config = config
+        self._multiple_scatter_source = config.multiple_scatter_source
         self._geometry = geometry
         self._viewing_geometry = viewing_geometry
         self._time_group_duration_s = duration_s

@@ -4,6 +4,7 @@
 #include "sasktran2/raytracing.h"
 #include "sasktran2/runtime_backend_tuner.h"
 #include "sasktran2/source_interface.h"
+#include "../curved_column/factory.h"
 #include "../successive_orders/factory.h"
 #include "sktran_disco/twostream/cpp_source.h"
 #include "sktran_disco/twostream/meta.h"
@@ -385,6 +386,12 @@ template <int NSTOKES> void Sasktran2<NSTOKES>::construct_source_terms() {
                 NSTOKES>(*m_raytracer, *m_geometry_1d));
         m_los_source_terms.push_back(m_source_terms.back().get());
     } else if (m_config.multiple_scatter_source() ==
+               sasktran2::Config::MultipleScatterSource::curved_column) {
+        m_source_terms.emplace_back(
+            sasktran2::curved_column::make_curved_column_source<NSTOKES>(
+                *m_raytracer, *m_geometry_1d));
+        m_los_source_terms.push_back(m_source_terms.back().get());
+    } else if (m_config.multiple_scatter_source() ==
                sasktran2::Config::MultipleScatterSource::twostream) {
         if constexpr (NSTOKES == 1) {
             m_source_terms.emplace_back(
@@ -709,6 +716,18 @@ void Sasktran2<NSTOKES>::calculate_radiance(
     output.set_wavelength_block_capacity(wavelength_batch_size);
     output.initialize(m_config, *m_geometry, m_internal_viewing_geometry,
                       atmosphere);
+
+    // The curved-column source has no linearization, so derivatives would
+    // silently omit multiple scattering.  Checked before the parallel
+    // wavelength loop (and before the early return of the Rust threading
+    // path) so that the error reaches the caller.
+    if (m_config.multiple_scatter_source() ==
+            sasktran2::Config::MultipleScatterSource::curved_column &&
+        output.reports_derivatives()) {
+        throw std::invalid_argument(
+            "curved_column multiple scatter source does not support "
+            "derivatives; request radiance only");
+    }
 
     // Optical depth depends only on the initialized atmosphere and geometry.
     // Calculate it before the early return used by the Rust wavelength

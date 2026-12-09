@@ -194,6 +194,9 @@ class Engine:
             config._config, geometry._geometry, viewing_geometry._viewing_geometry
         )
         self._config = config
+        # The C++ engine copied the configuration; later changes to config
+        # do not change the sources it built.
+        self._multiple_scatter_source = config.multiple_scatter_source
         self._geometry = geometry
         self._viewing_geometry = viewing_geometry
 
@@ -227,6 +230,16 @@ class Engine:
         elif not isinstance(derivatives, bool | np.bool_):
             msg = "derivatives must be a boolean or None"
             raise TypeError(msg)
+        if (
+            derivatives
+            and self._multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
+        ):
+            msg = (
+                "MultipleScatterSource.CurvedColumn does not support "
+                "derivatives; construct the Atmosphere with "
+                "calculate_derivatives=False or pass derivatives=False"
+            )
+            raise NotImplementedError(msg)
         result, _ = self._calculate_radiance(
             atmosphere, include_derivatives=bool(derivatives)
         )
