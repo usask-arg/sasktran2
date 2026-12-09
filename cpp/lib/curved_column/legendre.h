@@ -120,23 +120,20 @@ namespace sasktran2::curved_column {
                 for (int m = 0; m < max_legendre; ++m) {
                     const int l0 = std::max(m, 2);
                     // d^{l0}_{m,n} = zeta 2^-l0 sqrt((2 l0)! / (|m-n|! |m+n|!))
-                    //                (1 - x)^(|m-n|/2) (1 + x)^(|m+n|/2)
+                    //                (1 - x)^(|m-n|/2) (1 + x)^(|m+n|/2).
+                    // |m-n| + |m+n| = 2 l0, so the constant is
+                    // sqrt(C(2 l0, |m-n|) / 2^(2 l0)) <= 1, evaluated in logs:
+                    // the factorials overflow from l0 of about 135.
                     const int minus = std::abs(m - n);
                     const int plus = std::abs(m + n);
-                    double ratio = 1.0;
-                    for (int i = 2 * l0; i > 1; --i) {
-                        ratio *= i;
-                        if (i <= minus) {
-                            ratio /= i;
-                        }
-                        if (i <= plus) {
-                            ratio /= i;
-                        }
-                    }
+                    const double log_constant =
+                        0.5 * (std::lgamma(2.0 * l0 + 1.0) -
+                               std::lgamma(minus + 1.0) -
+                               std::lgamma(plus + 1.0)) -
+                        l0 * std::log(2.0);
                     const double zeta =
                         (n >= m || (m - n) % 2 == 0) ? 1.0 : -1.0;
-                    m_start[k][m] =
-                        zeta * std::pow(2.0, -l0) * std::sqrt(ratio);
+                    m_start[k][m] = zeta * std::exp(log_constant);
                     for (int l = l0 + 1; l < max_legendre; ++l) {
                         const double scale =
                             1.0 / ((l - 1) * std::sqrt(double(l * l - m * m)) *

@@ -57,16 +57,21 @@ def test_enum_round_trips_through_config():
     assert config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
 
 
+def test_vector_without_polarising_coefficients_is_the_scalar_calculation():
+    # _radiance writes a1 only (a2 = a3 = b1 = 0), so nothing polarises:
+    # gate P1 through the engine.  I must equal the scalar run and Q, U
+    # vanish; the single-scatter source shares the scene.
+    vector = _radiance(_config(num_stokes=3))["radiance"].to_numpy()[0]
+    scalar = _radiance(_config())["radiance"].to_numpy()[0, :, 0]
+    assert vector.shape[-1] == 3
+    np.testing.assert_allclose(vector[:, 0], scalar, rtol=1e-12)
+    assert np.abs(vector[:, 1:]).max() <= 1e-14 * np.abs(scalar).max()
+
+
 # Configuration validation logs the reason and raises RuntimeError without
 # the reason in the message.  With DiscreteOrdinates in place of CurvedColumn
-# all three calls below return a radiance, so the error can only come from
-# the validation added in this task.
-def test_vector_calculation_returns_three_stokes_components():
-    radiance = _radiance(_config(num_stokes=3))["radiance"]
-    assert radiance.sizes["stokes"] == 3
-    assert np.isfinite(radiance.to_numpy()).all()
-
-
+# the call below returns a radiance, so the error can only come from the
+# curved column's validation.
 def test_rejects_plane_parallel_geometry():
     with pytest.raises(RuntimeError):
         _radiance(_config(), geometry_type=sk.GeometryType.PlaneParallel)

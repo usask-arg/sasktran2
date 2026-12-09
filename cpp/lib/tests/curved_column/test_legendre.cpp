@@ -97,6 +97,43 @@ TEST_CASE("curved column R and T match the Wigner d functions",
     }
 }
 
+TEST_CASE("curved column R and T stay normalised at high orders",
+          "[curved_column]") {
+    // d^l_{m,+-2} = -(R +- T) are orthogonal in l with
+    // int_{-1}^{1} (d^l_{m,n})^2 dmu = 2 / (2l + 1).  The square is a
+    // polynomial of degree 2l, so Gauss-Legendre with num_legendre nodes is
+    // exact.  Checked up to m = 250, past where the factorials in the
+    // starting values overflow (m of about 135); WignerDCalculator overflows
+    // there too, so it cannot be the reference.
+    const int num_legendre = 300;
+    const GeneralisedRecurrence recurrence(num_legendre);
+    Eigen::VectorXd nodes, weights;
+    sasktran2::curved_column::gauss_legendre_unit(num_legendre, nodes, weights);
+    for (int m : {0, 1, 2, 7, 60, 134, 135, 136, 200, 250}) {
+        const int lm = num_legendre - m;
+        Eigen::VectorXd plus = Eigen::VectorXd::Zero(lm);
+        Eigen::VectorXd minus = Eigen::VectorXd::Zero(lm);
+        for (int side = 0; side < 2; ++side) {
+            for (int q = 0; q < num_legendre; ++q) {
+                // nodes on (0, 1) mapped to (-1, 0) and (0, 1)
+                const double mu = side == 0 ? nodes(q) : -nodes(q);
+                const Functions f = evaluate(recurrence, num_legendre, m, mu);
+                for (int li = 0; li < lm; ++li) {
+                    REQUIRE(std::isfinite(f.r[li]));
+                    REQUIRE(std::isfinite(f.t[li]));
+                    plus(li) += weights(q) * std::pow(f.r[li] + f.t[li], 2);
+                    minus(li) += weights(q) * std::pow(f.r[li] - f.t[li], 2);
+                }
+            }
+        }
+        for (int l = std::max(m, 2); l < num_legendre; ++l) {
+            CAPTURE(m, l);
+            REQUIRE(std::abs(plus(l - m) * (2 * l + 1) / 2.0 - 1.0) < 1e-10);
+            REQUIRE(std::abs(minus(l - m) * (2 * l + 1) / 2.0 - 1.0) < 1e-10);
+        }
+    }
+}
+
 TEST_CASE("curved column Pi B Pi is the discrete-ordinates triple product",
           "[curved_column]") {
     // Discrete ordinates stores -b1 (sktran_do_layerarray.cpp); with that
