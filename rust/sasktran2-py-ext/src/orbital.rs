@@ -2917,14 +2917,15 @@ impl PyOrbitalPlaneEngine {
                         .get_mut(&mapped_surface_output_name(master_name))
                         .unwrap();
                     let spectral_size = surface.spectral_interpolator.ncols();
-                    for local_horizontal in 0..group.layout.grid_indices.len() {
+                    for (local_horizontal, &global_horizontal) in
+                        group.layout.grid_indices.iter().enumerate()
+                    {
                         let derivative = local_surface_jacobians
                             .as_ref()
                             .and_then(|jacobians| jacobians.get(local_horizontal))
                             .ok_or_else(|| {
                                 PyRuntimeError::new_err("Missing local spatial surface JVP block")
                             })?;
-                        let global_horizontal = group.layout.grid_indices[local_horizontal];
                         for wavelength in 0..master.num_wavel() {
                             for spectral_parameter in 0..spectral_size {
                                 let parameter = if surface.spatial_parameters {

@@ -1,5 +1,3 @@
-use std::f64;
-
 use ndarray::{Array2, ArrayView1};
 
 /// A struct for computing Wigner D functions (and Legendre polynomials).

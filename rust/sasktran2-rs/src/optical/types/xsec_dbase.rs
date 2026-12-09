@@ -419,15 +419,15 @@ impl OpticalProperty for SKXsecDatabase<Ix3> {
         let param_0 = param_from_storage_or_aux(inputs, aux_inputs, &self.param_names[0])?;
         let param_1 = param_from_storage_or_aux(inputs, aux_inputs, &self.param_names[1])?;
 
-        for i in 0..2 {
-            if d_optical_quantities.contains_key(&self.param_names[i]) {
+        for name in &self.param_names[..2] {
+            if d_optical_quantities.contains_key(name) {
                 d_optical_quantities
-                    .get_mut(&self.param_names[i])
+                    .get_mut(name)
                     .unwrap()
                     .resize(param_0.len(), wavenumber_cminv.len());
             } else {
                 d_optical_quantities.insert(
-                    self.param_names[i].clone(),
+                    name.clone(),
                     OpticalQuantities::new(param_0.len(), wavenumber_cminv.len(), false),
                 );
             }

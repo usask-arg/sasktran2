@@ -565,8 +565,10 @@ fn trace_vertical_ray_batch_checksum(
     };
 
     let rays: Vec<Ray> = origins
-        .chunks_exact(3)
-        .zip(looks.chunks_exact(3))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(looks.as_chunks::<3>().0)
         .map(|(origin, look)| {
             Ray::new(
                 Vec3::new(origin[0], origin[1], origin[2]),
