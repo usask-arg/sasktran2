@@ -315,6 +315,12 @@ tests in `tests/engine/test_curved_column.py` unless named otherwise.
   on the sign of Q and U. So the three multiple-scatter sources agree with
   each other; their agreement with the single-scatter source was not checked
   separately.
+- **Found in review:** the R and T starting values,
+  `(2 l0)! / (|m−n|! |m+n|!)`, were built as a running product. That
+  overflowed from m ≈ 135, so a vector run with 136 or more stored moments
+  returned NaN everywhere, whatever `num_streams`. They are now computed with
+  `lgamma`. `test_legendre.cpp` checks the normalisation of `d^l_{m,±2}` by
+  quadrature up to m = 250.
 - **Cost (§4.5):** 3.1-3.4× the scalar time where only Rayleigh polarises
   (pruning drops the zero Q and U moments of the HG aerosol), 15× with the Mie
   aerosol: 1.8 s per wavelength on one thread at 66 levels and 16 moments,
