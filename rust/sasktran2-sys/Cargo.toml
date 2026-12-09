@@ -27,3 +27,8 @@ sasktran2-core = { version = "*", path = "../sasktran2-core" }
 ndarray = "*"
 anyhow = "*"
 sasktran2-core = { version = "*", path = "../sasktran2-core" }
+
+# sasktran2-core isn't referenced from Rust here, but it is needed: the build
+# script links its static library and reads its DEP_SASKTRAN2_CORE_* metadata.
+[lints.cargo]
+unused_dependencies = "allow"

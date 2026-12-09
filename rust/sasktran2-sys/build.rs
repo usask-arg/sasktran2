@@ -2,10 +2,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// sasktran2-core is an intentional build-dependency that isn't referenced
-// directly; this keeps cargo's unused-dependency lint quiet.
-use sasktran2_core as _;
-
 fn cpp_src_path() -> (PathBuf, bool) {
     // if the vendor folder exists, we are in a sdist mode, use that
     // otherwise we are in a dev mode, use the cpp folder
