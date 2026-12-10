@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import sasktran2 as sk
+import xarray as xr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "curved_column"))
 
@@ -141,11 +142,6 @@ def test_front_changes_the_limb_on_its_own_side():
     assert 0.005 < abs(effect[0]) < 0.05
     assert 0.005 < abs(effect[1]) < 0.05
     assert np.sign(effect[0]) != np.sign(effect[1])
-
-
-def test_geometry2d_rejects_derivatives():
-    with pytest.raises(RuntimeError):
-        _radiance_2d(0.6, 0.0, _limb(0.6, 0.0, 0.0)[:1], derivatives=True)
 
 
 def test_ladder_orders_round_trip_through_config():
@@ -370,9 +366,117 @@ def test_orbital_engine_spatial_albedo_matches_lambertian():
     assert np.all((dark < step) & (step < bright))
 
 
-def test_orbital_engine_rejects_curved_column_derivatives():
+def _orbital_tangent(linearization, atmosphere):
+    """A tangent on extinction, ssa and one moment, localised near the
+    tangent points (track angle 0).  ssa moves by a part of 1 - ssa, so that
+    it stays below 1 (Rayleigh's is 1)."""
+    names = ["extinction", "ssa", "leg_coeff_2"]
+    tangent = linearization.tangent_template[names]
+    track = ORBIT_TRACK[:, np.newaxis]
+    altitude = scenes.ALT[np.newaxis, :]
+    near = np.exp(-(((track - 0.02) / 0.05) ** 2))
+    tangent["extinction"].data[:] = 2e-7 * np.exp(-altitude / 8000.0) * near
+    room = 1.0 - atmosphere.storage.ssa[:, 0].reshape(len(ORBIT_TRACK), -1)
+    tangent["ssa"].data[:] = 0.5 * room * near
+    tangent["leg_coeff_2"].data[:] = 0.05 * np.exp(-(((track + 0.03) / 0.05) ** 2))
+    return tangent, names
+
+
+def test_orbital_engine_curved_column_derivatives():
+    # Eager Jacobian, linearize() products and central differences agree.
     sun = _unit([np.sin(0.9), 0.0, np.cos(0.9)])
-    engine, geometry, config = _orbital_engine(sun, (0.0,))
+    engine, geometry, config = _orbital_engine(sun, (0.0,), num_columns=5)
+    atmosphere = _orbital_atmosphere(geometry, config, front=0.5, derivatives=True)
+    eager = engine.calculate_radiance(atmosphere)
+    linearization = engine.linearize(atmosphere)
+    tangent, names = _orbital_tangent(linearization, atmosphere)
+    jvp = linearization.jvp(tangent)
+    assert np.all(np.abs(jvp.values) > 0)
+
+    cotangent = xr.ones_like(linearization.value)
+    cotangent.data[:] = np.linspace(0.5, 1.2, cotangent.size).reshape(cotangent.shape)
+    gradient = linearization.vjp(cotangent, parameters=tuple(names))
+    lhs = float((jvp * cotangent).sum())
+    rhs = float(sum((tangent[name] * gradient[name]).sum() for name in names))
+    np.testing.assert_allclose(lhs, rhs, rtol=1e-10)
+
+    applied = 0
+    for name in names:
+        product = eager[f"wf_{name}"] * tangent[name]
+        applied = applied + product.sum([d for d in product.dims if d not in jvp.dims])
+    np.testing.assert_allclose(
+        applied.transpose(*jvp.dims).values,
+        jvp.values,
+        rtol=1e-9,
+        atol=1e-10 * float(np.abs(jvp).max()),
+    )
+
+    epsilon = 0.1
+    perturbed = []
+    for sign in (-1.0, 1.0):
+        shifted = _orbital_atmosphere(geometry, config, front=0.5)
+        shifted.storage.total_extinction[:, 0] += (
+            sign * epsilon * tangent["extinction"].values.ravel()
+        )
+        shifted.storage.ssa[:, 0] += sign * epsilon * tangent["ssa"].values.ravel()
+        shifted.leg_coeff.a1[2, :, 0] += (
+            sign * epsilon * tangent["leg_coeff_2"].values.ravel()
+        )
+        perturbed.append(
+            engine.calculate_radiance(shifted)["radiance"].transpose(*jvp.dims).values
+        )
+    finite_difference = (perturbed[1] - perturbed[0]) / (2.0 * epsilon)
+    np.testing.assert_allclose(
+        jvp.values, finite_difference, atol=1e-5 * np.abs(finite_difference).max()
+    )
+
+
+def test_orbital_engine_spatial_albedo_derivative():
+    # The eager weighting function of a LambertianSurface2D field against
+    # central differences at the two nodes it is largest at.  Limb lines of
+    # sight see the surface only through the columns, so only the nodes
+    # next to a column have one.
+    sun = _unit([np.sin(0.9), 0.0, np.cos(0.9)])
+    engine, geometry, config = _orbital_engine(sun, (0.0,), num_columns=5)
+    k, ssa, beta = _optics(ORBIT_TRACK, front=0.5)
+    moments = np.zeros((config.num_streams, *k.shape, 1))
+    moments[:NMOM, ..., 0] = np.moveaxis(beta, -1, 0)
+    albedo = np.linspace(0.1, 0.5, len(ORBIT_TRACK))
+
+    def run(field, derivatives):
+        atmosphere = sk.Atmosphere(
+            geometry,
+            config,
+            wavelengths_nm=np.array([450.0]),
+            calculate_derivatives=derivatives,
+        )
+        atmosphere["optics"] = sk.constituent.Manual(
+            k[..., np.newaxis], ssa[..., np.newaxis], moments
+        )
+        atmosphere["surface"] = sk.constituent.LambertianSurface2D(field)
+        return engine.calculate_radiance(atmosphere, derivatives=derivatives)
+
+    weighting = run(albedo, True)["wf_surface_albedo"]
+    radiance = run(albedo, False)["radiance"]
+    size = np.abs(weighting).sum([d for d in weighting.dims if d != "orbital_position"])
+    assert int((size > 0).sum()) <= 2 * config.num_sza
+    for node in np.argsort(size.values)[-2:]:
+        shifted = []
+        for sign in (-1.0, 1.0):
+            field = albedo.copy()
+            field[node] += sign * 1e-3
+            shifted.append(run(field, False)["radiance"].values)
+        difference = (shifted[1] - shifted[0]) / 2e-3
+        analytic = weighting.isel(orbital_position=node).transpose(*radiance.dims)
+        assert np.abs(difference).max() > 0
+        np.testing.assert_allclose(
+            analytic.values, difference, atol=1e-6 * float(np.abs(radiance).max())
+        )
+
+
+def test_orbital_engine_rejects_ladder_derivatives():
+    sun = _unit([np.sin(0.9), 0.0, np.cos(0.9)])
+    engine, geometry, config = _orbital_engine(sun, (0.0,), ladder=1)
     atmosphere = _orbital_atmosphere(geometry, config, derivatives=True)
     with pytest.raises(NotImplementedError, match="radiance only"):
         engine.calculate_radiance(atmosphere)

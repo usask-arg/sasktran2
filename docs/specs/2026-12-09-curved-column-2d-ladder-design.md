@@ -18,7 +18,8 @@ correction and whose table 5.3 measures it with the Python prototype
    direction count (section 2).
 
 Out of scope for this stage: derivatives in 2D or with the ladder (rejected
-with a clear message), the ladder for `num_stokes = 3`, and diffuse-ray
+with a clear message; 2D derivatives without the ladder followed in
+`docs/specs/2026-12-10-curved-column-2d-derivatives-design.md`), the ladder for `num_stokes = 3`, and diffuse-ray
 refraction. `OrbitalPlaneEngine` composes `Geometry2D` engines, so it followed
 once the engine accepted CC (section 8.6).
 
@@ -334,9 +335,10 @@ the time at roughly 30 MB per column and thread.
 
 ### 8.5 What is not done
 
-- Ladder with `num_stokes = 3`, derivatives in 2D or with the ladder
-  (rejected with a message).
-- Derivatives with `OrbitalPlaneEngine` (radiance only; section 8.6).
+- Ladder with `num_stokes = 3`, derivatives with the ladder (rejected with a
+  message). Derivatives in 2D without the ladder, also with
+  `OrbitalPlaneEngine`, are in
+  `docs/specs/2026-12-10-curved-column-2d-derivatives-design.md`.
 - SO 2D at 590 directions (about 40 GB) was not run, so no 2D reference is
   converged to better than about 0.2 % of MS.
 
@@ -344,8 +346,9 @@ the time at roughly 30 MB per column and thread.
 
 The orbital engine builds one `Geometry2D` engine per time group, each with its
 own plane, local radius and sun vector, so it needed only its source check
-opened. Derivative-enabled `calculate_radiance` and `linearize` raise
-`NotImplementedError`; `calculate_radiance(..., derivatives=False)` works.
+opened. Derivatives came later (2D derivatives spec); with the ladder,
+derivative-enabled `calculate_radiance` and `linearize` raise
+`NotImplementedError` and `calculate_radiance(..., derivatives=False)` works.
 `LambertianSurface2D` reaches the source through the group's spatial albedo.
 
 Scene: track in the x-z plane at 0.5°, the levels of 8.1, limb rays from

@@ -124,14 +124,81 @@ TEST_CASE("Geometry2D curved column: the spatial albedo is local",
     }
 }
 
-TEST_CASE("Geometry2D curved column rejects derivatives",
+TEST_CASE("Geometry2D curved column: the Jacobian matches central "
+          "differences",
           "[curved_column][geometry2d]") {
     const auto geometry = make_geometry();
     const auto config = make_config();
-    sasktran2::atmosphere::Atmosphere<1> atmosphere(1, geometry, config, true);
-    fill(atmosphere, geometry);
-    atmosphere.surface().brdf_args().row(0).setConstant(0.3);
-    REQUIRE_THROWS_AS(radiance(geometry, config, atmosphere),
-                      std::invalid_argument);
+    Eigen::MatrixXd albedo(kHorizontal, 1);
+    albedo.col(0) = Eigen::VectorXd::LinSpaced(kHorizontal, 0.1, 0.4);
+    auto build = [&](bool derivatives) {
+        auto atmosphere =
+            std::make_unique<sasktran2::atmosphere::Atmosphere<1>>(
+                1, geometry, config, derivatives);
+        fill(*atmosphere, geometry);
+        atmosphere->surface().set_spatial_lambertian_albedo(albedo);
+        return atmosphere;
+    };
+    auto analytic = build(true);
+    sasktran2::viewinggeometry::ViewingGeometryContainer viewing;
+    make_viewing(viewing);
+    Sasktran2<1> engine(config, &geometry, viewing);
+    sasktran2::OutputIdealDense<1> output;
+    engine.calculate_radiance(*analytic, output);
+    const auto& jacobian = output.radiance().deriv;
+
+    const int size = static_cast<int>(geometry.size());
+    // extinction and ssa near the ground views and the tangent point, and
+    // the albedo nodes the ground views see
+    const int centre = kHorizontal / 2;
+    const std::vector<int> locations = {geometry.location_index(2, centre),
+                                        geometry.location_index(4, centre + 1),
+                                        geometry.location_index(1, 1)};
+    for (int which = 0; which < 3; ++which) {
+        for (int p : locations) {
+            CAPTURE(which, p);
+            auto perturbed = [&](double step) {
+                auto atmosphere = build(false);
+                if (which == 0) {
+                    atmosphere->storage().total_extinction(p, 0) += step;
+                } else if (which == 1) {
+                    atmosphere->storage().ssa(p, 0) += step;
+                }
+                return radiance(geometry, config, *atmosphere);
+            };
+            const double step =
+                which == 0 ? 1e-3 * analytic->storage().total_extinction(p, 0)
+                           : 1e-4;
+            if (which == 2) {
+                break; // the albedo below
+            }
+            const Eigen::VectorXd difference =
+                (perturbed(step) - perturbed(-step)) / (2.0 * step);
+            const int column = which * size + p;
+            for (int i = 0; i < difference.size(); ++i) {
+                CAPTURE(i, difference(i), jacobian(i, column));
+                REQUIRE(std::abs(jacobian(i, column) - difference(i)) <=
+                        1e-5 * difference.cwiseAbs().maxCoeff() + 1e-14);
+            }
+        }
+    }
+    const int surface_start = analytic->surface_deriv_start_index();
+    for (int h = 0; h < kHorizontal; ++h) {
+        CAPTURE(h);
+        auto perturbed = [&](double step) {
+            Eigen::MatrixXd shifted = albedo;
+            shifted(h, 0) += step;
+            auto atmosphere = build(false);
+            atmosphere->surface().set_spatial_lambertian_albedo(shifted);
+            return radiance(geometry, config, *atmosphere);
+        };
+        const Eigen::VectorXd difference =
+            (perturbed(1e-3) - perturbed(-1e-3)) / 2e-3;
+        for (int i = 0; i < difference.size(); ++i) {
+            CAPTURE(i, difference(i), jacobian(i, surface_start + h));
+            REQUIRE(std::abs(jacobian(i, surface_start + h) - difference(i)) <=
+                    1e-6 * output.radiance().value.cwiseAbs().maxCoeff());
+        }
+    }
 }
 #endif
