@@ -269,7 +269,10 @@ rays. Flux observers, diffuse-ray refraction, and solar-path refraction are not
 supported. The curved-column source's columns (``Config.num_sza`` per group)
 lie along each group's plane over the horizontal angles the lines of sight
 cross, and ``Config.curved_column_ladder_orders`` adds horizontal transport
-between them. Without the ladder it has derivatives: the eager Jacobian,
+between them. ``Config.curved_column_altitude_grid_m`` solves the source on
+coarser levels than the atmosphere's (the optical depth between them still
+comes from the atmosphere's grid), as ``successive_orders_altitude_grid_m``
+does for successive orders. Without the ladder it has derivatives: the eager Jacobian,
 ``linearize`` JVPs and VJPs. A limb line of sight sees the surface only through
 the columns, so a ``LambertianSurface2D`` weighting function is non-zero only
 at the albedo nodes next to a column. With the ladder it computes radiance

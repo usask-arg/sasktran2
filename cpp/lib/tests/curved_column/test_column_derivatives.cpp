@@ -1,8 +1,9 @@
 // Gate D1 (operator): the tangent of ColumnOperator::solve against central
 // finite differences, and the adjoint identity <J t, c> = <t, J^T c>, for
-// both solvers, with and without the derivative tables (set_derivatives());
-// the two sweeps against each other; and the iterative solve against the
-// dense one.
+// both solvers, with and without the derivative tables (set_derivatives()),
+// with the extinction at the levels and on its own altitudes
+// (set_extinction_altitudes()); the two sweeps against each other; and the
+// iterative solve against the dense one.
 
 #include "../../curved_column/column_operator.h"
 #include "../../curved_column/ray_set.h"
@@ -27,12 +28,39 @@ namespace {
         return z;
     }
 
+    /** Extinction altitudes: none (the levels), every 2.5 km (four
+     *  intervals per layer), and every 3 km from -1 km (not on the levels,
+     *  past both ends). */
+    enum class Grid { levels, fine, offset };
+
+    Eigen::VectorXd extinction_altitudes(Grid grid) {
+        switch (grid) {
+        case Grid::fine:
+            return Eigen::VectorXd::LinSpaced(17, 0.0, 40e3);
+        case Grid::offset:
+            return Eigen::VectorXd::LinSpaced(15, -1e3, 41e3);
+        default:
+            return Eigen::VectorXd();
+        }
+    }
+
     /** Four stored orders; order 3 of a1 and (vector) a2 at order 1 are
-     *  zero somewhere, so their components are pruned but differentiable. */
-    ColumnOptics optics(int num_stokes) {
+     *  zero somewhere, so their components are pruned but differentiable.
+     *  With extinction altitudes, an extinction that is not linear between
+     *  the levels. */
+    ColumnOptics optics(int num_stokes, Grid grid = Grid::levels) {
         ColumnOptics o;
         o.extinction.resize(5);
         o.extinction << 4e-5, 2e-5, 9e-6, 3e-6, 1e-6;
+        if (grid != Grid::levels) {
+            const Eigen::VectorXd z = extinction_altitudes(grid);
+            o.extinction.resize(z.size());
+            for (Eigen::Index i = 0; i < z.size(); ++i) {
+                o.extinction(i) =
+                    4e-5 * std::exp(-z(i) / 8e3) +
+                    6e-6 * std::exp(-0.5 * std::pow((z(i) - 21e3) / 3e3, 2));
+            }
+        }
         o.ssa.resize(5);
         o.ssa << 0.90, 0.92, 0.85, 0.96, 0.98;
         o.legendre.setZero(4, 5);
@@ -96,9 +124,13 @@ namespace {
     std::vector<ColumnSolution> solve(const RaySet& rays, const ColumnOptics& o,
                                       const Setup& s, int num_stokes, int cap,
                                       Solver solver,
-                                      ColumnOperator* keep = nullptr) {
+                                      ColumnOperator* keep = nullptr,
+                                      Grid grid = Grid::levels) {
         ColumnOperator local(rays, num_stokes);
         ColumnOperator& op = keep != nullptr ? *keep : local;
+        if (grid != Grid::levels) {
+            op.set_extinction_altitudes(extinction_altitudes(grid));
+        }
         op.set_solver(solver);
         // tight enough that the adjoint identity holds to 1e-12
         op.set_tolerance(1e-14);
@@ -150,12 +182,12 @@ namespace {
                            Eigen::MatrixXd& d_transmission, const Setup& s) {
         std::uniform_real_distribution<double> u(-1.0, 1.0);
         ColumnOptics d;
-        d.extinction.setZero(5);
+        d.extinction.setZero(o.extinction.size());
         d.ssa.setZero(5);
         d_transmission.setZero(5, s.cos_sza.size());
         const bool all = part == Part::all;
         if (all || part == Part::extinction) {
-            for (int j = 0; j < 5; ++j) {
+            for (Eigen::Index j = 0; j < o.extinction.size(); ++j) {
                 d.extinction(j) = u(rng) * o.extinction(j);
             }
         }
@@ -240,15 +272,16 @@ namespace {
         return total;
     }
 
-    void check(int num_stokes, int cap, Part part, Solver solver, bool tables) {
+    void check(int num_stokes, int cap, Part part, Solver solver, bool tables,
+               Grid grid = Grid::levels) {
         const RaySet rays(6372000.0, altitudes(), 4);
-        const ColumnOptics base = optics(num_stokes);
+        const ColumnOptics base = optics(num_stokes, grid);
         const Setup s = setup();
         std::mt19937 rng(17 + static_cast<int>(part) + 10 * num_stokes + cap);
         ColumnOperator op(rays, num_stokes);
         op.set_derivatives(tables);
         const auto solutions =
-            solve(rays, base, s, num_stokes, cap, solver, &op);
+            solve(rays, base, s, num_stokes, cap, solver, &op, grid);
         Eigen::MatrixXd d_transmission;
         const ColumnOptics d = direction(base, part, rng, d_transmission, s);
         std::vector<ColumnSolution> tangent;
@@ -261,10 +294,10 @@ namespace {
         Setup minus = s;
         plus.transmission += h * d_transmission;
         minus.transmission -= h * d_transmission;
-        const auto up =
-            solve(rays, axpy(base, h, d), plus, num_stokes, cap, solver);
-        const auto down =
-            solve(rays, axpy(base, -h, d), minus, num_stokes, cap, solver);
+        const auto up = solve(rays, axpy(base, h, d), plus, num_stokes, cap,
+                              solver, nullptr, grid);
+        const auto down = solve(rays, axpy(base, -h, d), minus, num_stokes, cap,
+                                solver, nullptr, grid);
         for (size_t k = 0; k < solutions.size(); ++k) {
             for (size_t m = 0; m < solutions[k].psi.size(); ++m) {
                 const Eigen::MatrixXd fd =
@@ -275,6 +308,7 @@ namespace {
                     (tangent[k].psi[m] - fd).cwiseAbs().maxCoeff();
                 INFO("stokes " << num_stokes << " cap " << cap << " part "
                                << static_cast<int>(part) << " tables " << tables
+                               << " grid " << static_cast<int>(grid)
                                << " column " << k << " mode " << m << " error "
                                << error << " scale " << scale << " fd max "
                                << fd.cwiseAbs().maxCoeff());
@@ -326,59 +360,140 @@ TEST_CASE("curved column operator tangent matches finite differences",
     }
 }
 
+TEST_CASE("curved column tangent matches finite differences with its own "
+          "extinction altitudes",
+          "[curved_column]") {
+    for (Grid grid : {Grid::fine, Grid::offset}) {
+        for (int num_stokes : {1, 3}) {
+            for (Part part : {Part::extinction, Part::all}) {
+                for (Solver solver : {Solver::iterative, Solver::dense}) {
+                    for (bool tables : {false, true}) {
+                        check(num_stokes, 1000, part, solver, tables, grid);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("curved column extinction altitudes reduce to the levels",
+          "[curved_column]") {
+    // The levels themselves give the default operator exactly, and finer
+    // altitudes with the extinction interpolated linearly from the levels
+    // give the same transport to rounding.
+    const RaySet rays(6372000.0, altitudes(), 4);
+    const Setup s = setup();
+    for (int num_stokes : {1, 3}) {
+        const ColumnOptics base = optics(num_stokes);
+        const auto reference =
+            solve(rays, base, s, num_stokes, 1000, Solver::iterative);
+        ColumnOperator same(rays, num_stokes);
+        same.set_extinction_altitudes(altitudes());
+        const auto exact =
+            solve(rays, base, s, num_stokes, 1000, Solver::iterative, &same);
+        ColumnOptics fine = base;
+        const Eigen::VectorXd z = extinction_altitudes(Grid::fine);
+        fine.extinction.resize(z.size());
+        for (Eigen::Index i = 0; i < z.size(); ++i) {
+            const int j = std::min(static_cast<int>(z(i) / 10e3), 3);
+            const double f = (z(i) - 10e3 * j) / 10e3;
+            fine.extinction(i) =
+                (1.0 - f) * base.extinction(j) + f * base.extinction(j + 1);
+        }
+        const auto interpolated = solve(rays, fine, s, num_stokes, 1000,
+                                        Solver::iterative, nullptr, Grid::fine);
+        for (size_t k = 0; k < reference.size(); ++k) {
+            for (size_t m = 0; m < reference[k].psi.size(); ++m) {
+                const Eigen::MatrixXd& psi = reference[k].psi[m];
+                const double scale = std::max(psi.cwiseAbs().maxCoeff(), 1e-30);
+                INFO("stokes " << num_stokes << " column " << k << " mode "
+                               << m);
+                REQUIRE((exact[k].psi[m] - psi).cwiseAbs().maxCoeff() == 0.0);
+                REQUIRE((interpolated[k].psi[m] - psi).cwiseAbs().maxCoeff() <=
+                        1e-11 * scale);
+            }
+        }
+    }
+}
+
+TEST_CASE("curved column extinction altitudes are checked", "[curved_column]") {
+    const RaySet rays(6372000.0, altitudes(), 4);
+    ColumnOperator op(rays, 1);
+    REQUIRE(op.num_extinction() == 5);
+    Eigen::VectorXd z(3);
+    z << 0.0, 20e3, 20e3;
+    REQUIRE_THROWS_AS(op.set_extinction_altitudes(z), std::invalid_argument);
+    z << 1e3, 20e3, 40e3; // starts above the surface
+    REQUIRE_THROWS_AS(op.set_extinction_altitudes(z), std::invalid_argument);
+    z << 0.0, 20e3, 39e3; // ends below the top level
+    REQUIRE_THROWS_AS(op.set_extinction_altitudes(z), std::invalid_argument);
+    REQUIRE(op.num_extinction() == 5);
+    z << 0.0, 20e3, 40e3;
+    op.set_extinction_altitudes(z);
+    REQUIRE(op.num_extinction() == 3);
+    // the optics must then have three extinctions
+    REQUIRE_THROWS_AS(op.build(optics(1)), std::invalid_argument);
+}
+
 TEST_CASE("curved column derivative tables match the sub-step sweeps",
           "[curved_column]") {
     const RaySet rays(6372000.0, altitudes(), 4);
     const Setup s = setup();
-    for (int num_stokes : {1, 3}) {
-        for (int cap : {1000, 2}) {
-            const ColumnOptics base = optics(num_stokes);
-            std::mt19937 rng(5 + num_stokes + cap);
-            Eigen::MatrixXd d_transmission;
-            const ColumnOptics d =
-                direction(base, Part::all, rng, d_transmission, s);
-            std::vector<ColumnSolution> tangent[2];
-            ColumnOptics gradient[2];
-            Eigen::MatrixXd transmission_gradient[2];
-            std::vector<ColumnSolution> cotangent;
-            for (int tables = 0; tables < 2; ++tables) {
-                ColumnOperator op(rays, num_stokes);
-                op.set_derivatives(tables == 1);
-                const auto solutions = solve(rays, base, s, num_stokes, cap,
-                                             Solver::iterative, &op);
-                if (tables == 0) {
-                    cotangent = random_like(solutions, rng);
+    for (Grid grid : {Grid::levels, Grid::offset}) {
+        for (int num_stokes : {1, 3}) {
+            for (int cap : {1000, 2}) {
+                const ColumnOptics base = optics(num_stokes, grid);
+                std::mt19937 rng(5 + num_stokes + cap);
+                Eigen::MatrixXd d_transmission;
+                const ColumnOptics d =
+                    direction(base, Part::all, rng, d_transmission, s);
+                std::vector<ColumnSolution> tangent[2];
+                ColumnOptics gradient[2];
+                Eigen::MatrixXd transmission_gradient[2];
+                std::vector<ColumnSolution> cotangent;
+                for (int tables = 0; tables < 2; ++tables) {
+                    ColumnOperator op(rays, num_stokes);
+                    op.set_derivatives(tables == 1);
+                    const auto solutions = solve(rays, base, s, num_stokes, cap,
+                                                 Solver::iterative, &op, grid);
+                    if (tables == 0) {
+                        cotangent = random_like(solutions, rng);
+                    }
+                    op.solve_tangent(s.cos_sza, s.transmission, solutions, d,
+                                     d_transmission, tangent[tables]);
+                    op.solve_adjoint(s.cos_sza, s.transmission, solutions,
+                                     cotangent, gradient[tables],
+                                     transmission_gradient[tables]);
                 }
-                op.solve_tangent(s.cos_sza, s.transmission, solutions, d,
-                                 d_transmission, tangent[tables]);
-                op.solve_adjoint(s.cos_sza, s.transmission, solutions,
-                                 cotangent, gradient[tables],
-                                 transmission_gradient[tables]);
-            }
-            auto close = [](const Eigen::MatrixXd& a,
-                            const Eigen::MatrixXd& b) {
-                const double scale = std::max(b.cwiseAbs().maxCoeff(), 1e-300);
-                return (a - b).cwiseAbs().maxCoeff() <= 1e-12 * scale;
-            };
-            INFO("stokes " << num_stokes << " cap " << cap);
-            for (size_t k = 0; k < tangent[0].size(); ++k) {
-                for (size_t m = 0; m < tangent[0][k].psi.size(); ++m) {
-                    REQUIRE(close(tangent[1][k].psi[m], tangent[0][k].psi[m]));
+                auto close = [](const Eigen::MatrixXd& a,
+                                const Eigen::MatrixXd& b) {
+                    const double scale =
+                        std::max(b.cwiseAbs().maxCoeff(), 1e-300);
+                    return (a - b).cwiseAbs().maxCoeff() <= 1e-12 * scale;
+                };
+                INFO("stokes " << num_stokes << " cap " << cap << " grid "
+                               << static_cast<int>(grid));
+                for (size_t k = 0; k < tangent[0].size(); ++k) {
+                    for (size_t m = 0; m < tangent[0][k].psi.size(); ++m) {
+                        REQUIRE(
+                            close(tangent[1][k].psi[m], tangent[0][k].psi[m]));
+                    }
                 }
-            }
-            REQUIRE(close(gradient[1].extinction, gradient[0].extinction));
-            REQUIRE(close(gradient[1].ssa, gradient[0].ssa));
-            REQUIRE(close(gradient[1].legendre, gradient[0].legendre));
-            REQUIRE(close(transmission_gradient[1], transmission_gradient[0]));
-            for (size_t m = 0; m < gradient[0].brdf.size(); ++m) {
-                REQUIRE(close(gradient[1].brdf[m], gradient[0].brdf[m]));
-                REQUIRE(close(gradient[1].brdf_solar[m],
-                              gradient[0].brdf_solar[m]));
-            }
-            if (num_stokes == 3) {
-                REQUIRE(close(gradient[1].a2, gradient[0].a2));
-                REQUIRE(close(gradient[1].a3, gradient[0].a3));
-                REQUIRE(close(gradient[1].b1, gradient[0].b1));
+                REQUIRE(close(gradient[1].extinction, gradient[0].extinction));
+                REQUIRE(close(gradient[1].ssa, gradient[0].ssa));
+                REQUIRE(close(gradient[1].legendre, gradient[0].legendre));
+                REQUIRE(
+                    close(transmission_gradient[1], transmission_gradient[0]));
+                for (size_t m = 0; m < gradient[0].brdf.size(); ++m) {
+                    REQUIRE(close(gradient[1].brdf[m], gradient[0].brdf[m]));
+                    REQUIRE(close(gradient[1].brdf_solar[m],
+                                  gradient[0].brdf_solar[m]));
+                }
+                if (num_stokes == 3) {
+                    REQUIRE(close(gradient[1].a2, gradient[0].a2));
+                    REQUIRE(close(gradient[1].a3, gradient[0].a3));
+                    REQUIRE(close(gradient[1].b1, gradient[0].b1));
+                }
             }
         }
     }
@@ -390,12 +505,14 @@ TEST_CASE("curved column multi-set adjoint matches one set at a time",
     const Setup s = setup();
     for (int num_stokes : {1, 3}) {
         for (bool tables : {false, true}) {
-            const ColumnOptics base = optics(num_stokes);
+            // with the tables, the extinction on its own altitudes
+            const Grid grid = tables ? Grid::offset : Grid::levels;
+            const ColumnOptics base = optics(num_stokes, grid);
             std::mt19937 rng(23 + num_stokes);
             ColumnOperator op(rays, num_stokes);
             op.set_derivatives(tables);
-            const auto solutions =
-                solve(rays, base, s, num_stokes, 1000, Solver::iterative, &op);
+            const auto solutions = solve(rays, base, s, num_stokes, 1000,
+                                         Solver::iterative, &op, grid);
             // set 1 and set 2 each miss one column, as a line of sight does
             std::vector<std::vector<ColumnSolution>> sets;
             for (int g = 0; g < 3; ++g) {

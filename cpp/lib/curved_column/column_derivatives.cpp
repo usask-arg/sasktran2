@@ -265,14 +265,16 @@ namespace sasktran2::curved_column {
                     double d_trans = 0.0;
                     d_c.assign(q1 - q0, 0.0);
                     if (d_extinction != nullptr) {
-                        const double dk0 = (*d_extinction)(j0);
-                        const double dk1 = (*d_extinction)(j0 + 1);
+                        const int a = m_layer_ext_first[j0];
                         const double dt = m_seg_dt[s];
                         d_dtau.resize(q1 - q0);
                         double total = 0.0;
                         for (int q = q0; q < q1; ++q) {
-                            const double f = m_sub_frac[q];
-                            d_dtau[q - q0] = ((1.0 - f) * dk0 + f * dk1) * dt;
+                            const int t = a + m_sub_ext[q];
+                            const double e = m_sub_efrac[q];
+                            d_dtau[q - q0] = ((1.0 - e) * (*d_extinction)(t) +
+                                              e * (*d_extinction)(t + 1)) *
+                                             dt;
                             total += d_dtau[q - q0];
                         }
                         d_trans = -trans * total;
@@ -442,19 +444,17 @@ namespace sasktran2::curved_column {
                 // dtau_bar_q = dc_q c_bar_q - sum_{q' < q} c_q' c_bar_q'
                 //              - trans trans_bar
                 const double dt = m_seg_dt[s];
+                const int a = m_layer_ext_first[j0];
                 double before = 0.0;
-                double k0_bar = 0.0;
-                double k1_bar = 0.0;
                 for (int q = q0; q < q1; ++q) {
                     const double dtau_bar = m_sub_dc[q] * c_bar[q - q0] -
                                             before - trans * trans_bar;
                     before += m_sub_c[q] * c_bar[q - q0];
-                    const double f = m_sub_frac[q];
-                    k0_bar += dtau_bar * (1.0 - f) * dt;
-                    k1_bar += dtau_bar * f * dt;
+                    const int t = a + m_sub_ext[q];
+                    const double e = m_sub_efrac[q];
+                    extinction_bar(t) += dtau_bar * (1.0 - e) * dt;
+                    extinction_bar(t + 1) += dtau_bar * e * dt;
                 }
-                extinction_bar(j0) += k0_bar;
-                extinction_bar(j0 + 1) += k1_bar;
                 path_bar = trans * path_bar +
                            radiance_bar.row(m_node_slot[m_rays.seg_from()[s]]);
             }
@@ -486,9 +486,10 @@ namespace sasktran2::curved_column {
                       "transmission and its tangent num_levels x columns");
         require_shape(static_cast<int>(solutions.size()) == num_columns,
                       "one solution per column");
-        require_shape(d_optics.extinction.size() == n &&
+        require_shape(d_optics.extinction.size() == num_extinction() &&
                           d_optics.ssa.size() == n,
-                      "extinction and ssa tangents per level");
+                      "extinction tangent per extinction altitude and ssa "
+                      "tangent per level");
         for (const Eigen::MatrixXd* greek :
              {&d_optics.legendre, &d_optics.a2, &d_optics.a3, &d_optics.b1}) {
             require_shape(greek->rows() == 0 || greek->cols() == n,
@@ -672,8 +673,7 @@ namespace sasktran2::curved_column {
         work.forcing_rows = work.forcing;
         work.sigma.assign(num_legendre, {});
         work.forward.assign(num_legendre, {});
-        work.along_lo.assign(num_legendre, {});
-        work.along_hi.assign(num_legendre, {});
+        work.along.assign(num_legendre, {});
         Eigen::MatrixXd source;
         for (int m = 0; m < num_legendre; ++m) {
             const int components = num_components(m);
@@ -706,9 +706,9 @@ namespace sasktran2::curved_column {
             terms.num_orders = num_orders;
             terms.components = components;
             if (has_derivative_tables(terms)) {
-                table_forward(
-                    terms, sigma, surface > 0 ? work.boundary[m] : RowMatrix(),
-                    work.forward[m], work.along_lo[m], work.along_hi[m]);
+                table_forward(terms, sigma,
+                              surface > 0 ? work.boundary[m] : RowMatrix(),
+                              work.forward[m], work.along[m]);
             }
         }
     }
@@ -765,7 +765,7 @@ namespace sasktran2::curved_column {
         d_transmission.resize(groups);
         for (int g = 0; g < groups; ++g) {
             ColumnOptics& gradient = gradients[g];
-            gradient.extinction.setZero(n);
+            gradient.extinction.setZero(num_extinction());
             gradient.ssa.setZero(n);
             gradient.legendre.setZero(num_legendre, n);
             if (vector) {
@@ -860,11 +860,10 @@ namespace sasktran2::curved_column {
                     boundary_bar.setZero(m_rays.num_core(), wide);
                 }
                 Eigen::MatrixXd extinction_bar =
-                    Eigen::MatrixXd::Zero(n, groups);
+                    Eigen::MatrixXd::Zero(num_extinction(), groups);
                 if (has_derivative_tables(terms)) {
                     table_adjoint_rows(terms, column, group, work->forward[m],
-                                       work->along_lo[m], work->along_hi[m],
-                                       radiance_bar, &sigma_bar,
+                                       work->along[m], radiance_bar, &sigma_bar,
                                        surface > 0 ? &boundary_bar : nullptr,
                                        extinction_bar);
                 } else {
@@ -897,7 +896,7 @@ namespace sasktran2::curved_column {
                                                      num_columns);
                         }
                         Eigen::VectorXd set_extinction_bar =
-                            Eigen::VectorXd::Zero(n);
+                            Eigen::VectorXd::Zero(num_extinction());
                         sweep_adjoint(terms, sigma, boundary, set_bar,
                                       &set_sigma_bar,
                                       surface > 0 ? &set_boundary_bar : nullptr,
@@ -964,7 +963,8 @@ namespace sasktran2::curved_column {
         // F = H Y
         const RowMatrix sources_bar = isotropic_sweep_transpose(forcing_bar);
         {
-            Eigen::MatrixXd extinction_bar = Eigen::MatrixXd::Zero(n, groups);
+            Eigen::MatrixXd extinction_bar =
+                Eigen::MatrixXd::Zero(num_extinction(), groups);
             SweepTerms isotropic;
             isotropic.isotropic = true;
             const RowMatrix& forcing_bar_rows = forcing_bar;
@@ -991,7 +991,7 @@ namespace sasktran2::curved_column {
                         }
                     }
                     Eigen::VectorXd set_extinction_bar =
-                        Eigen::VectorXd::Zero(n);
+                        Eigen::VectorXd::Zero(num_extinction());
                     sweep_adjoint(isotropic, work->sources, RowMatrix(),
                                   set_bar, nullptr, nullptr, set_extinction_bar,
                                   nullptr);

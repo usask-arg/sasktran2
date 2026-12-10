@@ -20,8 +20,14 @@ NUM_MOMENTS = 6
 _H, _Z = np.meshgrid(HORIZONTAL, ALTITUDES_M, indexing="ij")
 
 
-def _config(num_stokes=1, delta_m_scaling=False, num_threads=1):
+# curved-column levels off the atmosphere's altitudes (levels="coarse")
+COARSE_LEVELS_M = np.array([0.0, 6_000.0, 13_000.0, 22_000.0, 31_000.0, 40_000.0])
+
+
+def _config(num_stokes=1, delta_m_scaling=False, num_threads=1, levels=None):
     config = sk.Config()
+    if levels == "coarse":
+        config.curved_column_altitude_grid_m = COARSE_LEVELS_M
     config.num_threads = num_threads
     config.num_stokes = num_stokes
     config.num_streams = 4
@@ -86,8 +92,10 @@ def _atmosphere(geometry, config, *, calculate_derivatives=False, shift=None):
     return atmosphere
 
 
-def _linearization(num_stokes, delta_m_scaling, num_threads=1, threading_model=None):
-    config = _config(num_stokes, delta_m_scaling, num_threads)
+def _linearization(
+    num_stokes, delta_m_scaling, num_threads=1, threading_model=None, levels=None
+):
+    config = _config(num_stokes, delta_m_scaling, num_threads, levels)
     if threading_model is not None:
         config.threading_model = threading_model
     geometry = _geometry()
@@ -135,13 +143,14 @@ def test_reports_native_linearization_backends():
     }
 
 
+@pytest.mark.parametrize("levels", [None, "coarse"])
 @pytest.mark.parametrize("delta_m_scaling", [False, True])
 @pytest.mark.parametrize("num_stokes", [1, 3])
 def test_native_products_match_jacobian_and_finite_differences(
-    num_stokes, delta_m_scaling
+    num_stokes, delta_m_scaling, levels
 ):
     config, geometry, engine, linearization = _linearization(
-        num_stokes, delta_m_scaling
+        num_stokes, delta_m_scaling, levels=levels
     )
     tangent, names = _tangent(linearization, num_stokes)
     jvp = linearization.jvp(tangent)

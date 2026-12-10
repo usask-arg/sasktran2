@@ -535,6 +535,20 @@ namespace sasktran2 {
             m_curved_column_ladder_orders = orders;
         }
 
+        /** Levels of the curved-column source in metres: the altitudes its
+         *  diffuse field is solved at and interpolated from.  Empty (the
+         *  default) uses the atmosphere's altitude grid.  Otherwise strictly
+         *  increasing from the atmosphere's lowest altitude to its highest;
+         *  the optical depth between the levels still comes from the
+         *  extinction on the atmosphere's grid. */
+        const std::vector<double>& curved_column_altitude_grid_m() const {
+            return m_curved_column_altitude_grid_m;
+        }
+        void
+        set_curved_column_altitude_grid_m(std::vector<double> altitude_grid_m) {
+            m_curved_column_altitude_grid_m = std::move(altitude_grid_m);
+        }
+
         /** Fixed-point damping in the interval (0, 1]. */
         double successive_orders_damping() const {
             return m_successive_orders_damping;
@@ -880,6 +894,7 @@ namespace sasktran2 {
         double m_successive_orders_absolute_tolerance = 1.0e-12;
         int m_successive_orders_anderson_depth = 3;
         int m_curved_column_ladder_orders = 0;
+        std::vector<double> m_curved_column_altitude_grid_m;
         double m_successive_orders_damping = 1.0;
         bool m_successive_orders_reduced_horizon_quadrature = true;
         bool m_successive_orders_legacy_interpolation = false;

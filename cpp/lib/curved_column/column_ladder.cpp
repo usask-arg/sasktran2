@@ -165,16 +165,13 @@ namespace sasktran2::curved_column {
         std::vector<double> weight_from(num_segments);
         std::vector<double> weight_to(num_segments);
         for (int s = 0; s < num_segments; ++s) {
-            const int j0 = m_rays.seg_layer()[s];
-            const double k0 = m_extinction(j0);
-            const double dk = m_extinction(j0 + 1) - k0;
             const double dt = m_seg_dt[s];
             const int q0 = m_seg_ptr[s];
             const int q1 = m_seg_ptr[s + 1];
             double wa = 0.0;
             double wb = 0.0;
             for (int q = q0; q < q1; ++q) {
-                const double dtau = (k0 + dk * m_sub_frac[q]) * dt;
+                const double dtau = m_sub_dtau[q];
                 const double w =
                     dtau > 1e-10 ? m_sub_c[q] * dt / dtau : m_sub_dc[q] * dt;
                 const double x = (q - q0 + 0.5) / (q1 - q0);

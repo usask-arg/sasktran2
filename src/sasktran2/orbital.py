@@ -144,6 +144,8 @@ def _structural_config_signature(config: sk.Config) -> tuple:
         "successive_orders_legacy_interpolation",
         "successive_orders_altitude_grid_m",
         "successive_orders_horizontal_angle_grid_radians",
+        "curved_column_ladder_orders",
+        "curved_column_altitude_grid_m",
         "init_successive_orders_with_discrete_ordinates",
         "num_successive_order_points",
         "num_successive_orders_incoming",

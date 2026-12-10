@@ -194,7 +194,7 @@ namespace sasktran2::curved_column {
                 const sasktran2::raytracing::RayTracerBase& raytracer,
                 const sasktran2::Geometry1D& geometry)
                 : m_raytracer(&raytracer), m_geometry(geometry),
-                  m_altitudes(geometry.altitude_grid().grid()) {
+                  m_atmosphere_altitudes(geometry.altitude_grid().grid()) {
                 if (geometry.coordinates().geometry_type() !=
                     sasktran2::geometrytype::spherical) {
                     throw std::invalid_argument(
@@ -210,7 +210,7 @@ namespace sasktran2::curved_column {
                 const sasktran2::Geometry2D& geometry)
                 : m_raytracer_2d(&raytracer), m_geometry(geometry),
                   m_geometry_2d(&geometry),
-                  m_altitudes(geometry.altitude_grid().grid()) {
+                  m_atmosphere_altitudes(geometry.altitude_grid().grid()) {
                 if (geometry.coordinates().geometry_type() !=
                     sasktran2::geometrytype::spherical) {
                     throw std::invalid_argument(
@@ -227,6 +227,7 @@ namespace sasktran2::curved_column {
                         "curved_column_ladder_orders requires num_stokes = 1");
                 }
                 m_num_sub = m_ladder_orders > 0 ? kLadderSub : 1;
+                set_levels(config.curved_column_altitude_grid_m());
                 m_config = &config;
                 m_thread_storage.resize(config.num_threads());
                 m_ray_storage.resize(config.num_threads());
@@ -473,9 +474,28 @@ namespace sasktran2::curved_column {
             void expand_los(const ThreadStorage& storage, int wavelidx,
                             int deriv, int num_modes,
                             std::vector<Eigen::MatrixXd>& los) const;
-            /** The operator optics at the levels from the atmosphere storage:
-             *  at the levels (1D, weights null) or interpolated in horizontal
-             *  angle (2D: scattering-weighted ssa, moments and f). */
+            /** The levels (Config::curved_column_altitude_grid_m(), empty
+             *  for the atmosphere's grid) and m_level_weights. */
+            void set_levels(const std::vector<double>& altitude_grid_m);
+            /** The atmosphere locations that make up level j, with their
+             *  weights: its altitudes (m_level_weights) and, in 2D, the
+             *  horizontal weights (null in 1D). */
+            void level_locations(
+                int j, const std::vector<std::pair<int, double>>* weights,
+                std::vector<std::pair<int, double>>& locations) const;
+            /** The same for altitude a of the atmosphere grid, the
+             *  operator's extinction altitudes. */
+            void altitude_locations(
+                int a, const std::vector<std::pair<int, double>>* weights,
+                std::vector<std::pair<int, double>>& locations) const;
+            /** The operator optics from the atmosphere storage: the
+             *  extinction on the atmosphere's altitude grid, the
+             *  single-scatter albedo and moments at the levels, both
+             *  interpolated in horizontal angle with weights (2D; null in
+             *  1D).  Where a level takes several locations (between the
+             *  atmosphere's altitudes, or in 2D) its ssa and moments are
+             *  weighted by scattering, so that it scatters what the
+             *  atmosphere there scatters. */
             void fill_optics(
                 ColumnOptics& optics, int wavelidx, int num_used,
                 const std::vector<std::pair<int, double>>* weights) const;
@@ -494,20 +514,20 @@ namespace sasktran2::curved_column {
             /** Geometry2D: the surface parameters column k's BRDF depends
              *  on (a spatial albedo: the nodes in its weights). */
             std::vector<int> column_surface_derivatives(int k) const;
-            /** Geometry2D: tangent of column k's optics (fill_optics with
-             *  its weights) along a native tangent, without the surface. */
-            void
-            column_optics_tangent(int k, int wavelidx,
-                                  const ColumnOptics& optics,
-                                  Eigen::Ref<const Eigen::VectorXd> tangent,
-                                  ColumnOptics& d_optics) const;
-            /** Geometry2D: adds the native cotangent of column k's optics
-             *  (extinction, ssa and moments of gradient) to native. */
-            void
-            column_optics_adjoint(int k, int wavelidx,
-                                  const ColumnOptics& optics,
-                                  const ColumnOptics& gradient,
-                                  Eigen::Ref<Eigen::VectorXd> native) const;
+            /** Tangent of the optics fill_optics() makes with weights
+             *  along a native tangent, without the surface. */
+            void column_optics_tangent(
+                const std::vector<std::pair<int, double>>* weights,
+                int wavelidx, const ColumnOptics& optics,
+                Eigen::Ref<const Eigen::VectorXd> tangent,
+                ColumnOptics& d_optics) const;
+            /** Adds the native cotangent of those optics (extinction, ssa
+             *  and moments of gradient) to native. */
+            void column_optics_adjoint(
+                const std::vector<std::pair<int, double>>* weights,
+                int wavelidx, const ColumnOptics& optics,
+                const ColumnOptics& gradient,
+                Eigen::Ref<Eigen::VectorXd> native) const;
             /** Geometry2D: pulls cotangents of column k's table (bars[g],
              *  per mode) and of its ground radiance (ground_bar.col(g), per
              *  ground line of sight) back to the native parameters, adding
@@ -666,7 +686,13 @@ namespace sasktran2::curved_column {
             const sasktran2::Geometry& m_geometry;
             /** null for Geometry1D */
             const sasktran2::Geometry2D* m_geometry_2d = nullptr;
+            /** The atmosphere's altitude grid, the levels, and per level
+             *  its (atmosphere altitude, weight) pairs: one (j, 1) each
+             *  when the levels are the atmosphere's. */
+            Eigen::VectorXd m_atmosphere_altitudes;
             Eigen::VectorXd m_altitudes;
+            std::vector<std::vector<std::pair<int, double>>> m_level_weights;
+            bool m_own_levels = false;
             const sasktran2::Config* m_config = nullptr;
             const sasktran2::atmosphere::Atmosphere<NSTOKES>* m_atmosphere =
                 nullptr;
@@ -1085,7 +1111,12 @@ namespace sasktran2::curved_column {
                 storage.op = std::make_unique<ColumnOperator>(*m_rays, NSTOKES,
                                                               kMaxSubstep);
                 storage.op->set_max_source_legendre(m_config->num_do_streams());
-                storage.optics.extinction.resize(num_levels);
+                if (m_own_levels) {
+                    storage.op->set_extinction_altitudes(
+                        (m_atmosphere_altitudes.array() - altitudes(0))
+                            .matrix());
+                }
+                storage.optics.extinction.resize(m_atmosphere_altitudes.size());
                 storage.optics.ssa.resize(num_levels);
                 storage.transmission.resize(num_levels, num_solve);
                 storage.coefficients.resize(num_columns);
@@ -1239,7 +1270,9 @@ namespace sasktran2::curved_column {
             // (scattering_assembler.cpp) do.  The single-scatter source keeps
             // the full phase matrix (TMS).
             const int delta_m_order = atmosphere.applied_f_order;
-            optics.extinction.resize(num_levels);
+            const int num_altitudes =
+                static_cast<int>(m_atmosphere_altitudes.size());
+            optics.extinction.resize(num_altitudes);
             optics.ssa.resize(num_levels);
             optics.legendre.resize(num_used, num_levels);
             if constexpr (NSTOKES == 3) {
@@ -1277,32 +1310,38 @@ namespace sasktran2::curved_column {
                 optics.a3.setZero();
                 optics.b1.setZero();
             }
+            std::vector<std::pair<int, double>> locations;
+            // extinction linear in horizontal angle
+            for (int a = 0; a < num_altitudes; ++a) {
+                altitude_locations(a, weights, locations);
+                double extinction = 0.0;
+                for (const auto& [p, w] : locations) {
+                    extinction += w * atmosphere.total_extinction(p, wavelidx);
+                }
+                optics.extinction(a) = extinction;
+            }
             for (int j = 0; j < num_levels; ++j) {
-                if (weights == nullptr) {
-                    optics.extinction(j) =
-                        atmosphere.total_extinction(j, wavelidx);
-                    optics.ssa(j) = atmosphere.ssa(j, wavelidx);
-                    add_moments(j, j, 1.0);
+                level_locations(j, weights, locations);
+                if (locations.size() == 1 && locations[0].second == 1.0) {
+                    const int p = locations[0].first;
+                    optics.ssa(j) = atmosphere.ssa(p, wavelidx);
+                    add_moments(j, p, 1.0);
                     continue;
                 }
-                // Extinction linear in horizontal angle; the single-scatter
-                // albedo and the moments weighted by scattering, so that the
-                // column scatters what the atmosphere there scatters.
+                // the single-scatter albedo and the moments weighted by
+                // scattering
                 double extinction = 0.0;
                 double scattering = 0.0;
                 double ssa = 0.0;
-                for (const auto& [h, w] : *weights) {
-                    const int p = m_geometry_2d->location_index(j, h);
+                for (const auto& [p, w] : locations) {
                     const double e = atmosphere.total_extinction(p, wavelidx);
                     extinction += w * e;
                     scattering += w * e * atmosphere.ssa(p, wavelidx);
                     ssa += w * atmosphere.ssa(p, wavelidx);
                 }
-                optics.extinction(j) = extinction;
                 optics.ssa(j) =
                     extinction > 0.0 ? scattering / extinction : ssa;
-                for (const auto& [h, w] : *weights) {
-                    const int p = m_geometry_2d->location_index(j, h);
+                for (const auto& [p, w] : locations) {
                     const double factor =
                         scattering > 0.0
                             ? w * atmosphere.total_extinction(p, wavelidx) *
@@ -1310,6 +1349,93 @@ namespace sasktran2::curved_column {
                             : w;
                     add_moments(j, p, factor);
                 }
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::set_levels(
+            const std::vector<double>& altitude_grid_m) {
+            const Eigen::VectorXd& atmosphere = m_atmosphere_altitudes;
+            const int n = static_cast<int>(atmosphere.size());
+            m_own_levels = !altitude_grid_m.empty();
+            if (!m_own_levels) {
+                m_altitudes = atmosphere;
+                m_level_weights.resize(n);
+                for (int j = 0; j < n; ++j) {
+                    m_level_weights[j].assign(1, {j, 1.0});
+                }
+                return;
+            }
+            const int num_levels = static_cast<int>(altitude_grid_m.size());
+            // within this of the atmosphere's ends [m] counts as at them
+            constexpr double slack = 1e-3;
+            if (num_levels < 2 ||
+                std::abs(altitude_grid_m.front() - atmosphere(0)) > slack ||
+                std::abs(altitude_grid_m.back() - atmosphere(n - 1)) > slack) {
+                throw std::invalid_argument(
+                    "curved_column_altitude_grid_m must run from the "
+                    "atmosphere's lowest altitude to its highest");
+            }
+            m_altitudes = Eigen::Map<const Eigen::VectorXd>(
+                altitude_grid_m.data(), num_levels);
+            m_altitudes(0) = atmosphere(0);
+            m_altitudes(num_levels - 1) = atmosphere(n - 1);
+            for (int j = 1; j < num_levels; ++j) {
+                if (!(m_altitudes(j) > m_altitudes(j - 1))) {
+                    throw std::invalid_argument(
+                        "curved_column_altitude_grid_m must be strictly "
+                        "increasing");
+                }
+            }
+            // linear in altitude between the atmosphere's altitudes, as
+            // the atmosphere is
+            m_level_weights.assign(num_levels, {});
+            int a = 0;
+            for (int j = 0; j < num_levels; ++j) {
+                const double z = m_altitudes(j);
+                while (a + 2 < n && atmosphere(a + 1) <= z) {
+                    ++a;
+                }
+                const double f = std::clamp(
+                    (z - atmosphere(a)) / (atmosphere(a + 1) - atmosphere(a)),
+                    0.0, 1.0);
+                if (f < 1.0) {
+                    m_level_weights[j].emplace_back(a, 1.0 - f);
+                }
+                if (f > 0.0) {
+                    m_level_weights[j].emplace_back(a + 1, f);
+                }
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::level_locations(
+            int j, const std::vector<std::pair<int, double>>* weights,
+            std::vector<std::pair<int, double>>& locations) const {
+            locations.clear();
+            for (const auto& [a, v] : m_level_weights[j]) {
+                if (weights == nullptr) {
+                    locations.emplace_back(a, v);
+                    continue;
+                }
+                for (const auto& [h, w] : *weights) {
+                    locations.emplace_back(m_geometry_2d->location_index(a, h),
+                                           v * w);
+                }
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::altitude_locations(
+            int a, const std::vector<std::pair<int, double>>* weights,
+            std::vector<std::pair<int, double>>& locations) const {
+            locations.clear();
+            if (weights == nullptr) {
+                locations.emplace_back(a, 1.0);
+                return;
+            }
+            for (const auto& [h, w] : *weights) {
+                locations.emplace_back(m_geometry_2d->location_index(a, h), w);
             }
         }
 
@@ -1413,7 +1539,8 @@ namespace sasktran2::curved_column {
                     continue;
                 }
                 ColumnOptics d_optics;
-                column_optics_tangent(k, wavelidx, optics, *tangent, d_optics);
+                column_optics_tangent(&m_column_weights[k], wavelidx, optics,
+                                      *tangent, d_optics);
                 for (int d : column_surface_derivatives(k)) {
                     const double direction = (*tangent)(surface_start + d);
                     if (direction == 0.0) {
@@ -1519,17 +1646,22 @@ namespace sasktran2::curved_column {
             return result;
         }
 
-        // Column k at level j (fill_optics with weights w_h, location p of
-        // (j, h), e and s its extinction and ssa, L_h its truncated moments):
+        // Level j of fill_optics() with locations p and weights w (e and s
+        // the extinction and ssa at p, L_p its truncated moments):
         //   E = sum w e, S = sum w e s, ssa = S / E (E = 0: sum w s),
-        //   A = sum a_h L_h, a_h = w e s / S (S = 0: w).
+        //   A = sum a_p L_p, a_p = w e s / S (S = 0: w),
+        // or with one location of weight 1 its ssa and moments; and the
+        // extinction at altitude a the sum of w e over its locations.
         template <int NSTOKES>
         void CurvedColumnSource<NSTOKES>::column_optics_tangent(
-            int k, int wavelidx, const ColumnOptics& optics,
+            const std::vector<std::pair<int, double>>* weights, int wavelidx,
+            const ColumnOptics& optics,
             Eigen::Ref<const Eigen::VectorXd> tangent,
             ColumnOptics& d_optics) const {
             const auto& atmosphere = m_atmosphere->storage();
             const int num_levels = m_rays->num_levels();
+            const int num_altitudes =
+                static_cast<int>(m_atmosphere_altitudes.size());
             const int rows = static_cast<int>(optics.legendre.rows());
             constexpr int stack = NSTOKES == 1 ? 1 : 4;
             const int num_locations =
@@ -1538,7 +1670,7 @@ namespace sasktran2::curved_column {
             const int scat_start = m_atmosphere->scat_deriv_start_index();
             const int num_groups = m_atmosphere->num_scattering_deriv_groups();
             std::array<Eigen::MatrixXd*, 4> moments{};
-            d_optics.extinction.setZero(num_levels);
+            d_optics.extinction.setZero(num_altitudes);
             d_optics.ssa.setZero(num_levels);
             d_optics.legendre.setZero(rows, num_levels);
             moments[0] = &d_optics.legendre;
@@ -1552,15 +1684,48 @@ namespace sasktran2::curved_column {
             }
             d_optics.brdf.clear();
             d_optics.brdf_solar.clear();
-            const auto& weights = m_column_weights[k];
+            std::vector<std::pair<int, double>> locations;
+            for (int a = 0; a < num_altitudes; ++a) {
+                altitude_locations(a, weights, locations);
+                for (const auto& [p, w] : locations) {
+                    d_optics.extinction(a) += w * tangent(p);
+                }
+            }
+            // a times the moments' derivatives along the scattering groups
+            auto add_moments = [&](int j, int p, double a, double da) {
+                for (int c = 0; c < stack; ++c) {
+                    Eigen::MatrixXd& d_moment = *moments[c];
+                    for (int l = 0; l < rows; ++l) {
+                        double value =
+                            da != 0.0 ? da * truncated_moment(c, l, p, wavelidx)
+                                      : 0.0;
+                        for (int g = 0; g < num_groups; ++g) {
+                            const double direction =
+                                tangent(scat_start + g * num_locations + p);
+                            if (direction != 0.0) {
+                                value += a * direction *
+                                         truncated_moment_derivative(
+                                             c, l, p, wavelidx, g);
+                            }
+                        }
+                        d_moment(l, j) += value;
+                    }
+                }
+            };
             for (int j = 0; j < num_levels; ++j) {
+                level_locations(j, weights, locations);
+                if (locations.size() == 1 && locations[0].second == 1.0) {
+                    const int p = locations[0].first;
+                    d_optics.ssa(j) = tangent(ssa_start + p);
+                    add_moments(j, p, 1.0, 0.0);
+                    continue;
+                }
                 double extinction = 0.0;
                 double scattering = 0.0;
                 double d_extinction = 0.0;
                 double d_scattering = 0.0;
                 double d_ssa_sum = 0.0;
-                for (const auto& [h, w] : weights) {
-                    const int p = m_geometry_2d->location_index(j, h);
+                for (const auto& [p, w] : locations) {
                     const double e = atmosphere.total_extinction(p, wavelidx);
                     const double s = atmosphere.ssa(p, wavelidx);
                     const double de = tangent(p);
@@ -1571,14 +1736,12 @@ namespace sasktran2::curved_column {
                     d_scattering += w * (de * s + e * ds);
                     d_ssa_sum += w * ds;
                 }
-                d_optics.extinction(j) = d_extinction;
                 d_optics.ssa(j) =
                     extinction > 0.0
                         ? (d_scattering - optics.ssa(j) * d_extinction) /
                               extinction
                         : d_ssa_sum;
-                for (const auto& [h, w] : weights) {
-                    const int p = m_geometry_2d->location_index(j, h);
+                for (const auto& [p, w] : locations) {
                     const double e = atmosphere.total_extinction(p, wavelidx);
                     const double s = atmosphere.ssa(p, wavelidx);
                     double a = w;
@@ -1590,34 +1753,20 @@ namespace sasktran2::curved_column {
                              a * d_scattering) /
                             scattering;
                     }
-                    for (int c = 0; c < stack; ++c) {
-                        Eigen::MatrixXd& d_moment = *moments[c];
-                        for (int l = 0; l < rows; ++l) {
-                            double value =
-                                da * truncated_moment(c, l, p, wavelidx);
-                            for (int g = 0; g < num_groups; ++g) {
-                                const double direction =
-                                    tangent(scat_start + g * num_locations + p);
-                                if (direction != 0.0) {
-                                    value += a * direction *
-                                             truncated_moment_derivative(
-                                                 c, l, p, wavelidx, g);
-                                }
-                            }
-                            d_moment(l, j) += value;
-                        }
-                    }
+                    add_moments(j, p, a, da);
                 }
             }
         }
 
         template <int NSTOKES>
         void CurvedColumnSource<NSTOKES>::column_optics_adjoint(
-            int k, int wavelidx, const ColumnOptics& optics,
-            const ColumnOptics& gradient,
+            const std::vector<std::pair<int, double>>* weights, int wavelidx,
+            const ColumnOptics& optics, const ColumnOptics& gradient,
             Eigen::Ref<Eigen::VectorXd> native) const {
             const auto& atmosphere = m_atmosphere->storage();
             const int num_levels = m_rays->num_levels();
+            const int num_altitudes =
+                static_cast<int>(m_atmosphere_altitudes.size());
             const int rows = static_cast<int>(gradient.legendre.rows());
             constexpr int stack = NSTOKES == 1 ? 1 : 4;
             const int num_locations =
@@ -1632,19 +1781,53 @@ namespace sasktran2::curved_column {
                 moments_bar[2] = &gradient.a3;
                 moments_bar[3] = &gradient.b1;
             }
-            const auto& weights = m_column_weights[k];
+            std::vector<std::pair<int, double>> locations;
+            for (int a = 0; a < num_altitudes; ++a) {
+                altitude_locations(a, weights, locations);
+                for (const auto& [p, w] : locations) {
+                    native(p) += w * gradient.extinction(a);
+                }
+            }
+            // a times the moments' cotangent to the scattering groups;
+            // returns the cotangent of a
+            auto moments_adjoint = [&](int j, int p, double a) {
+                double a_bar = 0.0;
+                for (int c = 0; c < stack; ++c) {
+                    const Eigen::MatrixXd& bar = *moments_bar[c];
+                    for (int l = 0; l < rows; ++l) {
+                        const double value = bar(l, j);
+                        if (value == 0.0) {
+                            continue;
+                        }
+                        a_bar += value * truncated_moment(c, l, p, wavelidx);
+                        for (int g = 0; g < num_groups; ++g) {
+                            native(scat_start + g * num_locations + p) +=
+                                a * value *
+                                truncated_moment_derivative(c, l, p, wavelidx,
+                                                            g);
+                        }
+                    }
+                }
+                return a_bar;
+            };
             for (int j = 0; j < num_levels; ++j) {
+                level_locations(j, weights, locations);
+                if (locations.size() == 1 && locations[0].second == 1.0) {
+                    const int p = locations[0].first;
+                    native(ssa_start + p) += gradient.ssa(j);
+                    moments_adjoint(j, p, 1.0);
+                    continue;
+                }
                 double extinction = 0.0;
                 double scattering = 0.0;
-                for (const auto& [h, w] : weights) {
-                    const int p = m_geometry_2d->location_index(j, h);
+                for (const auto& [p, w] : locations) {
                     const double e = atmosphere.total_extinction(p, wavelidx);
                     extinction += w * e;
                     scattering += w * e * atmosphere.ssa(p, wavelidx);
                 }
                 // cotangents of d_extinction, d_scattering and d_ssa_sum in
                 // column_optics_tangent()
-                double extinction_bar = gradient.extinction(j);
+                double extinction_bar = 0.0;
                 double scattering_bar = 0.0;
                 double ssa_sum_bar = 0.0;
                 if (extinction > 0.0) {
@@ -1654,30 +1837,12 @@ namespace sasktran2::curved_column {
                 } else {
                     ssa_sum_bar = gradient.ssa(j);
                 }
-                for (const auto& [h, w] : weights) {
-                    const int p = m_geometry_2d->location_index(j, h);
+                for (const auto& [p, w] : locations) {
                     const double e = atmosphere.total_extinction(p, wavelidx);
                     const double s = atmosphere.ssa(p, wavelidx);
                     const double a =
                         scattering > 0.0 ? w * e * s / scattering : w;
-                    double a_bar = 0.0;
-                    for (int c = 0; c < stack; ++c) {
-                        const Eigen::MatrixXd& bar = *moments_bar[c];
-                        for (int l = 0; l < rows; ++l) {
-                            const double value = bar(l, j);
-                            if (value == 0.0) {
-                                continue;
-                            }
-                            a_bar +=
-                                value * truncated_moment(c, l, p, wavelidx);
-                            for (int g = 0; g < num_groups; ++g) {
-                                native(scat_start + g * num_locations + p) +=
-                                    a * value *
-                                    truncated_moment_derivative(c, l, p,
-                                                                wavelidx, g);
-                            }
-                        }
-                    }
+                    const double a_bar = moments_adjoint(j, p, a);
                     if (scattering > 0.0) {
                         // da = (w (de s + e ds) - a dS) / S
                         native(p) += a_bar * w * s / scattering;
@@ -1685,8 +1850,7 @@ namespace sasktran2::curved_column {
                         scattering_bar -= a * a_bar / scattering;
                     }
                 }
-                for (const auto& [h, w] : weights) {
-                    const int p = m_geometry_2d->location_index(j, h);
+                for (const auto& [p, w] : locations) {
                     const double e = atmosphere.total_extinction(p, wavelidx);
                     const double s = atmosphere.ssa(p, wavelidx);
                     native(p) += w * (extinction_bar + s * scattering_bar);
@@ -1814,7 +1978,8 @@ namespace sasktran2::curved_column {
                     gradient.a3 += table_gradient[g].a3;
                     gradient.b1 += table_gradient[g].b1;
                 }
-                column_optics_adjoint(k, wavelidx, optics, gradient, column);
+                column_optics_adjoint(&m_column_weights[k], wavelidx, optics,
+                                      gradient, column);
                 // transmission = exp(-M extinction)
                 for (int j = 0; j < num_levels; ++j) {
                     od_bar(j) =
@@ -2817,57 +2982,9 @@ namespace sasktran2::curved_column {
             const ThreadStorage& storage, int wavelidx,
             Eigen::Ref<const Eigen::VectorXd> tangent, ColumnOptics& d_optics,
             Eigen::MatrixXd& d_transmission) const {
-            const auto& atmosphere = m_atmosphere->storage();
             const int num_levels = m_rays->num_levels();
-            const int rows = static_cast<int>(storage.optics.legendre.rows());
-            constexpr int stack = NSTOKES == 1 ? 1 : 4;
-            d_optics.extinction = tangent.head(num_levels);
-            d_optics.ssa = tangent.segment(
-                m_atmosphere->ssa_deriv_start_index(), num_levels);
-            d_optics.legendre.setZero(rows, num_levels);
-            if constexpr (NSTOKES == 3) {
-                d_optics.a2.setZero(rows, num_levels);
-                d_optics.a3.setZero(rows, num_levels);
-                d_optics.b1.setZero(rows, num_levels);
-            }
-            const bool delta_m = atmosphere.applied_f_order > 0;
-            const int scat_start = m_atmosphere->scat_deriv_start_index();
-            for (int g = 0; g < m_atmosphere->num_scattering_deriv_groups();
-                 ++g) {
-                for (int j = 0; j < num_levels; ++j) {
-                    const double direction =
-                        tangent(scat_start + g * num_levels + j);
-                    if (direction == 0.0) {
-                        continue;
-                    }
-                    // moments - (2l + 1) f / (1 - f) (a1, a2, a3)
-                    const double f = delta_m ? atmosphere.f(j, wavelidx) : 0.0;
-                    const double peak = delta_m
-                                            ? atmosphere.d_f(j, wavelidx, g) /
-                                                  ((1.0 - f) * (1.0 - f))
-                                            : 0.0;
-                    for (int l = 0; l < rows; ++l) {
-                        const double removed = (2.0 * l + 1.0) * peak;
-                        d_optics.legendre(l, j) +=
-                            direction *
-                            (atmosphere.d_leg_coeff(stack * l, j, wavelidx, g) -
-                             removed);
-                        if constexpr (NSTOKES == 3) {
-                            d_optics.a2(l, j) +=
-                                direction * (atmosphere.d_leg_coeff(
-                                                 4 * l + 1, j, wavelidx, g) -
-                                             removed);
-                            d_optics.a3(l, j) +=
-                                direction * (atmosphere.d_leg_coeff(
-                                                 4 * l + 2, j, wavelidx, g) -
-                                             removed);
-                            d_optics.b1(l, j) +=
-                                direction * atmosphere.d_leg_coeff(4 * l + 3, j,
-                                                                   wavelidx, g);
-                        }
-                    }
-                }
-            }
+            column_optics_tangent(nullptr, wavelidx, storage.optics, tangent,
+                                  d_optics);
             d_optics.brdf.clear();
             d_optics.brdf_solar.clear();
             const int surface_start = m_atmosphere->surface_deriv_start_index();
@@ -2895,7 +3012,8 @@ namespace sasktran2::curved_column {
                         direction * expansion.brdf_solar[m];
                 }
             }
-            // transmission = exp(-M extinction), zero in shadow
+            // transmission = exp(-M extinction), zero in shadow; in 1D the
+            // atmosphere's locations are its altitudes
             const Eigen::VectorXd d_od = m_solar_matrix * d_optics.extinction;
             const int num_columns =
                 static_cast<int>(storage.transmission.cols());
@@ -2914,7 +3032,6 @@ namespace sasktran2::curved_column {
             const std::vector<Table>& coefficient_bar,
             const std::vector<Eigen::MatrixXd>& ground_bar,
             Eigen::Ref<Eigen::MatrixXd> native_gradient) const {
-            const auto& atmosphere = m_atmosphere->storage();
             const int num_los = static_cast<int>(m_ground_los.size());
             const int num_levels = m_rays->num_levels();
             const int num_columns = static_cast<int>(storage.solutions.size());
@@ -2990,9 +3107,6 @@ namespace sasktran2::curved_column {
                                       storage.solutions, cotangents, gradients,
                                       transmission_bar, &storage.adjoint_work);
 
-            constexpr int stack = NSTOKES == 1 ? 1 : 4;
-            const bool delta_m = atmosphere.applied_f_order > 0;
-            const int scat_start = m_atmosphere->scat_deriv_start_index();
             Eigen::VectorXd od_bar(num_levels * num_columns);
             for (int g = 0; g < groups; ++g) {
                 ColumnOptics& gradient = gradients[g];
@@ -3016,43 +3130,8 @@ namespace sasktran2::curved_column {
                 gradient.extinction.noalias() +=
                     m_solar_matrix.transpose() * od_bar;
 
-                native.head(num_levels) += gradient.extinction;
-                native.segment(m_atmosphere->ssa_deriv_start_index(),
-                               num_levels) += gradient.ssa;
-                for (int d = 0; d < m_atmosphere->num_scattering_deriv_groups();
-                     ++d) {
-                    for (int j = 0; j < num_levels; ++j) {
-                        const double f =
-                            delta_m ? atmosphere.f(j, wavelidx) : 0.0;
-                        const double peak =
-                            delta_m ? atmosphere.d_f(j, wavelidx, d) /
-                                          ((1.0 - f) * (1.0 - f))
-                                    : 0.0;
-                        double total = 0.0;
-                        for (int l = 0; l < num_legendre; ++l) {
-                            const double removed = (2.0 * l + 1.0) * peak;
-                            total += gradient.legendre(l, j) *
-                                     (atmosphere.d_leg_coeff(stack * l, j,
-                                                             wavelidx, d) -
-                                      removed);
-                            if constexpr (NSTOKES == 3) {
-                                total +=
-                                    gradient.a2(l, j) *
-                                        (atmosphere.d_leg_coeff(4 * l + 1, j,
-                                                                wavelidx, d) -
-                                         removed) +
-                                    gradient.a3(l, j) *
-                                        (atmosphere.d_leg_coeff(4 * l + 2, j,
-                                                                wavelidx, d) -
-                                         removed) +
-                                    gradient.b1(l, j) *
-                                        atmosphere.d_leg_coeff(4 * l + 3, j,
-                                                               wavelidx, d);
-                            }
-                        }
-                        native(scat_start + d * num_levels + j) += total;
-                    }
-                }
+                column_optics_adjoint(nullptr, wavelidx, optics, gradient,
+                                      native);
                 for (size_t d = 0; d < storage.d_surface.size(); ++d) {
                     const SurfaceExpansion& expansion = storage.d_surface[d];
                     double total = 0.0;

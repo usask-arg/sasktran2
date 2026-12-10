@@ -16,11 +16,16 @@ namespace sasktran2::curved_column {
     using RowMatrix =
         Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
-    /** Optical properties of one column at one wavelength, at the levels. */
+    /** Optical properties of one column at one wavelength: the extinction
+     *  on the operator's extinction altitudes, everything else at the
+     *  levels. */
     struct ColumnOptics {
-        Eigen::VectorXd extinction; /**< [N] 1/m, linear in altitude */
-        Eigen::VectorXd ssa;        /**< [N] */
-        Eigen::MatrixXd legendre;   /**< [L, N] beta_l (a1_l), row 0 is 1 */
+        /** [ColumnOperator::num_extinction()] 1/m at the extinction
+         *  altitudes (by default the levels), linear in altitude between
+         *  them */
+        Eigen::VectorXd extinction;
+        Eigen::VectorXd ssa;      /**< [N] */
+        Eigen::MatrixXd legendre; /**< [L, N] beta_l (a1_l), row 0 is 1 */
         /** [L, N] Greek coefficients a2, a3 and b1 (de Rooij-Hovenier, as
          *  stored by the atmosphere, b1 not negated).  Required with the
          *  shape of legendre when the operator has num_stokes = 3; ignored
@@ -89,6 +94,12 @@ namespace sasktran2::curved_column {
 
     /** Curved-column operator of one wavelength.
      *
+     *  The source is linear in altitude between the levels, the nodes of the
+     *  ray set.  The extinction has its own altitude grid
+     *  (set_extinction_altitudes()), by default the levels: the levels can
+     *  then be coarser than the atmosphere while the transport between them
+     *  still sees its extinction.
+     *
      *  build() splits the ray segments into sub-steps and, with the default
      *  iterative solver, sums each segment's sub-step weights times the
      *  angular functions into per-mode tables (the dense solver instead
@@ -124,8 +135,21 @@ namespace sasktran2::curved_column {
         ColumnOperator(const RaySet&&, int = 1, double = 2000.0,
                        double = 0.2) = delete;
 
-        /** Throws std::invalid_argument if extinction, ssa or the legendre
-         *  columns do not have one entry per level, legendre has no rows,
+        /** Altitudes above the surface (as RaySet::altitudes()) of
+         *  ColumnOptics::extinction, strictly increasing and spanning the
+         *  levels (to 1e-6 m).  The extinction of a sub-step is interpolated
+         *  linearly in altitude on them.  The default is the levels.  Applies
+         *  from the next build(); throws std::invalid_argument otherwise. */
+        void set_extinction_altitudes(const Eigen::VectorXd& altitudes);
+        /** Entries of ColumnOptics::extinction (and of its tangent and
+         *  gradient). */
+        int num_extinction() const {
+            return static_cast<int>(m_ext_altitudes.size());
+        }
+
+        /** Throws std::invalid_argument if extinction does not have
+         *  num_extinction() entries, ssa or the legendre columns do not have
+         *  one entry per level, legendre has no rows,
          *  or (num_stokes = 3) a2, a3 or b1 differ in shape from legendre;
          *  the previous build then stays in use.  If build() throws after
          *  that (e.g. out of memory), solve() throws until a build succeeds.
@@ -192,8 +216,9 @@ namespace sasktran2::curved_column {
          *  solutions must be what solve() returned for cos_sza and
          *  transmission since the last build().
          *
-         *  d_optics has the fields of ColumnOptics: extinction and ssa with
-         *  one entry per level, legendre (and with num_stokes = 3 a2, a3 and
+         *  d_optics has the fields of ColumnOptics: extinction with
+         *  num_extinction() entries, ssa with one per level, legendre (and
+         *  with num_stokes = 3 a2, a3 and
          *  b1) with one column per level; rows past num_legendre() are
          *  ignored and missing rows (or an empty a2, a3 or b1) are zero.
          *  brdf and brdf_solar are shaped as in the build, or empty (zero).
@@ -241,11 +266,11 @@ namespace sasktran2::curved_column {
             /** per mode: D psi [level * orders * S + s, column] */
             std::vector<Eigen::MatrixXd> sigma;
             /** per mode (tables only): node radiance [slot, s * cols + k],
-             *  and per segment the radiance increments along the lower and
-             *  upper level extinction [segment, s * cols + k] */
+             *  and per segment the radiance increments along the extinction
+             *  at each extinction altitude t its layer touches
+             *  [segment * extinction sets + t, s * cols + k] */
             std::vector<RowMatrix> forward;
-            std::vector<RowMatrix> along_lo;
-            std::vector<RowMatrix> along_hi;
+            std::vector<RowMatrix> along;
             /** per surface mode: the surface boundary [core ray, k] of the
              *  forward sweep (reflected diffuse and direct beam) */
             std::vector<RowMatrix> boundary;
@@ -349,7 +374,9 @@ namespace sasktran2::curved_column {
          *  segment (a pruned zero moment can have a non-zero derivative), and
          *  tables of their derivatives along the level extinctions are added,
          *  so the derivative sweeps run on the tables like the forward solve
-         *  (about three times the table memory and build time).  Without it
+         *  (one more table per extinction altitude a layer touches: three
+         *  times the table memory with the default extinction altitudes, and
+         *  about three times the build time).  Without it
          *  the derivatives integrate every sub-step instead, which gives the
          *  same result more slowly.  Applies from the next build(). */
         void set_derivatives(bool derivatives) { m_derivatives = derivatives; }
@@ -510,23 +537,25 @@ namespace sasktran2::curved_column {
                          const RowMatrix* d_boundary, RowMatrix* radiance,
                          RowMatrix* d_radiance) const;
         /** The forward pass of the adjoint sweep on the tables: node
-         *  radiance, and per segment the increments W_alpha sigma and W_beta
-         *  sigma (AdjointWork). */
+         *  radiance, and per segment the increments W_t sigma along each
+         *  extinction t of its layer (AdjointWork). */
         void table_forward(const SweepTerms& terms,
                            const Eigen::MatrixXd& sigma,
                            const RowMatrix& boundary, RowMatrix& forward,
-                           RowMatrix& along_lo, RowMatrix& along_hi) const;
+                           RowMatrix& along) const;
         /** The reverse pass for several cotangents side by side:
          *  radiance_bar [slot, s * W + c] for W wide columns c, each the
          *  cotangent of forward column column[c] in set group[c].  Adds to
          *  sigma_bar [row, c] (if not null), boundary_bar [core ray, c] (if
          *  not null) and extinction_bar [level, group]. */
-        void table_adjoint_rows(
-            const SweepTerms& terms, const std::vector<int>& column,
-            const std::vector<int>& group, const RowMatrix& forward,
-            const RowMatrix& along_lo, const RowMatrix& along_hi,
-            const RowMatrix& radiance_bar, RowMatrix* sigma_bar,
-            RowMatrix* boundary_bar, Eigen::MatrixXd& extinction_bar) const;
+        void table_adjoint_rows(const SweepTerms& terms,
+                                const std::vector<int>& column,
+                                const std::vector<int>& group,
+                                const RowMatrix& forward,
+                                const RowMatrix& along,
+                                const RowMatrix& radiance_bar,
+                                RowMatrix* sigma_bar, RowMatrix* boundary_bar,
+                                Eigen::MatrixXd& extinction_bar) const;
         /** Extinction cotangent [level, group] of the isotropic sweep
          *  forcing = H sources for forcing_bar [slot, (b * W + c) * L + l]
          *  (the layout of forcing_radiance_transpose() with W columns),
@@ -537,10 +566,6 @@ namespace sasktran2::curved_column {
             Eigen::MatrixXd& extinction_bar) const;
         /** Whether table_sweep() can integrate these terms. */
         bool has_derivative_tables(const SweepTerms& terms) const;
-        /** d c_q = alpha_q d k_lo + beta_q d k_hi for the sub-steps q of
-         *  segment s (k: extinction at the bounding levels). */
-        void derivative_weights(int s, std::vector<double>& alpha,
-                                std::vector<double>& beta) const;
         /** Number of orders of mode m that are sources (below the cap). */
         int num_source_orders(int m) const;
         /** The node radiance of the field with moments u (rows of the
@@ -550,6 +575,11 @@ namespace sasktran2::curved_column {
         void field_radiance(int m, const Eigen::MatrixXd& u,
                             const Eigen::MatrixXd& first,
                             const RowMatrix& extra, RowMatrix& radiance) const;
+
+        /** Each layer's extinction altitudes: the first (the last at or
+         *  below its lower level) and how many, up to the first at or above
+         *  its upper level.  m_ext_sets is the most of any layer. */
+        void map_extinction_layers();
 
         const RaySet& m_rays;
         int m_num_stokes;
@@ -614,14 +644,27 @@ namespace sasktran2::curved_column {
         std::vector<double> m_sub_mu;    /**< propagation cosine per sub-step */
         std::vector<double> m_sub_lo;    /**< weight on the lower level */
         std::vector<double> m_sub_hi;    /**< weight on the upper level */
-        /** Per sub-step q: altitude fraction f_q (dtau_q = ((1 - f_q) k_lo +
-         *  f_q k_hi) dt), its weight c_q = exp(-tau_after) (1 - exp(-dtau_q))
-         *  (lo = (1 - f) c, hi = f c) and dc_q / d dtau_q =
-         *  exp(-tau_after - dtau_q). */
+        /** Per sub-step q: altitude fraction f_q between the levels of its
+         *  layer (the source is (1 - f_q) at the lower level plus f_q at
+         *  the upper), its weight c_q = exp(-tau_after) (1 - exp(-dtau_q))
+         *  (lo = (1 - f) c, hi = f c), dc_q / d dtau_q =
+         *  exp(-tau_after - dtau_q) and dtau_q itself.  m_sub_ext and
+         *  m_sub_efrac place it among the extinction altitudes:
+         *  dtau_q = ((1 - e) k_{a + t} + e k_{a + t + 1}) dt with a the
+         *  layer's first extinction altitude, t = m_sub_ext[q] and e =
+         *  m_sub_efrac[q]. */
         std::vector<double> m_sub_frac;
         std::vector<double> m_sub_c;
         std::vector<double> m_sub_dc;
+        std::vector<double> m_sub_dtau;
+        std::vector<int> m_sub_ext;
+        std::vector<double> m_sub_efrac;
         Eigen::VectorXd m_extinction; /**< as built */
+        /** set_extinction_altitudes(), and map_extinction_layers() */
+        Eigen::VectorXd m_ext_altitudes;
+        std::vector<int> m_layer_ext_first;
+        std::vector<int> m_layer_ext_count;
+        int m_ext_sets = 2;
 
         Eigen::VectorXd m_ground_response; /**< [slot] GB */
 
@@ -640,18 +683,18 @@ namespace sasktran2::curved_column {
         std::vector<std::vector<int>> m_segment_orders;
         std::vector<double> m_iso_lo; /**< [segment] sum of lower weights */
         std::vector<double> m_iso_hi;
-        /** set_derivatives(): m_derivative_tables[0] and [1] are m_tables
-         *  with the weights replaced by their derivatives along the lower
-         *  and upper level extinction, (alpha (1 - f), alpha f) and (beta (1 -
-         *  f), beta f) (derivative_weights()).  m_iso_derivative likewise
-         *  for m_iso_lo and m_iso_hi: (alpha lo, alpha hi, beta lo, beta hi).
-         *  m_seg_g0 and m_seg_g1: d tau_segment / d k_lo and d k_hi. */
+        /** set_derivatives(): m_derivative_tables[t] is m_tables with the
+         *  weights c_q (1 - f_q) and c_q f_q replaced by their derivatives
+         *  along the extinction at the layer's t-th extinction altitude
+         *  (zero past the layer's count).  m_iso_derivative likewise for
+         *  m_iso_lo and m_iso_hi, [(segment * m_ext_sets + t) * 2 + (0 lo,
+         *  1 hi)], and m_seg_g [segment * m_ext_sets + t] is
+         *  d tau_segment / d k_t. */
         bool m_derivatives = false;
         long m_build_count = 0;
-        std::array<std::vector<std::vector<double>>, 2> m_derivative_tables;
-        std::array<std::vector<double>, 4> m_iso_derivative;
-        std::vector<double> m_seg_g0;
-        std::vector<double> m_seg_g1;
+        std::vector<std::vector<std::vector<double>>> m_derivative_tables;
+        std::vector<double> m_iso_derivative;
+        std::vector<double> m_seg_g;
         /** [level * L + l] masked ssa * (a1, b1 (column 0), b1 (column 1),
          *  a2, a3): entries of D, zero where build() would prune. */
         std::vector<std::array<double, 5>> m_source_coefficients;

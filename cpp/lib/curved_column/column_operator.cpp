@@ -11,6 +11,8 @@ namespace sasktran2::curved_column {
         constexpr double kPi = 3.14159265358979323846;
         /** |ssa * B_l| entries at or below this add no source. */
         constexpr double kNoSource = 1e-12;
+        /** Extinction altitudes this close [m] to a level count as on it. */
+        constexpr double kExtinctionSlack = 1e-6;
     } // namespace
 
     void set_lambertian(ColumnOptics& optics, double albedo, int num_core,
@@ -102,6 +104,52 @@ namespace sasktran2::curved_column {
             previous = rays.seg_to()[s];
         }
         m_ray_start.push_back(rays.num_segments());
+
+        m_ext_altitudes = rays.altitudes();
+        map_extinction_layers();
+    }
+
+    void
+    ColumnOperator::set_extinction_altitudes(const Eigen::VectorXd& altitudes) {
+        const Eigen::VectorXd& levels = m_rays.altitudes();
+        const Eigen::Index n = altitudes.size();
+        bool valid = n >= 2 && altitudes.allFinite();
+        for (Eigen::Index i = 1; valid && i < n; ++i) {
+            valid = altitudes(i) > altitudes(i - 1);
+        }
+        if (!valid || altitudes(0) > levels(0) + kExtinctionSlack ||
+            altitudes(n - 1) < levels(levels.size() - 1) - kExtinctionSlack) {
+            throw std::invalid_argument(
+                "ColumnOperator::set_extinction_altitudes requires strictly "
+                "increasing altitudes that span the levels");
+        }
+        m_ext_altitudes = altitudes;
+        map_extinction_layers();
+    }
+
+    void ColumnOperator::map_extinction_layers() {
+        const Eigen::VectorXd& levels = m_rays.altitudes();
+        const Eigen::VectorXd& ext = m_ext_altitudes;
+        const int n = static_cast<int>(ext.size());
+        const int layers = m_rays.num_levels() - 1;
+        m_layer_ext_first.resize(layers);
+        m_layer_ext_count.resize(layers);
+        m_ext_sets = 2;
+        for (int j = 0; j < layers; ++j) {
+            int first = 0;
+            while (first + 2 < n &&
+                   ext(first + 1) <= levels(j) + kExtinctionSlack) {
+                ++first;
+            }
+            int last = first + 1;
+            while (last + 1 < n &&
+                   ext(last) < levels(j + 1) - kExtinctionSlack) {
+                ++last;
+            }
+            m_layer_ext_first[j] = first;
+            m_layer_ext_count[j] = last - first + 1;
+            m_ext_sets = std::max(m_ext_sets, last - first + 1);
+        }
     }
 
     void ColumnOperator::set_max_source_legendre(int max_source_legendre) {
@@ -156,10 +204,13 @@ namespace sasktran2::curved_column {
         m_table_legendre = num_legendre;
     }
 
-    // Port of _substeps() and add_segment(): midpoint sub-steps, extinction
-    // and source coefficients linear in altitude inside the layer.
+    // Port of _substeps() and add_segment(): midpoint sub-steps, the source
+    // linear in altitude between the levels of the layer and the extinction
+    // linear in altitude between the extinction altitudes.
     void ColumnOperator::build_substeps(const ColumnOptics& optics) {
         const Eigen::VectorXd& altitudes = m_rays.altitudes();
+        const Eigen::VectorXd& ext = m_ext_altitudes;
+        const Eigen::VectorXd& k = optics.extinction;
         const double radius_ground = m_rays.radius_ground();
         const int num_segments = m_rays.num_segments();
         m_seg_ptr.assign(1, 0);
@@ -171,52 +222,76 @@ namespace sasktran2::curved_column {
         m_sub_frac.clear();
         m_sub_c.clear();
         m_sub_dc.clear();
-        std::vector<double> dtau;
+        m_sub_dtau.clear();
+        m_sub_ext.clear();
+        m_sub_efrac.clear();
         for (int s = 0; s < num_segments; ++s) {
             const int j0 = m_rays.seg_layer()[s];
+            const int a = m_layer_ext_first[j0];
+            const int last = m_layer_ext_count[j0] - 2; // highest t
             const double t_a = m_rays.seg_t_from()[s];
             const double t_b = m_rays.seg_t_to()[s];
             const double p2 = m_rays.seg_p2()[s];
             const double z0 = altitudes(j0);
             const double dz = altitudes(j0 + 1) - z0;
-            const double k0 = optics.extinction(j0);
-            const double dk = optics.extinction(j0 + 1) - k0;
-            auto fraction = [&](double t) {
-                const double z = std::sqrt(p2 + t * t) - radius_ground;
-                return std::clamp((z - z0) / dz, 0.0, 1.0);
+            auto altitude = [&](double t) {
+                return std::sqrt(p2 + t * t) - radius_ground;
+            };
+            // the extinction interval t of altitude z and the fraction e
+            // into it
+            auto place = [&](double z, int& t, double& e) {
+                t = 0;
+                while (t < last && ext(a + t + 1) <= z) {
+                    ++t;
+                }
+                e = std::clamp((z - ext(a + t)) / (ext(a + t + 1) - ext(a + t)),
+                               0.0, 1.0);
+            };
+            auto extinction = [&](int t, double e) {
+                const double k0 = k(a + t);
+                return k0 + (k(a + t + 1) - k0) * e;
             };
             const double length = t_b - t_a;
-            const double tau_estimate =
-                (k0 + dk * fraction(0.5 * (t_a + t_b))) * length;
+            int t_mid = 0;
+            double e_mid = 0.0;
+            place(altitude(0.5 * (t_a + t_b)), t_mid, e_mid);
+            const double tau_estimate = extinction(t_mid, e_mid) * length;
             const int n = static_cast<int>(
                 std::clamp(std::max(std::ceil(length / m_max_step),
                                     std::ceil(tau_estimate / m_max_dtau)),
                            2.0, 64.0));
             const double dt = length / n;
             const size_t start = m_sub_mu.size();
-            dtau.resize(n);
             double total = 0.0;
             for (int q = 0; q < n; ++q) {
                 const double t = t_a + (q + 0.5) * dt;
-                const double f = fraction(t);
-                dtau[q] = (k0 + dk * f) * dt;
-                total += dtau[q];
+                const double z = altitude(t);
+                const double f = std::clamp((z - z0) / dz, 0.0, 1.0);
+                int interval = 0;
+                double e = 0.0;
+                place(z, interval, e);
+                const double dtau = extinction(interval, e) * dt;
+                total += dtau;
                 m_sub_mu.push_back(t / std::sqrt(p2 + t * t));
                 m_sub_lo.push_back(1.0 - f);
                 m_sub_hi.push_back(f);
                 m_sub_frac.push_back(f);
+                m_sub_dtau.push_back(dtau);
+                m_sub_ext.push_back(interval);
+                m_sub_efrac.push_back(e);
             }
             m_sub_c.resize(m_sub_mu.size());
             m_sub_dc.resize(m_sub_mu.size());
             double tau_after = 0.0;
             for (int q = n - 1; q >= 0; --q) {
+                const double dtau = m_sub_dtau[start + q];
                 const double after = std::exp(-tau_after);
-                const double c = after * (-std::expm1(-dtau[q]));
+                const double c = after * (-std::expm1(-dtau));
                 m_sub_lo[start + q] *= c;
                 m_sub_hi[start + q] *= c;
                 m_sub_c[start + q] = c;
-                m_sub_dc[start + q] = after * std::exp(-dtau[q]);
-                tau_after += dtau[q];
+                m_sub_dc[start + q] = after * std::exp(-dtau);
+                tau_after += dtau;
             }
             m_seg_dt[s] = dt;
             m_seg_trans[s] = std::exp(-total);
@@ -227,9 +302,10 @@ namespace sasktran2::curved_column {
     void ColumnOperator::build(const ColumnOptics& optics) {
         const int n = m_rays.num_levels();
         const bool vector = m_num_stokes == 3;
-        if (optics.extinction.size() != n) {
+        if (optics.extinction.size() != num_extinction()) {
             throw std::invalid_argument("ColumnOperator::build requires "
-                                        "extinction.size() == num_levels");
+                                        "extinction.size() == "
+                                        "num_extinction()");
         }
         if (optics.ssa.size() != n) {
             throw std::invalid_argument(

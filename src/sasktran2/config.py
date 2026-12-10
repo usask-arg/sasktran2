@@ -597,6 +597,51 @@ class Config:
         self._config.curved_column_ladder_orders = value
 
     @property
+    def curved_column_altitude_grid_m(self) -> np.ndarray | None:
+        """Levels of the ``CurvedColumn`` source, in metres.
+
+        The diffuse field is solved at these altitudes and interpolated
+        linearly between them along each line of sight, while the optical
+        depth between them still comes from the atmosphere's extinction on its
+        own altitude grid. ``None`` (the default) uses the atmosphere's
+        altitude grid. A coarser grid is cheaper: about 2.5 km spacing instead
+        of 1 km halves the time of an OMPS-sized calculation with derivatives,
+        for about 0.2 % of the limb radiance in an aerosol scene.
+
+        Explicit values must be finite, one-dimensional and strictly
+        increasing, and run from the atmosphere's lowest altitude to its
+        highest.
+        """
+        altitude_grid_m = self._config.curved_column_altitude_grid_m
+        if altitude_grid_m is None:
+            return None
+        return np.asarray(altitude_grid_m, dtype=np.float64)
+
+    @curved_column_altitude_grid_m.setter
+    def curved_column_altitude_grid_m(self, value: np.ndarray | None):
+        if value is None:
+            self._config.curved_column_altitude_grid_m = None
+            return
+
+        altitude_grid_m = np.asarray(value, dtype=np.float64)
+        if altitude_grid_m.ndim != 1:
+            msg = "curved_column_altitude_grid_m must be one-dimensional"
+            raise ValueError(msg)
+        if altitude_grid_m.size == 0:
+            self._config.curved_column_altitude_grid_m = None
+            return
+        if altitude_grid_m.size < 2:
+            msg = "curved_column_altitude_grid_m needs at least two altitudes"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(altitude_grid_m)):
+            msg = "curved_column_altitude_grid_m must contain only finite values"
+            raise ValueError(msg)
+        if np.any(np.diff(altitude_grid_m) <= 0):
+            msg = "curved_column_altitude_grid_m must be strictly increasing"
+            raise ValueError(msg)
+        self._config.curved_column_altitude_grid_m = altitude_grid_m.tolist()
+
+    @property
     def successive_orders_damping(self) -> float:
         """Fixed-point damping for ``SuccessiveOrders`` in ``(0, 1]``."""
         return self._config.successive_orders_damping

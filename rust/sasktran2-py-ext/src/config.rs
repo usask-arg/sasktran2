@@ -553,6 +553,26 @@ impl PyConfig {
     }
 
     #[getter]
+    fn curved_column_altitude_grid_m(&self) -> PyResult<Option<Vec<f64>>> {
+        let altitude_grid_m = self
+            .config
+            .curved_column_altitude_grid_m()
+            .into_pyresult()?;
+        Ok((!altitude_grid_m.is_empty()).then_some(altitude_grid_m))
+    }
+
+    #[setter]
+    fn set_curved_column_altitude_grid_m(
+        &mut self,
+        altitude_grid_m: Option<Vec<f64>>,
+    ) -> PyResult<()> {
+        self.config
+            .with_curved_column_altitude_grid_m(altitude_grid_m.as_deref().unwrap_or_default())
+            .into_pyresult()?;
+        Ok(())
+    }
+
+    #[getter]
     fn successive_orders_damping(&self) -> PyResult<f64> {
         self.config.successive_orders_damping().into_pyresult()
     }

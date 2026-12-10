@@ -15,8 +15,14 @@ WAVELENGTHS_NM = np.array([510.0, 690.0])
 NUM_MOMENTS = 6
 
 
-def _config(num_stokes=1, delta_m_scaling=False, num_threads=1):
+# curved-column levels off the atmosphere's altitudes (levels="coarse")
+COARSE_LEVELS_M = np.array([0.0, 6_000.0, 13_000.0, 22_000.0, 31_000.0, 40_000.0])
+
+
+def _config(num_stokes=1, delta_m_scaling=False, num_threads=1, levels=None):
     config = sk.Config()
+    if levels == "coarse":
+        config.curved_column_altitude_grid_m = COARSE_LEVELS_M
     config.num_threads = num_threads
     config.num_stokes = num_stokes
     config.num_streams = 4
@@ -101,8 +107,10 @@ def _atmosphere(geometry, config, *, calculate_derivatives=False, shift=None):
     return atmosphere
 
 
-def _linearization(num_stokes, delta_m_scaling, num_threads=1, threading_model=None):
-    config = _config(num_stokes, delta_m_scaling, num_threads)
+def _linearization(
+    num_stokes, delta_m_scaling, num_threads=1, threading_model=None, levels=None
+):
+    config = _config(num_stokes, delta_m_scaling, num_threads, levels)
     if threading_model is not None:
         config.threading_model = threading_model
     geometry = _geometry()
@@ -148,13 +156,14 @@ def test_reports_native_linearization_backends():
     }
 
 
+@pytest.mark.parametrize("levels", [None, "coarse"])
 @pytest.mark.parametrize("delta_m_scaling", [False, True])
 @pytest.mark.parametrize("num_stokes", [1, 3])
 def test_native_products_match_jacobian_and_finite_differences(
-    num_stokes, delta_m_scaling
+    num_stokes, delta_m_scaling, levels
 ):
     config, geometry, engine, linearization = _linearization(
-        num_stokes, delta_m_scaling
+        num_stokes, delta_m_scaling, levels=levels
     )
     tangent, names = _tangent(linearization, num_stokes)
     jvp = linearization.jvp(tangent)
@@ -168,13 +177,16 @@ def test_native_products_match_jacobian_and_finite_differences(
     rhs = float(sum((tangent[name] * gradient[name]).sum() for name in names))
     np.testing.assert_allclose(lhs, rhs, rtol=1.0e-10)
 
-    # both products against the weighting functions
+    # both products against the weighting functions: the weighting functions
+    # come from adjoint solves, the JVP from tangent solves, so they agree to
+    # the solver tolerance (1e-10) of the largest value (a small Stokes
+    # component only to that absolutely)
     jacobian = linearization.jacobian
     xr.testing.assert_allclose(
         _apply(jacobian, tangent, names, jvp.dims).transpose(*jvp.dims),
         jvp,
         rtol=1.0e-9,
-        atol=1.0e-14,
+        atol=1.0e-10 * float(np.abs(jvp).max()),
     )
     for name in names:
         product = jacobian[name] * cotangent
@@ -183,7 +195,7 @@ def test_native_products_match_jacobian_and_finite_differences(
             gradient[name].transpose(*expected.dims),
             expected,
             rtol=1.0e-9,
-            atol=1.0e-14,
+            atol=1.0e-10 * float(np.abs(expected).max()),
         )
 
     # and against central differences on rebuilt atmospheres

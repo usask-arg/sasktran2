@@ -877,6 +877,25 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sk_config_get_num_curved_column_altitudes(
+        config: *mut Config,
+        num_altitudes: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sk_config_get_curved_column_altitude_grid_m(
+        config: *mut Config,
+        altitude_grid_m: *mut f64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sk_config_set_curved_column_altitude_grid_m(
+        config: *mut Config,
+        altitude_grid_m: *const f64,
+        num_altitudes: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sk_config_get_successive_orders_damping(
         config: *mut Config,
         damping: *mut f64,
