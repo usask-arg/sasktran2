@@ -167,19 +167,22 @@ def run_engine(
     earth_radius_m=RG,
     num_stokes=1,
     albedo=ALBEDO,
+    modis=None,
 ):
     """Radiance [wavelength, ray] (num_stokes = 1) or [wavelength, ray, stokes] (num_stokes = 3)
     for optical properties written straight into the storage.
 
-    source: "none" (single scatter only), "do" (discrete ordinates), "so" (successive orders)
-    or "cc" (curved column).  num_streams is the stream count for "do" and the cap on the
+    source: "none" (single scatter only), "do" (discrete ordinates), "do_full" (discrete
+    ordinates for the single scatter too, with its own line-of-sight post-processing, which
+    reflects the surface's BRDF exactly), "so" (successive orders) or "cc" (curved column).  num_streams is the stream count for "do" and the cap on the
     orders that scatter more than once for "cc".
     solar_azimuth rotates the model frame; rays defined by solar angles see the same scene.
     delta_m_scaling applies the engine's delta-M scaling of order num_streams for every
     source, "none" included (the atmosphere skips it unless more moments are stored than
     num_streams).  earth_radius_m sets the planet radius (1e9 m approximates plane-parallel
     geometry for "cc").  With num_stokes = 3 the optics' greek moments (zero if absent)
-    are written too; albedo is the Lambertian surface albedo.
+    are written too; albedo is the Lambertian surface albedo, unless modis = (isotropic,
+    volumetric, geometric) makes the surface a MODIS BRDF.
     Returns (radiance, wall seconds including engine construction).
     """
     config = sk.Config()
@@ -198,6 +201,9 @@ def run_engine(
             config.num_successive_orders_outgoing = num_directions
         config.successive_orders_reduced_horizon_quadrature = reduced_horizon
     elif source == "do":
+        config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
+    elif source == "do_full":
+        config.single_scatter_source = sk.SingleScatterSource.DiscreteOrdinates
         config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
     elif source == "cc":
         config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
@@ -226,7 +232,11 @@ def run_engine(
                 view[:, :, w] = 0.0
                 if "greek" in o:
                     view[: o["greek"][name].shape[1], :, w] = o["greek"][name].T
-    atmosphere.surface.albedo[:] = albedo
+    if modis is None:
+        atmosphere.surface.albedo[:] = albedo
+    else:
+        atmosphere.surface.brdf = sk.constituent.brdf.PyMODIS(num_stokes)
+        atmosphere.surface.brdf_args[:, :] = np.asarray(modis, dtype=float)[:, None]
     start = time.time()
     radiance = (
         sk.Engine(config, geo, viewing)

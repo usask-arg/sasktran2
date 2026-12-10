@@ -9,6 +9,7 @@
 
 #include <sasktran2/test_helper.h>
 
+#include <algorithm>
 #include <cmath>
 #include <random>
 #include <string>
@@ -50,7 +51,28 @@ namespace {
             o.b1.row(2) << 0.9, 0.7, 0.8, 0.6, 1.0;
             o.b1.row(3) << -0.2, 0.1, 0.0, 0.3, 0.1;
         }
-        o.albedo = 0.3;
+        // a surface with three azimuthal modes (mode 3 has none), not
+        // reciprocal and depending on both cosines, for 4 core rays and the
+        // 2 columns of setup()
+        o.brdf.resize(3);
+        o.brdf_solar.resize(3);
+        for (int m = 0; m < 3; ++m) {
+            const double scale = 0.08 / (1.0 + m);
+            o.brdf[m].resize(4, 4);
+            for (int out = 0; out < 4; ++out) {
+                for (int in = 0; in < 4; ++in) {
+                    o.brdf[m](out, in) =
+                        scale * (1.0 + 0.3 * out + 0.1 * in + 0.05 * out * in);
+                }
+            }
+            o.brdf_solar[m].resize(4, 2);
+            for (int out = 0; out < 4; ++out) {
+                for (int k = 0; k < 2; ++k) {
+                    o.brdf_solar[m](out, k) =
+                        scale * (1.2 - 0.2 * out + 0.4 * k);
+                }
+            }
+        }
         return o;
     }
 
@@ -95,9 +117,9 @@ namespace {
             for (size_t m = 0; m < a[k].psi.size(); ++m) {
                 total += a[k].psi[m].cwiseProduct(b[k].psi[m]).sum();
             }
-            total +=
-                a[k].ground_radiance_direct * b[k].ground_radiance_direct +
-                a[k].ground_radiance_diffuse * b[k].ground_radiance_diffuse;
+            for (size_t m = 0; m < a[k].ground.size(); ++m) {
+                total += a[k].ground[m].dot(b[k].ground[m]);
+            }
         }
         return total;
     }
@@ -112,13 +134,16 @@ namespace {
                     psi.data()[i] = u(rng);
                 }
             }
-            solution.ground_radiance_direct = u(rng);
-            solution.ground_radiance_diffuse = u(rng);
+            for (auto& ground : solution.ground) {
+                for (Eigen::Index i = 0; i < ground.size(); ++i) {
+                    ground(i) = u(rng);
+                }
+            }
         }
         return c;
     }
 
-    enum class Part { extinction, ssa, moments, albedo, transmission, all };
+    enum class Part { extinction, ssa, moments, surface, transmission, all };
 
     /** A tangent of one kind, scaled to each quantity's size. */
     ColumnOptics direction(const ColumnOptics& o, Part part, std::mt19937& rng,
@@ -127,7 +152,6 @@ namespace {
         ColumnOptics d;
         d.extinction.setZero(5);
         d.ssa.setZero(5);
-        d.albedo = 0.0;
         d_transmission.setZero(5, s.cos_sza.size());
         const bool all = part == Part::all;
         if (all || part == Part::extinction) {
@@ -152,8 +176,16 @@ namespace {
                 }
             }
         }
-        if (all || part == Part::albedo) {
-            d.albedo = 0.1;
+        if (all || part == Part::surface) {
+            d.brdf = o.brdf;
+            d.brdf_solar = o.brdf_solar;
+            for (auto* list : {&d.brdf, &d.brdf_solar}) {
+                for (auto& values : *list) {
+                    for (Eigen::Index i = 0; i < values.size(); ++i) {
+                        values.data()[i] = 0.05 * u(rng);
+                    }
+                }
+            }
         }
         if (all || part == Part::transmission) {
             for (Eigen::Index i = 0; i < d_transmission.size(); ++i) {
@@ -167,7 +199,12 @@ namespace {
         ColumnOptics r = o;
         r.extinction += h * d.extinction;
         r.ssa += h * d.ssa;
-        r.albedo += h * d.albedo;
+        for (size_t m = 0; m < d.brdf.size(); ++m) {
+            r.brdf[m] += h * d.brdf[m];
+        }
+        for (size_t m = 0; m < d.brdf_solar.size(); ++m) {
+            r.brdf_solar[m] += h * d.brdf_solar[m];
+        }
         if (d.legendre.size() > 0) {
             r.legendre += h * d.legendre;
         }
@@ -180,8 +217,17 @@ namespace {
     }
 
     double optics_inner(const ColumnOptics& gradient, const ColumnOptics& d) {
-        double total = gradient.extinction.dot(d.extinction) +
-                       gradient.ssa.dot(d.ssa) + gradient.albedo * d.albedo;
+        double total =
+            gradient.extinction.dot(d.extinction) + gradient.ssa.dot(d.ssa);
+        for (size_t m = 0; m < std::min(gradient.brdf.size(), d.brdf.size());
+             ++m) {
+            total += gradient.brdf[m].cwiseProduct(d.brdf[m]).sum();
+        }
+        for (size_t m = 0;
+             m < std::min(gradient.brdf_solar.size(), d.brdf_solar.size());
+             ++m) {
+            total += gradient.brdf_solar[m].cwiseProduct(d.brdf_solar[m]).sum();
+        }
         for (auto [g, t] :
              {std::pair{&gradient.legendre, &d.legendre},
               std::pair{&gradient.a2, &d.a2}, std::pair{&gradient.a3, &d.a3},
@@ -234,18 +280,18 @@ namespace {
                                << fd.cwiseAbs().maxCoeff());
                 REQUIRE(error <= 1e-6 * scale);
             }
-            const double fd_ground = (up[k].ground_radiance_diffuse -
-                                      down[k].ground_radiance_diffuse) /
-                                     (2.0 * h);
-            INFO("ground " << tangent[k].ground_radiance_diffuse << " "
-                           << fd_ground);
-            REQUIRE(std::abs(tangent[k].ground_radiance_diffuse - fd_ground) <=
-                    1e-6 * solutions[k].ground_radiance_diffuse);
-            const double fd_direct = (up[k].ground_radiance_direct -
-                                      down[k].ground_radiance_direct) /
-                                     (2.0 * h);
-            REQUIRE(std::abs(tangent[k].ground_radiance_direct - fd_direct) <=
-                    1e-6 * solutions[k].ground_radiance_direct);
+            REQUIRE(tangent[k].ground.size() == solutions[k].ground.size());
+            for (size_t m = 0; m < solutions[k].ground.size(); ++m) {
+                const Eigen::VectorXd fd =
+                    (up[k].ground[m] - down[k].ground[m]) / (2.0 * h);
+                const double scale = std::max(
+                    solutions[k].ground[m].cwiseAbs().maxCoeff(), 1e-30);
+                const double error =
+                    (tangent[k].ground[m] - fd).cwiseAbs().maxCoeff();
+                INFO("ground mode " << m << " error " << error << " scale "
+                                    << scale);
+                REQUIRE(error <= 1e-6 * scale);
+            }
         }
 
         // adjoint identity
@@ -269,7 +315,7 @@ TEST_CASE("curved column operator tangent matches finite differences",
     for (int num_stokes : {1, 3}) {
         for (int cap : {1000, 2}) {
             for (Part part : {Part::extinction, Part::ssa, Part::moments,
-                              Part::albedo, Part::transmission, Part::all}) {
+                              Part::surface, Part::transmission, Part::all}) {
                 for (Solver solver : {Solver::iterative, Solver::dense}) {
                     for (bool tables : {false, true}) {
                         check(num_stokes, cap, part, solver, tables);
@@ -324,8 +370,11 @@ TEST_CASE("curved column derivative tables match the sub-step sweeps",
             REQUIRE(close(gradient[1].ssa, gradient[0].ssa));
             REQUIRE(close(gradient[1].legendre, gradient[0].legendre));
             REQUIRE(close(transmission_gradient[1], transmission_gradient[0]));
-            REQUIRE(std::abs(gradient[1].albedo - gradient[0].albedo) <=
-                    1e-12 * std::abs(gradient[0].albedo));
+            for (size_t m = 0; m < gradient[0].brdf.size(); ++m) {
+                REQUIRE(close(gradient[1].brdf[m], gradient[0].brdf[m]));
+                REQUIRE(close(gradient[1].brdf_solar[m],
+                              gradient[0].brdf_solar[m]));
+            }
             if (num_stokes == 3) {
                 REQUIRE(close(gradient[1].a2, gradient[0].a2));
                 REQUIRE(close(gradient[1].a3, gradient[0].a3));
@@ -357,8 +406,9 @@ TEST_CASE("curved column multi-set adjoint matches one set at a time",
                 for (auto& psi : zero.psi) {
                     psi.setZero();
                 }
-                zero.ground_radiance_direct = 0.0;
-                zero.ground_radiance_diffuse = 0.0;
+                for (auto& ground : zero.ground) {
+                    ground.setZero();
+                }
             }
             ColumnOperator::AdjointWork work;
             op.prepare_adjoint(s.cos_sza, s.transmission, solutions, work);
@@ -384,8 +434,11 @@ TEST_CASE("curved column multi-set adjoint matches one set at a time",
                 REQUIRE(close(gradients[g].legendre, gradient.legendre));
                 REQUIRE(
                     close(transmission_gradients[g], transmission_gradient));
-                REQUIRE(std::abs(gradients[g].albedo - gradient.albedo) <=
-                        1e-12 * std::abs(gradient.albedo));
+                for (size_t m = 0; m < gradient.brdf.size(); ++m) {
+                    REQUIRE(close(gradients[g].brdf[m], gradient.brdf[m]));
+                    REQUIRE(close(gradients[g].brdf_solar[m],
+                                  gradient.brdf_solar[m]));
+                }
                 if (num_stokes == 3) {
                     REQUIRE(close(gradients[g].a2, gradient.a2));
                     REQUIRE(close(gradients[g].a3, gradient.a3));
@@ -414,7 +467,9 @@ TEST_CASE("curved column operator tangent is zero along a zero direction",
         for (const auto& psi : column.psi) {
             REQUIRE(psi.isZero(0.0));
         }
-        REQUIRE(column.ground_radiance_diffuse == 0.0);
+        for (const auto& ground : column.ground) {
+            REQUIRE(ground.isZero(0.0));
+        }
     }
 }
 
@@ -449,9 +504,13 @@ TEST_CASE("curved column iterative solve matches the dense solve",
                                                               .cwiseAbs()
                                                               .maxCoeff());
                     }
-                    const double ground = result[0][k].ground_radiance_diffuse;
-                    REQUIRE(std::abs(result[1][k].ground_radiance_diffuse -
-                                     ground) <= 1e-8 * std::abs(ground));
+                    for (size_t m = 0; m < result[0][k].ground.size(); ++m) {
+                        const Eigen::VectorXd& ground = result[0][k].ground[m];
+                        REQUIRE((result[1][k].ground[m] - ground)
+                                    .cwiseAbs()
+                                    .maxCoeff() <=
+                                1e-8 * ground.cwiseAbs().maxCoeff());
+                    }
                 }
                 INFO("stokes " << num_stokes << " cap " << cap << " scale "
                                << scale << " difference " << difference

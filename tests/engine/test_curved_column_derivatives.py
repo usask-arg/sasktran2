@@ -321,3 +321,72 @@ def test_constituent_weighting_functions(num_stokes, delta_m_scaling):
         wf_dim="aerosol_altitude",
         decimal=5,
     )
+
+
+@pytest.mark.parametrize("num_stokes", [1, 3])
+def test_brdf_weighting_functions(num_stokes):
+    # Spec gate B4: a MODIS surface (all three kernels, not Lambertian), its
+    # weighting functions, an atmospheric one through the reflected direct
+    # beam, and the native products, which use the VJP path.
+    wavelengths = np.array([500.0, 600.0])
+    config = _config(num_stokes)
+    config.num_singlescatter_moments = 16
+    config.num_streams = 8
+    geometry = _geometry()
+    atmosphere = sk.Atmosphere(
+        geometry, config, wavelengths_nm=wavelengths, calculate_derivatives=True
+    )
+    sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
+    atmosphere["rayleigh"] = sk.constituent.Rayleigh()
+    atmosphere["aerosol"] = sk.test_util.scenarios.test_aerosol_constituent(ALTITUDES_M)
+    extinction = atmosphere["aerosol"].extinction_per_m
+    extinction[:] = np.maximum(extinction, 1.0e-9)
+    atmosphere["surface"] = sk.constituent.MODIS(
+        isotropic=np.array([0.1, 0.12]),
+        volumetric=np.array([0.05, 0.06]),
+        geometric=np.array([0.02, 0.025]),
+        wavelengths_nm=wavelengths,
+    )
+    engine = sk.Engine(config, geometry, _viewing_geometry())
+
+    for kernel in ("isotropic", "volumetric", "geometric"):
+        result = numeric_wf(
+            getattr(atmosphere["surface"], kernel),
+            1e-4,
+            engine,
+            atmosphere,
+            f"wf_surface_{kernel}",
+        )
+        # the radiance is linear in the kernel weights
+        validate_wf(
+            result[f"wf_surface_{kernel}"],
+            result[f"wf_surface_{kernel}_numeric"],
+            wf_dim="surface_wavelength",
+            decimal=8,
+        )
+    result = numeric_wf(extinction, 1e-4, engine, atmosphere, "wf_aerosol_extinction")
+    validate_wf(
+        result["wf_aerosol_extinction"],
+        result["wf_aerosol_extinction_numeric"],
+        wf_dim="aerosol_altitude",
+        decimal=5,
+    )
+
+    linearization = engine.linearize(atmosphere)
+    names = ["surface_isotropic", "surface_volumetric", "surface_geometric"]
+    tangent = linearization.tangent_template[names]
+    for i, name in enumerate(names):
+        tangent[name].data[:] = np.linspace(0.02, -0.01, tangent[name].size) + 0.01 * i
+    jvp = linearization.jvp(tangent)
+    cotangent = xr.ones_like(linearization.value)
+    cotangent.data[:] = np.linspace(0.35, 1.1, cotangent.size).reshape(cotangent.shape)
+    gradient = linearization.vjp(cotangent, parameters=tuple(names))
+    lhs = float((jvp * cotangent).sum())
+    rhs = float(sum((tangent[name] * gradient[name]).sum() for name in names))
+    np.testing.assert_allclose(lhs, rhs, rtol=1.0e-10)
+    xr.testing.assert_allclose(
+        _apply(linearization.jacobian, tangent, names, jvp.dims).transpose(*jvp.dims),
+        jvp,
+        rtol=1.0e-9,
+        atol=1.0e-14,
+    )

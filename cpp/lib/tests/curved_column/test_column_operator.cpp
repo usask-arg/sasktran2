@@ -3,6 +3,7 @@
 
 #include <sasktran2/test_helper.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
@@ -12,6 +13,7 @@ using sasktran2::curved_column::ColumnOperator;
 using sasktran2::curved_column::ColumnOptics;
 using sasktran2::curved_column::ColumnSolution;
 using sasktran2::curved_column::RaySet;
+using sasktran2::curved_column::set_lambertian;
 
 namespace {
     const std::vector<double> kExtinction = {
@@ -37,8 +39,23 @@ namespace {
         optics.legendre.row(0).setConstant(1.0);
         optics.legendre.row(1).setConstant(0.3);
         optics.legendre.row(2).setConstant(0.5);
-        optics.albedo = 0.4;
+        // 4 core rays in every test here; one solar column fits all
+        set_lambertian(optics, 0.4, 4, 1);
         return optics;
+    }
+
+    /** max |a - b| over the surface unknowns, relative to max |b|. */
+    double ground_difference(const ColumnSolution& a, const ColumnSolution& b) {
+        REQUIRE(a.ground.size() == b.ground.size());
+        double scale = 0.0;
+        double difference = 0.0;
+        for (size_t m = 0; m < b.ground.size(); ++m) {
+            REQUIRE(a.ground[m].size() == b.ground[m].size());
+            scale = std::max(scale, b.ground[m].cwiseAbs().maxCoeff());
+            difference = std::max(
+                difference, (a.ground[m] - b.ground[m]).cwiseAbs().maxCoeff());
+        }
+        return scale > 0.0 ? difference / scale : difference;
     }
 
     void require_close(const Eigen::VectorXd& actual,
@@ -63,11 +80,7 @@ namespace {
             REQUIRE((actual.psi[m] - expected.psi[m]).cwiseAbs().maxCoeff() <=
                     tolerance * scale);
         }
-        REQUIRE(actual.ground_radiance_direct ==
-                expected.ground_radiance_direct);
-        REQUIRE(std::abs(actual.ground_radiance_diffuse -
-                         expected.ground_radiance_diffuse) <=
-                tolerance * std::abs(expected.ground_radiance_diffuse));
+        REQUIRE(ground_difference(actual, expected) <= tolerance);
     }
 
     /** small_optics with polarising Greek coefficients at l = 2. */
@@ -152,10 +165,13 @@ TEST_CASE("curved column solution matches the reference solver",
                   {1.281486544557373e-03, 1.891457112378439e-03,
                    1.590026836722371e-03, 1.369789519869765e-03,
                    1.205996862376940e-03});
-    REQUIRE(std::abs(solution.ground_radiance_direct - 5.673179512136151e-02) <
-            1e-12);
-    REQUIRE(std::abs(solution.ground_radiance_diffuse - 1.227245667579857e-02) <
-            1e-10);
+    // the diffuse radiance leaving a Lambertian surface, the same along
+    // every core ray
+    REQUIRE(op.num_surface_modes() == 1);
+    const Eigen::VectorXd leaving = op.reflection(0) * solution.ground[0];
+    for (Eigen::Index c = 0; c < leaving.size(); ++c) {
+        REQUIRE(std::abs(leaving(c) - 1.227245667579857e-02) < 1e-10);
+    }
 }
 
 TEST_CASE("curved column ignores stored moments that are zero",
@@ -183,13 +199,13 @@ TEST_CASE("curved column surface reflection only adds radiance",
                                                          5);
 
     ColumnOptics black = small_optics(3);
-    black.albedo = 0.0;
+    set_lambertian(black, 0.0, 4, 1);
     ColumnOperator op_black(rays);
     op_black.build(black);
     ColumnSolution dark;
     op_black.solve(0.6, transmission, dark);
-    REQUIRE(dark.ground_radiance_direct == 0.0);
-    REQUIRE(std::abs(dark.ground_radiance_diffuse) < 1e-15);
+    REQUIRE((op_black.reflection(0) * dark.ground[0]).cwiseAbs().maxCoeff() ==
+            0.0);
 
     ColumnOperator op_bright(rays);
     op_bright.build(small_optics(3));
@@ -324,7 +340,7 @@ TEST_CASE("curved column first-order forcing does not need an l = 0 source",
 
     ColumnOperator op(rays);
     op.build(zero);
-    REQUIRE(op.num_active(0) == 5 * 3 - 1 + 1);
+    REQUIRE(op.num_active(0) == 5 * 3 - 1 + 4);
     require_same(solve_fresh(rays, zero), solve_fresh(rays, tiny), 1e-8);
 }
 
@@ -342,7 +358,7 @@ TEST_CASE("curved column operator can be rebuilt", "[curved_column]") {
     five.legendre.row(4).setConstant(0.1);
     five.extinction *= 3.0;
     five.ssa *= 0.9;
-    five.albedo = 0.1;
+    set_lambertian(five, 0.1, 4, 1);
     ColumnOperator op(rays);
     ColumnSolution solution;
     op.build(five);
@@ -366,9 +382,7 @@ TEST_CASE("curved column operator can be rebuilt", "[curved_column]") {
         REQUIRE((solution.psi[m] - expected.psi[m]).cwiseAbs().maxCoeff() <=
                 1e-15);
     }
-    REQUIRE(solution.ground_radiance_direct == expected.ground_radiance_direct);
-    REQUIRE(std::abs(solution.ground_radiance_diffuse -
-                     expected.ground_radiance_diffuse) <= 1e-15);
+    REQUIRE(ground_difference(solution, expected) <= 1e-14);
 }
 
 TEST_CASE("curved column solves several SZA columns at once",
@@ -403,11 +417,7 @@ TEST_CASE("curved column solves several SZA columns at once",
             REQUIRE((batch[k].psi[m] - single.psi[m]).cwiseAbs().maxCoeff() <=
                     1e-14 * scale);
         }
-        REQUIRE(batch[k].ground_radiance_direct ==
-                single.ground_radiance_direct);
-        REQUIRE(std::abs(batch[k].ground_radiance_diffuse -
-                         single.ground_radiance_diffuse) <=
-                1e-14 * std::abs(single.ground_radiance_diffuse));
+        REQUIRE(ground_difference(batch[k], single) <= 1e-14);
     }
     // the columns differ, so a mix-up between them would show above
     REQUIRE(std::abs(batch[0].psi[0](0, 0) - batch[1].psi[0](0, 0)) >
@@ -450,7 +460,7 @@ TEST_CASE("curved column caps the moments that multiply scatter",
     capped.set_max_source_legendre(3);
     capped.build(optics);
     REQUIRE(capped.num_legendre() == 5);
-    REQUIRE(capped.num_active(0) == 5 * 3 + 1);
+    REQUIRE(capped.num_active(0) == 5 * 3 + 4);
     REQUIRE(capped.num_active(2) == 5);
     REQUIRE(capped.num_active(3) == 0);
     REQUIRE(capped.num_active(4) == 0);
@@ -496,8 +506,9 @@ TEST_CASE("curved column factorises only moments that scatter",
     ColumnOperator op(rays);
     op.build(sparse);
     REQUIRE(op.num_legendre() == 5);
-    // m = 0: l = 0 and l = 2 on four levels, l = 1, 3, 4 on two, surface
-    REQUIRE(op.num_active(0) == 4 + 4 + 3 * 2 + 1);
+    // m = 0: l = 0 and l = 2 on four levels, l = 1, 3, 4 on two, and
+    // one surface unknown per core ray
+    REQUIRE(op.num_active(0) == 4 + 4 + 3 * 2 + 4);
     REQUIRE(op.num_active(1) == 4 + 3 * 2);
     REQUIRE(op.num_active(3) == 2 * 2);
     REQUIRE(op.num_active(4) == 2);
@@ -521,7 +532,7 @@ TEST_CASE("curved column factorises only moments that scatter",
     dense.ssa(4) = 1e-9;
     ColumnOperator full(rays);
     full.build(dense);
-    REQUIRE(full.num_active(0) == 5 * 5 + 1);
+    REQUIRE(full.num_active(0) == 5 * 5 + 4);
     ColumnSolution expected;
     full.solve(0.6, transmission, expected);
 
@@ -533,9 +544,7 @@ TEST_CASE("curved column factorises only moments that scatter",
         REQUIRE((pruned.psi[m] - expected.psi[m]).cwiseAbs().maxCoeff() <=
                 1e-7 * scale);
     }
-    REQUIRE(std::abs(pruned.ground_radiance_diffuse -
-                     expected.ground_radiance_diffuse) <=
-            1e-7 * expected.ground_radiance_diffuse);
+    REQUIRE(ground_difference(pruned, expected) <= 1e-7);
 }
 
 TEST_CASE("curved column vector operator with only a1 is the scalar one",
@@ -571,9 +580,7 @@ TEST_CASE("curved column vector operator with only a1 is the scalar one",
             }
         }
     }
-    REQUIRE(std::abs(vector.ground_radiance_diffuse -
-                     scalar.ground_radiance_diffuse) <=
-            1e-12 * scalar.ground_radiance_diffuse);
+    REQUIRE(ground_difference(vector, scalar) <= 1e-12);
 }
 
 TEST_CASE("curved column vector operator rejects bad inputs",
@@ -643,9 +650,7 @@ TEST_CASE("curved column vector solution changes sign with b1",
                         .maxCoeff() <= 1e-12 * scale);
         }
     }
-    REQUIRE(std::abs(minus.ground_radiance_diffuse -
-                     plus.ground_radiance_diffuse) <=
-            1e-12 * plus.ground_radiance_diffuse);
+    REQUIRE(ground_difference(minus, plus) <= 1e-12);
 }
 
 TEST_CASE("curved column vector solution does not depend on bookkeeping",

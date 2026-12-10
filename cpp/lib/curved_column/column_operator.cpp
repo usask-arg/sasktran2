@@ -13,6 +13,14 @@ namespace sasktran2::curved_column {
         constexpr double kNoSource = 1e-12;
     } // namespace
 
+    void set_lambertian(ColumnOptics& optics, double albedo, int num_core,
+                        int num_columns) {
+        optics.brdf.assign(
+            1, Eigen::MatrixXd::Constant(num_core, num_core, albedo / kPi));
+        optics.brdf_solar.assign(
+            1, Eigen::MatrixXd::Constant(num_core, num_columns, albedo / kPi));
+    }
+
     ColumnOperator::ColumnOperator(const RaySet& rays, int num_stokes,
                                    double max_step, double max_dtau)
         : m_rays(rays), m_num_stokes(num_stokes), m_max_step(max_step),
@@ -21,9 +29,9 @@ namespace sasktran2::curved_column {
             throw std::invalid_argument(
                 "ColumnOperator requires num_stokes = 1 or 3");
         }
-        m_is_ground_out.assign(rays.num_nodes(), 0);
+        m_ground_out_core.assign(rays.num_nodes(), -1);
         for (int c = 0; c < rays.num_core(); ++c) {
-            m_is_ground_out[rays.ground_out()[c]] = 1;
+            m_ground_out_core[rays.ground_out()[c]] = c;
         }
         m_node_slot.assign(rays.num_nodes(), -1);
         m_level_ptr.assign(1, 0);
@@ -55,6 +63,22 @@ namespace sasktran2::curved_column {
         for (int c = 0; c < rays.num_core(); ++c) {
             m_ground_in_slot[c] = m_node_slot[rays.ground_in()[c]];
             m_slot_ground_in[m_ground_in_slot[c]] = c;
+        }
+        // every node of an upward ray from the surface belongs to that ray's
+        // core ray
+        m_slot_ground_core.assign(rays.num_nodes(), -1);
+        {
+            int core_ray = -1;
+            int previous = -1;
+            for (int s = 0; s < rays.num_segments(); ++s) {
+                const int a = rays.seg_from()[s];
+                if (a != previous) {
+                    core_ray = m_ground_out_core[a];
+                    m_slot_ground_core[m_node_slot[a]] = core_ray;
+                }
+                previous = rays.seg_to()[s];
+                m_slot_ground_core[m_node_slot[previous]] = core_ray;
+            }
         }
 
         // The order build() stores node responses in: a ray's first node,
@@ -231,6 +255,22 @@ namespace sasktran2::curved_column {
             }
         }
 
+        const int num_core = m_rays.num_core();
+        if (optics.brdf_solar.size() != optics.brdf.size()) {
+            throw std::invalid_argument("ColumnOperator::build requires one "
+                                        "brdf_solar matrix per brdf mode");
+        }
+        for (size_t m = 0; m < optics.brdf.size(); ++m) {
+            if (optics.brdf[m].rows() != num_core ||
+                optics.brdf[m].cols() != num_core ||
+                optics.brdf_solar[m].rows() != num_core ||
+                optics.brdf_solar[m].cols() != optics.brdf_solar[0].cols()) {
+                throw std::invalid_argument(
+                    "ColumnOperator::build requires brdf num_core x num_core "
+                    "and brdf_solar num_core x columns in every mode");
+            }
+        }
+
         m_built = false; // until every mode is factorised
         ++m_build_count;
         int num_legendre = 1;
@@ -251,7 +291,16 @@ namespace sasktran2::curved_column {
             std::min(m_min_legendre, static_cast<int>(optics.legendre.rows())));
         m_num_legendre = num_legendre;
         m_extinction = optics.extinction;
-        m_albedo = optics.albedo;
+        m_surface_modes =
+            std::min(static_cast<int>(optics.brdf.size()), num_legendre);
+        m_brdf.assign(optics.brdf.begin(),
+                      optics.brdf.begin() + m_surface_modes);
+        m_brdf_solar.assign(optics.brdf_solar.begin(),
+                            optics.brdf_solar.begin() + m_surface_modes);
+        m_reflection.resize(m_surface_modes);
+        for (int m = 0; m < m_surface_modes; ++m) {
+            m_reflection[m] = reflection_of(m, m_brdf[m]);
+        }
         m_ssa = optics.ssa;
         m_legendre = optics.legendre.topRows(num_legendre);
         if (vector) {
@@ -293,7 +342,8 @@ namespace sasktran2::curved_column {
             const int components = num_components(m);
             const int per_level = lm * components;
             const int core = n * per_level;
-            const int size = core + (m == 0 ? 1 : 0);
+            const int surface = surface_rows(m);
+            const int size = core + surface;
 
             // Column s of ssa * B_l: the (I, Q, U) source coefficients per
             // unit psi_l^m component s at level j.  B_l = [[a1, b1, 0],
@@ -330,8 +380,8 @@ namespace sasktran2::curved_column {
                 }
             }
             const int num_sources = static_cast<int>(active.size());
-            if (m == 0) {
-                active.push_back(core);
+            for (int c = 0; c < surface; ++c) {
+                active.push_back(core + c);
             }
             const int num_active = static_cast<int>(active.size());
             if (num_active == 0 || // no source: solve() returns u = rhs
@@ -362,7 +412,7 @@ namespace sasktran2::curved_column {
             }
 
             // The sweep stores each node's scaled response to the active
-            // sources (then for m = 0 its response to the surface radiance)
+            // sources (then its response to the surface unknowns)
             // as `components` rows of flat (I, Q, U), a block of consecutive
             // visits at a time.  Within a block the rows are grouped by
             // level, and project holds the matching rows of
@@ -464,6 +514,7 @@ namespace sasktran2::curved_column {
             Eigen::RowVectorXd path_t =
                 Eigen::RowVectorXd::Zero(vector ? num_sources : 0);
             double ground = 0.0;
+            int ground_core = -1; // core ray of the current upward ray
 
             // Stores the node's scaled (I, Q, U) response: the source
             // Pi_l(mu) (scale_i, scale_q, scale_u) integrated along the path.
@@ -485,18 +536,22 @@ namespace sasktran2::curved_column {
                         path_r.cwiseProduct(scale_u) -
                         path_t.cwiseProduct(scale_q);
                 }
-                if (m == 0) {
-                    // the surface radiance is unpolarised
-                    flat(row, num_sources) = ground;
-                    if (components == 2) {
-                        flat(row + 1, num_sources) = 0.0;
+                if (surface > 0) {
+                    // the surface radiance R ground is unpolarised
+                    if (ground_core >= 0) {
+                        flat.row(row).segment(num_sources, surface) =
+                            ground * m_reflection[m].row(ground_core);
+                    } else {
+                        flat.row(row).segment(num_sources, surface).setZero();
+                    }
+                    for (int i = 1; i < components; ++i) {
+                        flat.row(row + i)
+                            .segment(num_sources, surface)
+                            .setZero();
                     }
                     const int c = m_slot_ground_in[slot];
-                    if (c >= 0) { // surface diffuse radiance row
-                        kernel.row(core).head(num_sources) -=
-                            (2.0 * m_albedo * m_rays.core_weight()(c) *
-                             m_rays.core_mu()(c)) *
-                            flat.row(row).head(num_sources);
+                    if (c >= 0) { // surface row: I arriving along core ray c
+                        kernel.row(core + c) -= flat.row(row);
                     }
                 }
                 if (++visit == block_end) {
@@ -513,7 +568,8 @@ namespace sasktran2::curved_column {
                     path_p.setZero();
                     path_r.setZero();
                     path_t.setZero();
-                    ground = m_is_ground_out[a] ? 1.0 : 0.0;
+                    ground_core = m_ground_out_core[a];
+                    ground = ground_core >= 0 ? 1.0 : 0.0;
                     deposit(a);
                 }
                 const double trans = m_seg_trans[s];
@@ -585,7 +641,7 @@ namespace sasktran2::curved_column {
         const int components = num_components(m);
         const int per_level = lm * components;
         const int core = n * per_level;
-        rhs.resize(core + (m == 0 ? 1 : 0), num_columns);
+        rhs.resize(core + surface_rows(m), num_columns);
         const RowMatrix weighted = m_slot_half_weight.asDiagonal() * radiance;
         const auto node_pbar = m_node_pbar[m].leftCols(lm);
         Eigen::MatrixXd moment(lm, num_columns);
@@ -624,15 +680,10 @@ namespace sasktran2::curved_column {
                 }
             }
         }
-        if (m == 0) {
-            // surface radiance from the diffuse illumination (I only)
-            rhs.row(core).setZero();
-            for (int c = 0; c < m_rays.num_core(); ++c) {
-                rhs.row(core) +=
-                    (2.0 * m_albedo * m_rays.core_weight()(c) *
-                     m_rays.core_mu()(c)) *
-                    radiance.row(m_ground_in_slot[c]).head(num_columns);
-            }
+        // surface rows: the I arriving along each core ray
+        for (int c = 0; c < surface_rows(m); ++c) {
+            rhs.row(core + c) =
+                radiance.row(m_ground_in_slot[c]).head(num_columns);
         }
     }
 
@@ -679,13 +730,9 @@ namespace sasktran2::curved_column {
             }
             out = m_slot_half_weight.segment(start, count).asDiagonal() * out;
         }
-        if (m == 0) {
-            for (int c = 0; c < m_rays.num_core(); ++c) {
-                radiance.row(m_ground_in_slot[c]).head(num_columns) +=
-                    (2.0 * m_albedo * m_rays.core_weight()(c) *
-                     m_rays.core_mu()(c)) *
-                    moments.row(core);
-            }
+        for (int c = 0; c < surface_rows(m); ++c) {
+            radiance.row(m_ground_in_slot[c]).head(num_columns) +=
+                moments.row(core + c);
         }
     }
 
@@ -875,6 +922,41 @@ namespace sasktran2::curved_column {
         }
     }
 
+    Eigen::MatrixXd
+    ColumnOperator::reflection_of(int m, const Eigen::MatrixXd& brdf) const {
+        // R(c, c') = pi (1 + delta_m0) w_c' mu_c' rho_m(mu_c', mu_c)
+        const Eigen::RowVectorXd flux =
+            (kPi * (m == 0 ? 2.0 : 1.0)) *
+            m_rays.core_weight().cwiseProduct(m_rays.core_mu()).transpose();
+        return brdf.array().rowwise() * flux.array();
+    }
+
+    Eigen::MatrixXd
+    ColumnOperator::surface_matrix(const std::vector<ColumnSolution>& solutions,
+                                   int m) const {
+        Eigen::MatrixXd ground(m_rays.num_core(), solutions.size());
+        for (size_t k = 0; k < solutions.size(); ++k) {
+            ground.col(k) = solutions[k].ground.at(m);
+        }
+        return ground;
+    }
+
+    RowMatrix ColumnOperator::direct_boundary(
+        int m, const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+        const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+        const Eigen::MatrixXd& brdf_solar) const {
+        const int num_columns = static_cast<int>(cos_sza.size());
+        const double sign = (m % 2 == 0) ? 1.0 : -1.0;
+        RowMatrix direct(m_rays.num_core(), num_columns);
+        const bool shared = brdf_solar.cols() == 1;
+        for (int k = 0; k < num_columns; ++k) {
+            direct.col(k) =
+                (sign * std::max(cos_sza(k), 0.0) * transmission(0, k)) *
+                brdf_solar.col(shared ? 0 : k);
+        }
+        return direct;
+    }
+
     int ColumnOperator::num_source_orders(int m) const {
         return std::clamp(m_max_source_legendre - m, 0, m_num_legendre - m);
     }
@@ -895,14 +977,18 @@ namespace sasktran2::curved_column {
                 "ColumnOperator::solve requires transmission to be "
                 "num_levels x cos_sza.size()");
         }
+        for (int m = 0; m < m_surface_modes; ++m) {
+            if (m_brdf_solar[m].cols() != num_columns &&
+                m_brdf_solar[m].cols() != 1) {
+                throw std::invalid_argument(
+                    "ColumnOperator::solve requires brdf_solar with one "
+                    "column per cos_sza, or a single column");
+            }
+        }
         solutions.resize(num_columns);
-        Eigen::VectorXd direct(num_columns);
         for (int k = 0; k < num_columns; ++k) {
-            direct(k) =
-                m_albedo / kPi * std::max(cos_sza(k), 0.0) * transmission(0, k);
             solutions[k].psi.resize(num_legendre);
-            solutions[k].ground_radiance_direct = direct(k);
-            solutions[k].ground_radiance_diffuse = 0.0;
+            solutions[k].ground.resize(m_surface_modes);
         }
 
         // path integrals of the singly scattered source per order and column
@@ -910,7 +996,6 @@ namespace sasktran2::curved_column {
             forcing_sources(m_ssa, m_legendre, m_b1, transmission));
 
         const RowMatrix forcing_rows = forcing;
-        const Eigen::RowVectorXd direct_row = direct.transpose();
         Eigen::MatrixXd rhs;
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
@@ -920,14 +1005,19 @@ namespace sasktran2::curved_column {
             // moments at every level, and the surface flux, of the
             // first-order radiance at every node: exact scattering angle,
             // Pi_l(mu_node) B_l Pi_l(-mu0) e_I
+            const RowMatrix direct =
+                m < m_surface_modes
+                    ? direct_boundary(m, cos_sza, transmission, m_brdf_solar[m])
+                    : RowMatrix();
             first_order_moments(m, forcing_coefficients(m, cos_sza),
-                                forcing_rows, direct_row, rhs);
+                                forcing_rows, direct, rhs);
             const Eigen::MatrixXd u = apply_inverse(m, rhs);
             for (int k = 0; k < num_columns; ++k) {
                 solutions[k].psi[m] =
                     Eigen::Map<const RowMatrix>(u.col(k).data(), n, per_level);
-                if (m == 0) {
-                    solutions[k].ground_radiance_diffuse = u(core, k);
+                if (m < m_surface_modes) {
+                    solutions[k].ground[m] =
+                        u.col(k).segment(core, surface_rows(m));
                 }
             }
         }

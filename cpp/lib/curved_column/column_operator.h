@@ -28,8 +28,25 @@ namespace sasktran2::curved_column {
         Eigen::MatrixXd a2;
         Eigen::MatrixXd a3;
         Eigen::MatrixXd b1;
-        double albedo = 0.0; /**< Lambertian */
+        /** Surface BRDF (its I->I element) as a cosine series in the
+         *  azimuth difference of the propagation directions, rho = sum_m
+         *  rho_m cos(m dphi), dphi = 0 for forward reflection:
+         *  brdf[m](c_out, c_in) = rho_m(mu_in = core_mu(c_in), mu_out =
+         *  core_mu(c_out)), num_core x num_core.  Modes past brdf.size() are
+         *  zero (a Lambertian albedo A is brdf = {A / pi everywhere}); an
+         *  empty brdf is a black surface with no surface unknowns, so no
+         *  surface derivatives either. */
+        std::vector<Eigen::MatrixXd> brdf;
+        /** brdf_solar[m](c_out, k) = rho_m(mu_in = cos_sza(k), mu_out =
+         *  core_mu(c_out)) for the columns k of the solve(), one matrix per
+         *  mode of brdf.  A single column applies to every column (a BRDF
+         *  that does not depend on mu_in, such as a Lambertian one). */
+        std::vector<Eigen::MatrixXd> brdf_solar;
     };
+
+    /** A Lambertian albedo as ColumnOptics::brdf and brdf_solar. */
+    void set_lambertian(ColumnOptics& optics, double albedo, int num_core,
+                        int num_columns);
 
     /** Diffuse field of one SZA column. */
     struct ColumnSolution {
@@ -38,10 +55,12 @@ namespace sasktran2::curved_column {
          *  U) per order.  psi_l^m = 1/2 int Pi_l^m(mu) (I, Q, U)^m(mu) dmu,
          *  with I and Q of mode m on cos(m phi) and U on sin(m phi). */
         std::vector<Eigen::MatrixXd> psi;
-        /** Surface radiance from the reflected direct beam. */
-        double ground_radiance_direct = 0.0;
-        /** Surface radiance from diffuse illumination. */
-        double ground_radiance_diffuse = 0.0;
+        /** ground[m](c): diffuse I of mode m reaching the surface along core
+         *  ray c (its ground_in node), for the modes with a surface
+         *  (ColumnOperator::num_surface_modes()).  The radiance leaving the
+         *  surface along core ray c is sum_c' R_m(c, c') ground[m](c') plus
+         *  the reflected direct beam (ColumnOperator::reflection()). */
+        std::vector<Eigen::VectorXd> ground;
     };
 
     /** out(j, li * S + s) = (ssa_j B_l psi_l(j))_s for l = m + li,
@@ -88,7 +107,7 @@ namespace sasktran2::curved_column {
      *  B_l = [[a1, b1, 0], [b1, a2, 0], [0, 0, a3]], the source of mode m is
      *  ssa sum_l Pi_l^m(mu) B_l psi_l^m.  Mode 0 has no U (T = 0 there), so
      *  it carries (I, Q); the other modes carry (I, Q, U).  Extinction is
-     *  unpolarised and the Lambertian surface depolarises.
+     *  unpolarised and the surface reflects I only (into I).
      *
      *  Lifetime and concurrency: the operator keeps a reference to the
      *  RaySet, which must outlive it (constructing from a temporary is
@@ -144,7 +163,8 @@ namespace sasktran2::curved_column {
         /** Size of the system factorised for mode m: the moment components
          *  psi_l^m (level, s) whose column of ssa * B_l has an entry above
          *  1e-12 (|ssa * beta_l| for one component), with l below the
-         *  source cap, plus the surface for m = 0.  The other moments add no
+         *  source cap, plus the num_core surface unknowns of a mode with a
+         *  surface.  The other moments add no
          *  source; solve() still returns them, computed from the factorised
          *  ones. */
         int num_active(int m) const {
@@ -176,6 +196,7 @@ namespace sasktran2::curved_column {
          *  one entry per level, legendre (and with num_stokes = 3 a2, a3 and
          *  b1) with one column per level; rows past num_legendre() are
          *  ignored and missing rows (or an empty a2, a3 or b1) are zero.
+         *  brdf and brdf_solar are shaped as in the build, or empty (zero).
          *
          *  The model is differentiated as computed: moments are pruned and
          *  capped as in build(), the number of sub-steps of a segment is
@@ -192,11 +213,11 @@ namespace sasktran2::curved_column {
                       std::vector<ColumnSolution>& d_solutions) const;
 
         /** Adjoint of solve_tangent(): for cotangents of the solutions
-         *  (psi, ground_radiance_direct and ground_radiance_diffuse of every
-         *  column, shaped as solutions), sets gradient to the cotangent of
-         *  the optics (extinction, ssa, albedo, and legendre, plus a2, a3
-         *  and b1 with num_stokes = 3, with num_legendre() rows) and
-         *  d_transmission to that of the transmission. */
+         *  (psi and ground of every column, shaped as solutions), sets
+         *  gradient to the cotangent of the optics (extinction, ssa, brdf,
+         *  brdf_solar, and legendre, plus a2, a3 and b1 with num_stokes = 3,
+         *  with num_legendre() rows) and d_transmission to that of the
+         *  transmission. */
         void
         solve_adjoint(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
                       const Eigen::Ref<const Eigen::MatrixXd>& transmission,
@@ -225,8 +246,9 @@ namespace sasktran2::curved_column {
             std::vector<RowMatrix> forward;
             std::vector<RowMatrix> along_lo;
             std::vector<RowMatrix> along_hi;
-            /** m = 0 node radiance with the first-order part, [slot, k] */
-            RowMatrix albedo_radiance;
+            /** per surface mode: the surface boundary [core ray, k] of the
+             *  forward sweep (reflected diffuse and direct beam) */
+            std::vector<RowMatrix> boundary;
         };
         void
         prepare_adjoint(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
@@ -248,6 +270,15 @@ namespace sasktran2::curved_column {
             const AdjointWork* work = nullptr) const;
         /** Increases with every build(). */
         long build_count() const { return m_build_count; }
+
+        /** Modes with surface unknowns: min(brdf.size(), num_legendre()). */
+        int num_surface_modes() const { return m_surface_modes; }
+        /** R_m(c, c') = pi (1 + delta_m0) w_c' mu_c' rho_m(mu_c', mu_c):
+         *  the diffuse I leaving the surface along core ray c per unit
+         *  ground[m](c'). */
+        const Eigen::MatrixXd& reflection(int m) const {
+            return m_reflection.at(m);
+        }
 
         /** Keep at least this many Legendre orders (as far as the optics
          *  have rows) even if the higher ones are zero, so that their
@@ -308,10 +339,11 @@ namespace sasktran2::curved_column {
         void build_node_functions(int num_legendre);
 
         /** (w / 2) Pi^T projection of node radiances, rad[slot,
-         *  s * cols + k], onto the moments of mode m, plus the surface row
-         *  for m = 0: rhs[core (+ 1), cols].  With num_orders >= 0 only the
-         *  orders m .. m + num_orders - 1, rows (level * num_orders + li) *
-         *  S + s (surface last). */
+         *  s * cols + k], onto the moments of mode m, plus the surface rows
+         *  (I at the ground_in nodes) of a mode with a surface: rhs[core +
+         *  surface_rows(m), cols].  With num_orders >= 0 only the orders m ..
+         *  m + num_orders - 1, rows (level * num_orders + li) * S + s
+         *  (surface last). */
         void project(int m, const RowMatrix& radiance, int num_columns,
                      Eigen::MatrixXd& rhs, int num_orders = -1) const;
         /** Transpose of project(). */
@@ -321,38 +353,58 @@ namespace sasktran2::curved_column {
 
         // Iterative solver (column_iterative.cpp).  Mode m's source space
         // holds the orders below the cap, rows (level * ns + li) * S + s
-        // with ns = num_source_orders(m), and for m = 0 the surface last.
+        // with ns = num_source_orders(m), and the surface rows last.
 
         /** Per-segment angular tables, the isotropic tables, the masked
          *  scattering coefficients and the surface response. */
         void build_tables(bool per_mode);
-        /** sigma = D x for the source space x (surface row ignored), and
-         *  x_bar = D^T sigma_bar (surface row left for the caller). */
+        /** sigma = D x for the source space x (surface rows ignored), and
+         *  x_bar = D^T sigma_bar (surface rows left for the caller). */
         void apply_source(int m, const Eigen::MatrixXd& x,
                           RowMatrix& sigma) const;
         void apply_source_transpose(int m, const RowMatrix& sigma_bar,
                                     Eigen::MatrixXd& x_bar) const;
         /** P_m S_m: the node radiance from sources sigma[(level * ns + li)
-         *  * S + s, k] of mode m and the surface radiance boundary(k) (I,
-         *  may be empty) at the surface nodes, swept with the tables and
-         *  projected onto num_orders orders per level (and for m = 0 the
-         *  surface) as it is reached. */
+         *  * S + s, k] of mode m and the surface radiance boundary(c, k) (I,
+         *  num_core rows, may be empty) leaving the surface along core ray
+         *  c, swept with the tables and projected onto num_orders orders per
+         *  level (and the surface rows) as it is reached. */
         void sweep_project(int m, const RowMatrix& sigma,
-                           const Eigen::RowVectorXd& boundary, int num_orders,
+                           const RowMatrix& boundary, int num_orders,
                            RowMatrix& out) const;
         /** Transpose of sweep_project(): sets sigma_bar and (if not null)
-         *  boundary_bar from the cotangent y of out. */
+         *  boundary_bar [num_core, cols] from the cotangent y of out. */
         void sweep_project_transpose(int m, const RowMatrix& y, int num_orders,
                                      RowMatrix& sigma_bar,
-                                     Eigen::RowVectorXd* boundary_bar) const;
-        /** The moments (and m = 0 surface row) of the first-order radiance:
+                                     RowMatrix* boundary_bar) const;
+        /** The moments (and surface rows) of the first-order radiance:
          *  project() of add_forcing_radiance() plus the reflected direct
-         *  beam, one node at a time.  forcing as add_forcing_radiance(),
+         *  beam direct(c, k) leaving the surface along core ray c (may be
+         *  empty), one node at a time.  forcing as add_forcing_radiance(),
          *  row-major. */
         void first_order_moments(int m, const Eigen::MatrixXd& coefficients,
                                  const RowMatrix& forcing,
-                                 const Eigen::RowVectorXd& direct,
+                                 const RowMatrix& direct,
                                  Eigen::MatrixXd& rhs) const;
+        /** pi (1 + delta_m0) brdf(c, c') w_c' mu_c': reflection() for the
+         *  cosine coefficients brdf of mode m (or their tangent). */
+        Eigen::MatrixXd reflection_of(int m, const Eigen::MatrixXd& brdf) const;
+        /** ground[m] of the solutions side by side: [num_core, columns]. */
+        Eigen::MatrixXd
+        surface_matrix(const std::vector<ColumnSolution>& solutions,
+                       int m) const;
+        /** Surface rows of mode m: num_core with a surface, else 0. */
+        int surface_rows(int m) const {
+            return m < m_surface_modes ? m_rays.num_core() : 0;
+        }
+        /** The reflected direct beam of mode m leaving the surface along
+         *  core ray c: (-1)^m brdf_solar(c, k) mu0_k T(0, k), mu0 clipped at
+         *  0 (the sun's propagation azimuth is pi).  A one-column brdf_solar
+         *  applies to every column. */
+        RowMatrix
+        direct_boundary(int m, const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                        const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+                        const Eigen::MatrixXd& brdf_solar) const;
         /** out[slot, p] = sum_level H[slot, level] sources(level, p): the
          *  path integrals of isotropic sources. */
         Eigen::MatrixXd isotropic_sweep(const Eigen::MatrixXd& sources) const;
@@ -399,51 +451,51 @@ namespace sasktran2::curved_column {
 
         /** Integrates sigma[(level * num_orders + li) * components + s, k]
          *  along every ray: radiance[slot, s * cols + k], starting from
-         *  boundary(k) (I) at the surface nodes when boundary is not empty.
+         *  boundary(c, k) (I) at the surface node of core ray c when
+         *  boundary is not empty.
          *  With d_extinction, d_sigma or d_boundary (any may be null) also
          *  the tangent d_radiance.  radiance or d_radiance may be null. */
         void sweep(const SweepTerms& terms, const Eigen::MatrixXd& sigma,
-                   const Eigen::RowVectorXd& boundary,
+                   const RowMatrix& boundary,
                    const Eigen::VectorXd* d_extinction,
-                   const Eigen::MatrixXd* d_sigma,
-                   const Eigen::RowVectorXd* d_boundary, RowMatrix* radiance,
-                   RowMatrix* d_radiance) const;
+                   const Eigen::MatrixXd* d_sigma, const RowMatrix* d_boundary,
+                   RowMatrix* radiance, RowMatrix* d_radiance) const;
         /** Transpose of the tangent of sweep(): from radiance_bar, adds to
          *  sigma_bar (if not null), boundary_bar (if not null and boundary is
          *  not empty) and extinction_bar.  radiance (if not null) receives
          *  the forward values. */
-        void sweep_adjoint(
-            const SweepTerms& terms, const Eigen::MatrixXd& sigma,
-            const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
-            Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
-            Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const;
+        void sweep_adjoint(const SweepTerms& terms,
+                           const Eigen::MatrixXd& sigma,
+                           const RowMatrix& boundary,
+                           const RowMatrix& radiance_bar,
+                           Eigen::MatrixXd* sigma_bar, RowMatrix* boundary_bar,
+                           Eigen::VectorXd& extinction_bar,
+                           RowMatrix* radiance) const;
         /** sweep() and sweep_adjoint() on the tables (set_derivatives()). */
         void table_sweep(const SweepTerms& terms, const Eigen::MatrixXd& sigma,
-                         const Eigen::RowVectorXd& boundary,
+                         const RowMatrix& boundary,
                          const Eigen::VectorXd* d_extinction,
                          const Eigen::MatrixXd* d_sigma,
-                         const Eigen::RowVectorXd* d_boundary,
-                         RowMatrix* radiance, RowMatrix* d_radiance) const;
+                         const RowMatrix* d_boundary, RowMatrix* radiance,
+                         RowMatrix* d_radiance) const;
         /** The forward pass of the adjoint sweep on the tables: node
          *  radiance, and per segment the increments W_alpha sigma and W_beta
          *  sigma (AdjointWork). */
         void table_forward(const SweepTerms& terms,
                            const Eigen::MatrixXd& sigma,
-                           const Eigen::RowVectorXd& boundary,
-                           RowMatrix& forward, RowMatrix& along_lo,
-                           RowMatrix& along_hi) const;
+                           const RowMatrix& boundary, RowMatrix& forward,
+                           RowMatrix& along_lo, RowMatrix& along_hi) const;
         /** The reverse pass for several cotangents side by side:
          *  radiance_bar [slot, s * W + c] for W wide columns c, each the
          *  cotangent of forward column column[c] in set group[c].  Adds to
-         *  sigma_bar [row, c] (if not null), boundary_bar [c] (if not null)
-         *  and extinction_bar [level, group]. */
+         *  sigma_bar [row, c] (if not null), boundary_bar [core ray, c] (if
+         *  not null) and extinction_bar [level, group]. */
         void table_adjoint_rows(
             const SweepTerms& terms, const std::vector<int>& column,
             const std::vector<int>& group, const RowMatrix& forward,
             const RowMatrix& along_lo, const RowMatrix& along_hi,
             const RowMatrix& radiance_bar, RowMatrix* sigma_bar,
-            Eigen::RowVectorXd* boundary_bar,
-            Eigen::MatrixXd& extinction_bar) const;
+            RowMatrix* boundary_bar, Eigen::MatrixXd& extinction_bar) const;
         /** Extinction cotangent [level, group] of the isotropic sweep
          *  forcing = H sources for forcing_bar [slot, (b * W + c) * L + l]
          *  (the layout of forcing_radiance_transpose() with W columns),
@@ -468,7 +520,12 @@ namespace sasktran2::curved_column {
         int m_max_source_legendre = std::numeric_limits<int>::max();
         int m_min_legendre = 1;
         std::size_t m_assembly_bytes = std::size_t{16} << 20;
-        std::vector<char> m_is_ground_out; /**< [node] */
+        /** [node] core ray whose surface node (ground_out) this is, or -1 */
+        std::vector<int> m_ground_out_core;
+        /** [slot] core ray of the upward ray from the surface the node is
+         *  on, or -1: the surface radiance there is m_ground_response(slot)
+         *  times that ray's boundary */
+        std::vector<int> m_slot_ground_core;
         /** Nodes grouped by level: slot of each node, and the first slot of
          *  each level ([N + 1]).  Per-node arrays below are by slot. */
         std::vector<int> m_node_slot;
@@ -498,7 +555,12 @@ namespace sasktran2::curved_column {
 
         bool m_built = false;
         int m_num_legendre = 0;
-        double m_albedo = 0.0;
+        int m_surface_modes = 0;
+        /** ColumnOptics::brdf and brdf_solar of the build, and
+         *  reflection() */
+        std::vector<Eigen::MatrixXd> m_brdf;
+        std::vector<Eigen::MatrixXd> m_brdf_solar;
+        std::vector<Eigen::MatrixXd> m_reflection;
         Eigen::VectorXd m_ssa;
         Eigen::MatrixXd m_legendre; /**< [num_legendre, N] a1 */
         /** [num_legendre, N], num_stokes = 3 only */
@@ -557,7 +619,7 @@ namespace sasktran2::curved_column {
         std::vector<std::array<double, 5>> m_source_coefficients;
 
         /** Per mode m, unknowns indexed
-         *  (level * (L - m) + (l - m)) * S_m + s, surface last for m = 0.
+         *  (level * (L - m) + (l - m)) * S_m + s, then the surface rows.
          *  Active unknowns are sources; inactive ones are not, so their
          *  columns of K are zero and
          *  u_inactive = rhs_inactive + K_inactive,active u_active. */

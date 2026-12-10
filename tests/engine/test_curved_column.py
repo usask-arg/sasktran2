@@ -173,33 +173,75 @@ def test_nonuniform_altitude_grid_matches_reference_solver(monkeypatch):
     np.testing.assert_allclose(engine, reference, rtol=5e-3)
 
 
-@pytest.mark.parametrize("num_threads", [1, 2])
-def test_rejects_non_lambertian_surface(num_threads, capfd):
-    # The surface must be checked before the wavelength-parallel loop: an
-    # exception that escapes an OpenMP parallel region terminates the
-    # process, and the Rust thread pool drops the reason.
-    config = _config()
-    config.num_threads = num_threads
-    geometry = scenes.geometry(0.5)
-    viewing = sk.ViewingGeometry()
-    viewing.add_ray(sk.GroundViewingSolar(0.5, 0.0, 0.8, 200000))
-    atmosphere = sk.Atmosphere(
-        geometry,
-        config,
-        wavelengths_nm=np.array([450.0, 500.0, 550.0, 600.0]),
-        calculate_derivatives=False,
+_BRDF_RAYS = [
+    sk.GroundViewingSolar(0.6, np.radians(relaz), cos_view, 200000)
+    for relaz in (0.0, 45.0, 90.0, 180.0)
+    for cos_view in (0.5, 0.9)
+] + [sk.TangentAltitudeSolar(15000.0, np.radians(60.0), 200000, 0.6)]
+
+
+@pytest.mark.parametrize("num_stokes", [1, 3])
+def test_isotropic_modis_surface_is_lambertian(num_stokes):
+    # Spec gate B1: a MODIS BRDF with only the isotropic kernel goes through
+    # the general surface path (three-plus modes, azimuth quadrature) and
+    # must give the Lambertian answer.
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([450.0]), g=0.7, nmom=16)
+
+    def radiance(**surface):
+        return scenes.run_engine(
+            optics,
+            0.6,
+            _BRDF_RAYS,
+            "cc",
+            num_sza=5,
+            num_threads=2,
+            num_stokes=num_stokes,
+            **surface,
+        )[0]
+
+    np.testing.assert_allclose(
+        radiance(modis=(0.3, 0.0, 0.0)), radiance(albedo=0.3), rtol=1e-10, atol=1e-16
     )
-    sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
-    atmosphere["rayleigh"] = sk.constituent.Rayleigh()
-    atmosphere["surface"] = sk.constituent.brdf.modis.MODIS(0.3, 0.1, 0.05)
-    engine = sk.Engine(config, geometry, viewing)
-    with pytest.raises(RuntimeError):
-        engine.calculate_radiance(atmosphere)
-    captured = capfd.readouterr()
-    # spdlog on Windows writes to the stdout handle cached at start-up,
-    # which capfd does not capture.
-    if sys.platform != "win32":
-        assert "requires a Lambertian surface" in captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    ("surface", "rtol"), [({"albedo": 0.3}, 5e-3), ({"modis": (0.1, 0.3, 0.0)}, 5e-3)]
+)
+def test_brdf_matches_discrete_ordinates_in_the_plane_parallel_limit(surface, rtol):
+    # Spec gate B2.  Discrete ordinates with its own line-of-sight
+    # post-processing (do_full) reflects the BRDF exactly; its engine source
+    # does not (do_source_diffuse_storage.cpp, "Fix for non-lambertian
+    # BRDF").  With 24 streams it is within 0.05 % of 64 here.  Measured
+    # 0.43 % (Lambertian) and 0.30 % (isotropic + Ross-thick) at most.
+    # The Li-sparse kernel is left out: its sec(zenith) terms are unbounded
+    # at the horizon, so the direct beam reflected into grazing directions
+    # depends on the angular quadrature (the curved column moves by 1 % from
+    # 16 to 32 core rays, discrete ordinates with its streams).
+    optics = scenes.add_aerosol(scenes.rayleigh_optics([450.0]), g=0.7, nmom=32)
+    c0 = 0.6
+    rays = _BRDF_RAYS[:-1]
+
+    def multiple_scatter(source, geometry_type, earth_radius_m, num_streams):
+        runs = {
+            s: scenes.run_engine(
+                optics,
+                c0,
+                rays,
+                s,
+                geometry_type=geometry_type,
+                num_sza=5,
+                num_streams=num_streams,
+                num_threads=1,
+                earth_radius_m=earth_radius_m,
+                **surface,
+            )[0]
+            for s in ("none", source)
+        }
+        return runs[source] - runs["none"]
+
+    curved = multiple_scatter("cc", sk.GeometryType.Spherical, 1e9, 32)
+    discrete = multiple_scatter("do_full", sk.GeometryType.PlaneParallel, scenes.RG, 24)
+    np.testing.assert_allclose(curved, discrete, rtol=rtol)
 
 
 @pytest.mark.parametrize(("solar_azimuth", "sza_deg"), [(0.3, 60.0), (-0.7, 85.0)])

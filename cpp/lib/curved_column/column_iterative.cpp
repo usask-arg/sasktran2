@@ -178,7 +178,7 @@ namespace sasktran2::curved_column {
 
     int ColumnOperator::source_rows(int m) const {
         return m_rays.num_levels() * num_source_orders(m) * num_components(m) +
-               (m == 0 ? 1 : 0);
+               surface_rows(m);
     }
 
     void ColumnOperator::build_tables(bool per_mode) {
@@ -226,7 +226,7 @@ namespace sasktran2::curved_column {
             for (int s = 0; s < num_segments; ++s) {
                 const int a = m_rays.seg_from()[s];
                 if (a != previous) {
-                    ground = m_is_ground_out[a] ? 1.0 : 0.0;
+                    ground = m_ground_out_core[a] >= 0 ? 1.0 : 0.0;
                     m_ground_response(m_node_slot[a]) = ground;
                 }
                 ground *= m_seg_trans[s];
@@ -889,7 +889,7 @@ namespace sasktran2::curved_column {
     } // namespace
 
     void ColumnOperator::sweep_project(int m, const RowMatrix& sigma,
-                                       const Eigen::RowVectorXd& boundary,
+                                       const RowMatrix& boundary,
                                        int num_orders, RowMatrix& out) const {
         const int n = m_rays.num_levels();
         const int components = num_components(m);
@@ -901,7 +901,8 @@ namespace sasktran2::curved_column {
         const int out_level = num_orders * components;
         const int core = n * out_level;
         const bool has_boundary = boundary.size() > 0;
-        out.setZero(core + (m == 0 ? 1 : 0), cols);
+        const bool surface = surface_rows(m) > 0;
+        out.setZero(core + surface_rows(m), cols);
         const RowMatrix& node_p = m_node_pbar[m];
         const bool vector = components > 1;
         std::vector<double> heap(width);
@@ -926,14 +927,11 @@ namespace sasktran2::curved_column {
                     vector ? m_node_t[m].row(slot).data() : nullptr, path,
                     out.data() +
                         static_cast<Eigen::Index>(level) * out_level * cols);
-                if (m == 0) {
+                if (surface) {
                     const int c = m_slot_ground_in[slot];
-                    if (c >= 0) {
-                        const double f = 2.0 * m_albedo *
-                                         m_rays.core_weight()(c) *
-                                         m_rays.core_mu()(c);
+                    if (c >= 0) { // I arriving along core ray c
                         for (int k = 0; k < cols; ++k) {
-                            out(core, k) += f * path[k];
+                            out(core + c, k) += path[k];
                         }
                     }
                 }
@@ -945,9 +943,10 @@ namespace sasktran2::curved_column {
                 const int last = m_ray_start[ray + 1];
                 const int start_node = m_rays.seg_from()[first];
                 std::fill(path, path + w, 0.0);
-                if (has_boundary && m_is_ground_out[start_node]) {
+                const int start_core = m_ground_out_core[start_node];
+                if (has_boundary && start_core >= 0) {
                     for (int k = 0; k < cols; ++k) {
-                        path[k] = boundary(k);
+                        path[k] = boundary(start_core, k);
                     }
                     deposit(start_node);
                 }
@@ -975,7 +974,7 @@ namespace sasktran2::curved_column {
 
     void ColumnOperator::sweep_project_transpose(
         int m, const RowMatrix& y, int num_orders, RowMatrix& sigma_bar,
-        Eigen::RowVectorXd* boundary_bar) const {
+        RowMatrix* boundary_bar) const {
         const int n = m_rays.num_levels();
         const int components = num_components(m);
         const int cols = static_cast<int>(y.cols());
@@ -987,8 +986,9 @@ namespace sasktran2::curved_column {
         const int core = n * out_level;
         sigma_bar.setZero(static_cast<Eigen::Index>(n) * per_level, cols);
         if (boundary_bar != nullptr) {
-            boundary_bar->setZero(cols);
+            boundary_bar->setZero(m_rays.num_core(), cols);
         }
+        const bool surface = surface_rows(m) > 0;
         const RowMatrix& node_p = m_node_pbar[m];
         const bool vector = components > 1;
         std::vector<double> heap(width);
@@ -1014,14 +1014,11 @@ namespace sasktran2::curved_column {
                     y.data() +
                         static_cast<Eigen::Index>(level) * out_level * cols,
                     path_bar);
-                if (m == 0) {
+                if (surface) {
                     const int c = m_slot_ground_in[slot];
                     if (c >= 0) {
-                        const double f = 2.0 * m_albedo *
-                                         m_rays.core_weight()(c) *
-                                         m_rays.core_mu()(c);
                         for (int k = 0; k < cols; ++k) {
-                            path_bar[k] += f * y(core, k);
+                            path_bar[k] += y(core + c, k);
                         }
                     }
                 }
@@ -1051,14 +1048,15 @@ namespace sasktran2::curved_column {
                     }
                     const int from = m_rays.seg_from()[s];
                     // a ray's first node carries radiance only from the surface
-                    if (s > first || m_is_ground_out[from]) {
+                    if (s > first || m_ground_out_core[from] >= 0) {
                         gather(from);
                     }
                 }
-                const int start_node = m_rays.seg_from()[first];
-                if (boundary_bar != nullptr && m_is_ground_out[start_node]) {
+                const int start_core =
+                    m_ground_out_core[m_rays.seg_from()[first]];
+                if (boundary_bar != nullptr && start_core >= 0) {
                     for (int k = 0; k < cols; ++k) {
-                        (*boundary_bar)(k) += path_bar[k];
+                        (*boundary_bar)(start_core, k) += path_bar[k];
                     }
                 }
             }
@@ -1067,7 +1065,7 @@ namespace sasktran2::curved_column {
 
     void ColumnOperator::first_order_moments(
         int m, const Eigen::MatrixXd& coefficients, const RowMatrix& forcing,
-        const Eigen::RowVectorXd& direct, Eigen::MatrixXd& rhs) const {
+        const RowMatrix& direct, Eigen::MatrixXd& rhs) const {
         const int n = m_rays.num_levels();
         const int lm = m_num_legendre - m;
         const int num_legendre = m_num_legendre;
@@ -1076,7 +1074,9 @@ namespace sasktran2::curved_column {
         const int width = components * cols;
         const int out_level = lm * components;
         const int core = n * out_level;
-        RowMatrix out = RowMatrix::Zero(core + (m == 0 ? 1 : 0), cols);
+        const bool surface = surface_rows(m) > 0;
+        const bool has_direct = direct.size() > 0;
+        RowMatrix out = RowMatrix::Zero(core + surface_rows(m), cols);
         const RowMatrix& node_p = m_node_pbar[m];
         const RowMatrix coefficient = coefficients; // [k][li]
         std::vector<double> heap(width);
@@ -1090,6 +1090,8 @@ namespace sasktran2::curved_column {
             const int nc = FC > 0 ? FC : cols;
             const int ncomp = FS > 0 ? FS : components;
             for (int slot = 0; slot < m_rays.num_nodes(); ++slot) {
+                const int ground_core =
+                    has_direct ? m_slot_ground_core[slot] : -1;
                 const double* p = node_p.row(slot).data();
                 const double* f = forcing.row(slot).data();
                 const double* r =
@@ -1104,8 +1106,9 @@ namespace sasktran2::curved_column {
                     for (int li = 0; li < lm; ++li) {
                         value += p[li] * fa[li] * c[li];
                     }
-                    if (m == 0) {
-                        value += m_ground_response(slot) * direct(k);
+                    if (ground_core >= 0) {
+                        value +=
+                            m_ground_response(slot) * direct(ground_core, k);
                     }
                     path[k] = value;
                     if (ncomp > 1) {
@@ -1128,14 +1131,11 @@ namespace sasktran2::curved_column {
                                         out.data() +
                                             static_cast<Eigen::Index>(level) *
                                                 out_level * cols);
-                if (m == 0) {
+                if (surface) {
                     const int c = m_slot_ground_in[slot];
                     if (c >= 0) {
-                        const double g = 2.0 * m_albedo *
-                                         m_rays.core_weight()(c) *
-                                         m_rays.core_mu()(c);
                         for (int k = 0; k < cols; ++k) {
-                            out(core, k) += g * path[k];
+                            out(core + c, k) += path[k];
                         }
                     }
                 }
@@ -1194,9 +1194,10 @@ namespace sasktran2::curved_column {
                                       Eigen::MatrixXd& out) const {
         RowMatrix sigma;
         apply_source(m, x, sigma);
-        Eigen::RowVectorXd boundary;
-        if (m == 0) {
-            boundary = x.row(x.rows() - 1);
+        RowMatrix boundary;
+        const int surface = surface_rows(m);
+        if (surface > 0) {
+            boundary.noalias() = m_reflection[m] * x.bottomRows(surface);
         }
         RowMatrix projected;
         sweep_project(m, sigma, boundary,
@@ -1210,24 +1211,26 @@ namespace sasktran2::curved_column {
                                                 Eigen::MatrixXd& out) const {
         const RowMatrix rows = y;
         RowMatrix sigma_bar;
-        Eigen::RowVectorXd boundary_bar;
+        RowMatrix boundary_bar;
+        const int surface = surface_rows(m);
         sweep_project_transpose(
             m, rows, num_orders >= 0 ? num_orders : m_num_legendre - m,
-            sigma_bar, m == 0 ? &boundary_bar : nullptr);
+            sigma_bar, surface > 0 ? &boundary_bar : nullptr);
         apply_source_transpose(m, sigma_bar, out);
-        if (m == 0) {
-            out.row(out.rows() - 1) = boundary_bar;
+        if (surface > 0) {
+            out.bottomRows(surface).noalias() =
+                m_reflection[m].transpose() * boundary_bar;
         }
     }
 
     namespace {
         /** Rows of the source space of mode m within the full space:
-         *  orders below ns of every level and component, then (m = 0) the
-         *  surface. */
+         *  orders below ns of every level and component, then the surface
+         *  rows. */
         std::vector<int> source_index(int n, int lm, int ns, int components,
-                                      bool surface) {
+                                      int surface) {
             std::vector<int> index;
-            index.reserve(static_cast<size_t>(n) * ns * components + 1);
+            index.reserve(static_cast<size_t>(n) * ns * components + surface);
             for (int j = 0; j < n; ++j) {
                 for (int li = 0; li < ns; ++li) {
                     for (int s = 0; s < components; ++s) {
@@ -1235,8 +1238,8 @@ namespace sasktran2::curved_column {
                     }
                 }
             }
-            if (surface) {
-                index.push_back(n * lm * components);
+            for (int c = 0; c < surface; ++c) {
+                index.push_back(n * lm * components + c);
             }
             return index;
         }
@@ -1252,11 +1255,11 @@ namespace sasktran2::curved_column {
         const int ns = num_source_orders(m);
         const int components = num_components(m);
         const int cols = static_cast<int>(rhs.cols());
-        if (ns == 0 && m != 0) {
+        if (ns == 0 && surface_rows(m) == 0) {
             return rhs; // no source
         }
         const std::vector<int> index =
-            source_index(n, lm, ns, components, m == 0);
+            source_index(n, lm, ns, components, surface_rows(m));
         Eigen::MatrixXd b(index.size(), cols);
         for (size_t i = 0; i < index.size(); ++i) {
             b.row(i) = rhs.row(index[i]);
@@ -1290,11 +1293,11 @@ namespace sasktran2::curved_column {
         const int ns = num_source_orders(m);
         const int components = num_components(m);
         const int cols = static_cast<int>(rhs.cols());
-        if (ns == 0 && m != 0) {
+        if (ns == 0 && surface_rows(m) == 0) {
             return rhs;
         }
         const std::vector<int> index =
-            source_index(n, lm, ns, components, m == 0);
+            source_index(n, lm, ns, components, surface_rows(m));
         Eigen::MatrixXd b(index.size(), cols);
         for (size_t i = 0; i < index.size(); ++i) {
             b.row(i) = rhs.row(index[i]);
@@ -1405,8 +1408,8 @@ namespace sasktran2::curved_column {
     // e_hi,q) with e the sources at the sub-step's direction).
     void ColumnOperator::table_sweep(
         const SweepTerms& terms, const Eigen::MatrixXd& sigma_in,
-        const Eigen::RowVectorXd& boundary, const Eigen::VectorXd* d_extinction,
-        const Eigen::MatrixXd* d_sigma_in, const Eigen::RowVectorXd* d_boundary,
+        const RowMatrix& boundary, const Eigen::VectorXd* d_extinction,
+        const Eigen::MatrixXd* d_sigma_in, const RowMatrix* d_boundary,
         RowMatrix* radiance, RowMatrix* d_radiance) const {
         const bool isotropic = terms.isotropic;
         const int m = terms.m;
@@ -1471,11 +1474,12 @@ namespace sasktran2::curved_column {
                 const int start_node = m_rays.seg_from()[first];
                 std::fill(path.begin(), path.end(), 0.0);
                 std::fill(d_path.begin(), d_path.end(), 0.0);
-                if (has_boundary && m_is_ground_out[start_node]) {
+                const int start_core = m_ground_out_core[start_node];
+                if (has_boundary && start_core >= 0) {
                     for (int k = 0; k < cols; ++k) {
-                        path[k] = boundary(k);
+                        path[k] = boundary(start_core, k);
                         if (d_boundary != nullptr) {
-                            d_path[k] = (*d_boundary)(k);
+                            d_path[k] = (*d_boundary)(start_core, k);
                         }
                     }
                 }
@@ -1533,7 +1537,7 @@ namespace sasktran2::curved_column {
 
     void ColumnOperator::table_forward(const SweepTerms& terms,
                                        const Eigen::MatrixXd& sigma_in,
-                                       const Eigen::RowVectorXd& boundary,
+                                       const RowMatrix& boundary,
                                        RowMatrix& forward, RowMatrix& along_lo,
                                        RowMatrix& along_hi) const {
         const int m = terms.m;
@@ -1574,9 +1578,10 @@ namespace sasktran2::curved_column {
                 const int last = m_ray_start[ray + 1];
                 const int start_node = m_rays.seg_from()[first];
                 std::fill(path.begin(), path.end(), 0.0);
-                if (has_boundary && m_is_ground_out[start_node]) {
+                const int start_core = m_ground_out_core[start_node];
+                if (has_boundary && start_core >= 0) {
                     for (int k = 0; k < cols; ++k) {
-                        path[k] = boundary(k);
+                        path[k] = boundary(start_core, k);
                     }
                 }
                 store(start_node);
@@ -1613,8 +1618,7 @@ namespace sasktran2::curved_column {
         const std::vector<int>& group, const RowMatrix& forward,
         const RowMatrix& along_lo, const RowMatrix& along_hi,
         const RowMatrix& radiance_bar, RowMatrix* sigma_bar,
-        Eigen::RowVectorXd* boundary_bar,
-        Eigen::MatrixXd& extinction_bar) const {
+        RowMatrix* boundary_bar, Eigen::MatrixXd& extinction_bar) const {
         const int m = terms.m;
         const int components = terms.components;
         const int wide = static_cast<int>(radiance_bar.cols()) / components;
@@ -1690,10 +1694,11 @@ namespace sasktran2::curved_column {
                         path_bar[i] = trans * path_bar[i] + from_bar[i];
                     }
                 }
-                const int start_node = m_rays.seg_from()[first];
-                if (boundary_bar != nullptr && m_is_ground_out[start_node]) {
+                const int start_core =
+                    m_ground_out_core[m_rays.seg_from()[first]];
+                if (boundary_bar != nullptr && start_core >= 0) {
                     for (int k = 0; k < wide; ++k) {
-                        (*boundary_bar)(k) += path_bar[k];
+                        (*boundary_bar)(start_core, k) += path_bar[k];
                     }
                 }
             }
