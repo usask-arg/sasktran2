@@ -232,6 +232,7 @@ namespace sasktran2::curved_column {
         }
 
         m_built = false; // until every mode is factorised
+        ++m_build_count;
         int num_legendre = 1;
         for (int l = 0; l < optics.legendre.rows(); ++l) {
             double largest = optics.legendre.row(l).cwiseAbs().maxCoeff();
@@ -830,27 +831,45 @@ namespace sasktran2::curved_column {
 
     void ColumnOperator::forcing_radiance_transpose(
         int m, const Eigen::MatrixXd& coefficients, const RowMatrix& radiance,
-        Eigen::MatrixXd& forcing) const {
+        RowMatrix& forcing) const {
         const int lm = m_num_legendre - m;
         const int num_legendre = m_num_legendre;
         const int num_columns = static_cast<int>(coefficients.rows());
         const int components = num_components(m);
-        const auto node_pbar = m_node_pbar[m].leftCols(lm);
-        for (int k = 0; k < num_columns; ++k) {
-            const Eigen::RowVectorXd coefficient = coefficients.row(k);
-            forcing.middleCols(k * num_legendre + m, lm).array() +=
-                node_pbar.array() * (radiance.col(k) * coefficient).array();
-            if (components > 1) {
-                auto f_b1 = forcing.middleCols(
-                    (num_columns + k) * num_legendre + m, lm);
-                f_b1.array() +=
-                    m_node_r[m].leftCols(lm).array() *
-                    (radiance.col(num_columns + k) * coefficient).array();
-                if (components == 3) {
-                    f_b1.array() -=
-                        m_node_t[m].leftCols(lm).array() *
-                        (radiance.col(2 * num_columns + k) * coefficient)
-                            .array();
+        const RowMatrix coefficient = coefficients;
+        // one slot at a time, every array contiguous in l
+        for (Eigen::Index r = 0; r < radiance.rows(); ++r) {
+            const double* bar = radiance.row(r).data();
+            double* out = forcing.row(r).data();
+            const double* p = m_node_pbar[m].row(r).data();
+            const double* rr =
+                components > 1 ? m_node_r[m].row(r).data() : nullptr;
+            const double* tt =
+                components == 3 ? m_node_t[m].row(r).data() : nullptr;
+            for (int k = 0; k < num_columns; ++k) {
+                const double* c = coefficient.row(k).data();
+                const double i_bar = bar[k];
+                if (i_bar != 0.0) {
+                    double* f = out + k * num_legendre + m;
+                    for (int li = 0; li < lm; ++li) {
+                        f[li] += p[li] * c[li] * i_bar;
+                    }
+                }
+                if (components > 1) {
+                    // the sun scatters into P_l(-mu0) (a1_l, b1_l, 0)
+                    const double q_bar = bar[num_columns + k];
+                    const double u_bar =
+                        components == 3 ? bar[2 * num_columns + k] : 0.0;
+                    double* f = out + (num_columns + k) * num_legendre + m;
+                    if (components == 3) {
+                        for (int li = 0; li < lm; ++li) {
+                            f[li] += c[li] * (rr[li] * q_bar - tt[li] * u_bar);
+                        }
+                    } else {
+                        for (int li = 0; li < lm; ++li) {
+                            f[li] += c[li] * rr[li] * q_bar;
+                        }
+                    }
                 }
             }
         }

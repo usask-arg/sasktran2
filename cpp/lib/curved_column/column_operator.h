@@ -205,6 +205,50 @@ namespace sasktran2::curved_column {
                       ColumnOptics& gradient,
                       Eigen::MatrixXd& d_transmission) const;
 
+        /** What solve_adjoint() needs from the solutions alone: the
+         *  first-order forcing, and per mode the scattering sources, the
+         *  forward node radiance and (with set_derivatives()) the
+         *  extinction-derivative terms of every segment.  Many adjoints of
+         *  one solve share it.  Filled by prepare_adjoint(); valid until the
+         *  next build(). */
+        struct AdjointWork {
+            long build = -1;         /**< build_count() it was prepared at */
+            Eigen::MatrixXd sources; /**< forcing_sources() */
+            Eigen::MatrixXd forcing; /**< isotropic_sweep(sources) */
+            RowMatrix sources_rows;
+            RowMatrix forcing_rows;
+            /** per mode: D psi [level * orders * S + s, column] */
+            std::vector<Eigen::MatrixXd> sigma;
+            /** per mode (tables only): node radiance [slot, s * cols + k],
+             *  and per segment the radiance increments along the lower and
+             *  upper level extinction [segment, s * cols + k] */
+            std::vector<RowMatrix> forward;
+            std::vector<RowMatrix> along_lo;
+            std::vector<RowMatrix> along_hi;
+            /** m = 0 node radiance with the first-order part, [slot, k] */
+            RowMatrix albedo_radiance;
+        };
+        void
+        prepare_adjoint(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                        const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+                        const std::vector<ColumnSolution>& solutions,
+                        AdjointWork& work) const;
+        /** solve_adjoint() for several sets of cotangents at once (one
+         *  gradient and transmission cotangent per set), sharing the solves.
+         *  work, if not null, must come from prepare_adjoint() with the same
+         *  cos_sza, transmission and solutions since the last build();
+         *  std::logic_error if it is from another build. */
+        void solve_adjoint(
+            const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+            const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+            const std::vector<ColumnSolution>& solutions,
+            const std::vector<std::vector<ColumnSolution>>& cotangents,
+            std::vector<ColumnOptics>& gradients,
+            std::vector<Eigen::MatrixXd>& d_transmission,
+            const AdjointWork* work = nullptr) const;
+        /** Increases with every build(). */
+        long build_count() const { return m_build_count; }
+
         /** Keep at least this many Legendre orders (as far as the optics
          *  have rows) even if the higher ones are zero, so that their
          *  derivatives exist.  Applies from the next build(). */
@@ -313,8 +357,7 @@ namespace sasktran2::curved_column {
          *  path integrals of isotropic sources. */
         Eigen::MatrixXd isotropic_sweep(const Eigen::MatrixXd& sources) const;
         /** sources_bar = H^T out_bar. */
-        Eigen::MatrixXd
-        isotropic_sweep_transpose(const Eigen::MatrixXd& out_bar) const;
+        RowMatrix isotropic_sweep_transpose(const RowMatrix& out_bar) const;
         /** out = P_m S_m D x (out with num_orders orders per level, -1 for
          *  all) for x in the source space, and its transpose. */
         void apply_kernel(int m, const Eigen::MatrixXd& x, int num_orders,
@@ -345,7 +388,7 @@ namespace sasktran2::curved_column {
         void forcing_radiance_transpose(int m,
                                         const Eigen::MatrixXd& coefficients,
                                         const RowMatrix& radiance,
-                                        Eigen::MatrixXd& forcing) const;
+                                        RowMatrix& forcing) const;
         /** ssa a1_l T_k and ssa b1_l T_k at the levels, the sources of
          *  forcing: [N, 2 * cols * L] (b1 columns only with num_stokes = 3,
          *  otherwise [N, cols * L]). */
@@ -381,11 +424,34 @@ namespace sasktran2::curved_column {
                          const Eigen::MatrixXd* d_sigma,
                          const Eigen::RowVectorXd* d_boundary,
                          RowMatrix* radiance, RowMatrix* d_radiance) const;
-        void table_sweep_adjoint(
-            const SweepTerms& terms, const Eigen::MatrixXd& sigma,
-            const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
-            Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
-            Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const;
+        /** The forward pass of the adjoint sweep on the tables: node
+         *  radiance, and per segment the increments W_alpha sigma and W_beta
+         *  sigma (AdjointWork). */
+        void table_forward(const SweepTerms& terms,
+                           const Eigen::MatrixXd& sigma,
+                           const Eigen::RowVectorXd& boundary,
+                           RowMatrix& forward, RowMatrix& along_lo,
+                           RowMatrix& along_hi) const;
+        /** The reverse pass for several cotangents side by side:
+         *  radiance_bar [slot, s * W + c] for W wide columns c, each the
+         *  cotangent of forward column column[c] in set group[c].  Adds to
+         *  sigma_bar [row, c] (if not null), boundary_bar [c] (if not null)
+         *  and extinction_bar [level, group]. */
+        void table_adjoint_rows(
+            const SweepTerms& terms, const std::vector<int>& column,
+            const std::vector<int>& group, const RowMatrix& forward,
+            const RowMatrix& along_lo, const RowMatrix& along_hi,
+            const RowMatrix& radiance_bar, RowMatrix* sigma_bar,
+            Eigen::RowVectorXd* boundary_bar,
+            Eigen::MatrixXd& extinction_bar) const;
+        /** Extinction cotangent [level, group] of the isotropic sweep
+         *  forcing = H sources for forcing_bar [slot, (b * W + c) * L + l]
+         *  (the layout of forcing_radiance_transpose() with W columns),
+         *  wide column c as in table_adjoint_rows(). */
+        void isotropic_extinction_adjoint(
+            const AdjointWork& work, const std::vector<int>& column,
+            const std::vector<int>& group, const RowMatrix& forcing_bar,
+            Eigen::MatrixXd& extinction_bar) const;
         /** Whether table_sweep() can integrate these terms. */
         bool has_derivative_tables(const SweepTerms& terms) const;
         /** d c_q = alpha_q d k_lo + beta_q d k_hi for the sub-steps q of
@@ -481,6 +547,7 @@ namespace sasktran2::curved_column {
          *  for m_iso_lo and m_iso_hi: (alpha lo, alpha hi, beta lo, beta hi).
          *  m_seg_g0 and m_seg_g1: d tau_segment / d k_lo and d k_hi. */
         bool m_derivatives = false;
+        long m_build_count = 0;
         std::array<std::vector<std::vector<double>>, 2> m_derivative_tables;
         std::array<std::vector<double>, 4> m_iso_derivative;
         std::vector<double> m_seg_g0;

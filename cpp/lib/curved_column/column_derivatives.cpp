@@ -335,11 +335,6 @@ namespace sasktran2::curved_column {
         const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
         Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
         Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const {
-        if (has_derivative_tables(terms)) {
-            table_sweep_adjoint(terms, sigma, boundary, radiance_bar, sigma_bar,
-                                boundary_bar, extinction_bar, radiance);
-            return;
-        }
         const int components = terms.isotropic ? 1 : terms.components;
         const int num_columns = static_cast<int>(sigma.cols());
         const int width = components * num_columns;
@@ -624,6 +619,109 @@ namespace sasktran2::curved_column {
         const std::vector<ColumnSolution>& solutions,
         const std::vector<ColumnSolution>& cotangents, ColumnOptics& gradient,
         Eigen::MatrixXd& d_transmission) const {
+        std::vector<ColumnOptics> gradients;
+        std::vector<Eigen::MatrixXd> d_transmissions;
+        solve_adjoint(cos_sza, transmission, solutions, {cotangents}, gradients,
+                      d_transmissions);
+        gradient = std::move(gradients[0]);
+        d_transmission = std::move(d_transmissions[0]);
+    }
+
+    void ColumnOperator::prepare_adjoint(
+        const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+        const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+        const std::vector<ColumnSolution>& solutions, AdjointWork& work) const {
+        if (!m_built) {
+            throw std::logic_error("ColumnOperator::prepare_adjoint requires "
+                                   "a successful build()");
+        }
+        const int n = m_rays.num_levels();
+        const int num_legendre = m_num_legendre;
+        const int num_columns = static_cast<int>(cos_sza.size());
+        require_shape(transmission.rows() == n &&
+                          transmission.cols() == num_columns,
+                      "transmission num_levels x columns");
+        require_shape(static_cast<int>(solutions.size()) == num_columns,
+                      "one solution per column");
+        for (const auto& solution : solutions) {
+            require_shape(static_cast<int>(solution.psi.size()) == num_legendre,
+                          "solutions from the current build");
+        }
+        ColumnOptics built;
+        built.legendre = m_legendre;
+        built.a2 = m_a2;
+        built.a3 = m_a3;
+        built.b1 = m_b1;
+
+        work.build = m_build_count;
+        work.sources = forcing_sources(m_ssa, m_legendre, m_b1, transmission);
+        work.forcing = isotropic_sweep(work.sources);
+        work.sources_rows = work.sources;
+        work.forcing_rows = work.forcing;
+        work.sigma.assign(num_legendre, {});
+        work.forward.assign(num_legendre, {});
+        work.along_lo.assign(num_legendre, {});
+        work.along_hi.assign(num_legendre, {});
+        Eigen::MatrixXd source;
+        for (int m = 0; m < num_legendre; ++m) {
+            const int components = num_components(m);
+            const int per_level = (num_legendre - m) * components;
+            const int num_orders = num_source_orders(m);
+            Eigen::MatrixXd& sigma = work.sigma[m];
+            sigma.resize(static_cast<Eigen::Index>(n) * num_orders * components,
+                         num_columns);
+            for (int k = 0; k < num_columns; ++k) {
+                const Eigen::MatrixXd& psi = solutions[k].psi[m];
+                require_shape(psi.rows() == n && psi.cols() == per_level,
+                              "solutions from the current build");
+                apply_scattering(m, num_orders, components, m_ssa, built, psi,
+                                 source);
+                sigma.col(k) = flatten(source);
+            }
+            if (num_orders == 0 && m != 0) {
+                continue;
+            }
+            SweepTerms terms;
+            terms.m = m;
+            terms.num_orders = num_orders;
+            terms.components = components;
+            Eigen::RowVectorXd boundary;
+            if (m == 0) {
+                boundary.resize(num_columns);
+                for (int k = 0; k < num_columns; ++k) {
+                    boundary(k) = m_albedo / kPi * std::max(cos_sza(k), 0.0) *
+                                      transmission(0, k) +
+                                  solutions[k].ground_radiance_diffuse;
+                }
+            }
+            if (has_derivative_tables(terms)) {
+                table_forward(terms, sigma, boundary, work.forward[m],
+                              work.along_lo[m], work.along_hi[m]);
+            }
+            if (m == 0) {
+                // the surface row is 2 albedo sum_c w_c mu_c I(ground_in_c)
+                RowMatrix radiance;
+                if (has_derivative_tables(terms)) {
+                    radiance = work.forward[0];
+                } else {
+                    sweep(terms, sigma, boundary, nullptr, nullptr, nullptr,
+                          &radiance, nullptr);
+                }
+                add_forcing_radiance(0, forcing_coefficients(0, cos_sza),
+                                     work.forcing, radiance);
+                work.albedo_radiance = radiance;
+            }
+        }
+    }
+
+    void ColumnOperator::solve_adjoint(
+        const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+        const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+        const std::vector<ColumnSolution>& solutions,
+        const std::vector<std::vector<ColumnSolution>>& cotangents,
+        std::vector<ColumnOptics>& gradients,
+        std::vector<Eigen::MatrixXd>& d_transmission,
+        const AdjointWork* prepared) const {
         if (!m_built) {
             throw std::logic_error(
                 "ColumnOperator::solve_adjoint requires a successful build()");
@@ -631,18 +729,31 @@ namespace sasktran2::curved_column {
         const int n = m_rays.num_levels();
         const int num_legendre = m_num_legendre;
         const int num_columns = static_cast<int>(cos_sza.size());
+        const int groups = static_cast<int>(cotangents.size());
         const bool vector = m_num_stokes == 3;
         require_shape(transmission.rows() == n &&
                           transmission.cols() == num_columns,
                       "transmission num_levels x columns");
-        require_shape(static_cast<int>(solutions.size()) == num_columns &&
-                          static_cast<int>(cotangents.size()) == num_columns,
-                      "one solution and one cotangent per column");
-        for (int k = 0; k < num_columns; ++k) {
-            require_shape(
-                static_cast<int>(solutions[k].psi.size()) == num_legendre &&
-                    static_cast<int>(cotangents[k].psi.size()) == num_legendre,
-                "solutions and cotangents from the current build");
+        require_shape(static_cast<int>(solutions.size()) == num_columns,
+                      "one solution per column");
+        for (const auto& set : cotangents) {
+            require_shape(static_cast<int>(set.size()) == num_columns,
+                          "one cotangent per column");
+            for (int k = 0; k < num_columns; ++k) {
+                require_shape(
+                    static_cast<int>(solutions[k].psi.size()) == num_legendre &&
+                        static_cast<int>(set[k].psi.size()) == num_legendre,
+                    "solutions and cotangents from the current build");
+            }
+        }
+        AdjointWork local;
+        const AdjointWork* work = prepared;
+        if (work == nullptr) {
+            prepare_adjoint(cos_sza, transmission, solutions, local);
+            work = &local;
+        } else if (work->build != m_build_count) {
+            throw std::logic_error("ColumnOperator::solve_adjoint: the "
+                                   "AdjointWork is from another build()");
         }
 
         ColumnOptics built;
@@ -651,103 +762,189 @@ namespace sasktran2::curved_column {
         built.a3 = m_a3;
         built.b1 = m_b1;
 
-        gradient.extinction.setZero(n);
-        gradient.ssa.setZero(n);
-        gradient.legendre.setZero(num_legendre, n);
-        if (vector) {
-            gradient.a2.setZero(num_legendre, n);
-            gradient.a3.setZero(num_legendre, n);
-            gradient.b1.setZero(num_legendre, n);
-        } else {
-            gradient.a2.resize(0, 0);
-            gradient.a3.resize(0, 0);
-            gradient.b1.resize(0, 0);
+        gradients.resize(groups);
+        d_transmission.resize(groups);
+        for (int g = 0; g < groups; ++g) {
+            ColumnOptics& gradient = gradients[g];
+            gradient.extinction.setZero(n);
+            gradient.ssa.setZero(n);
+            gradient.legendre.setZero(num_legendre, n);
+            if (vector) {
+                gradient.a2.setZero(num_legendre, n);
+                gradient.a3.setZero(num_legendre, n);
+                gradient.b1.setZero(num_legendre, n);
+            } else {
+                gradient.a2.resize(0, 0);
+                gradient.a3.resize(0, 0);
+                gradient.b1.resize(0, 0);
+            }
+            gradient.albedo = 0.0;
+            d_transmission[g].setZero(n, num_columns);
         }
-        gradient.albedo = 0.0;
-        d_transmission.setZero(n, num_columns);
+        // the adjoint carries one wide column c per nonzero cotangent: column
+        // column[c] of set group[c] (a line of sight reaches only the columns
+        // it interpolates between)
+        std::vector<int> column;
+        std::vector<int> group;
+        for (int g = 0; g < groups; ++g) {
+            for (int k = 0; k < num_columns; ++k) {
+                const ColumnSolution& bar = cotangents[g][k];
+                bool nonzero = bar.ground_radiance_diffuse != 0.0 ||
+                               bar.ground_radiance_direct != 0.0;
+                for (int m = 0; m < num_legendre && !nonzero; ++m) {
+                    nonzero = (bar.psi[m].array() != 0.0).any();
+                }
+                if (nonzero) {
+                    column.push_back(k);
+                    group.push_back(g);
+                }
+            }
+        }
+        const int wide = static_cast<int>(column.size());
+        if (wide == 0) {
+            return;
+        }
 
         Eigen::RowVectorXd direct(num_columns);
-        Eigen::RowVectorXd direct_bar(num_columns);
         for (int k = 0; k < num_columns; ++k) {
             direct(k) =
                 m_albedo / kPi * std::max(cos_sza(k), 0.0) * transmission(0, k);
-            direct_bar(k) = cotangents[k].ground_radiance_direct;
         }
-        const Eigen::MatrixXd sources =
-            forcing_sources(m_ssa, m_legendre, m_b1, transmission);
-        const Eigen::MatrixXd forcing = isotropic_sweep(sources);
-        Eigen::MatrixXd forcing_bar =
-            Eigen::MatrixXd::Zero(forcing.rows(), forcing.cols());
+        Eigen::MatrixXd direct_bar(groups, num_columns);
+        for (int g = 0; g < groups; ++g) {
+            for (int k = 0; k < num_columns; ++k) {
+                direct_bar(g, k) = cotangents[g][k].ground_radiance_direct;
+            }
+        }
+        // cotangent of the forcing, the columns of forcing_sources() for
+        // `wide` columns
+        RowMatrix forcing_bar = RowMatrix::Zero(
+            work->forcing.rows(), work->forcing.cols() / num_columns * wide);
 
-        RowMatrix radiance;
         RowMatrix radiance_bar;
-        Eigen::MatrixXd source;
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
             const int components = num_components(m);
             const int per_level = lm * components;
             const int core = n * per_level;
             const int num_orders = num_source_orders(m);
-            const Eigen::MatrixXd coefficients =
+            const Eigen::MatrixXd column_coefficients =
                 forcing_coefficients(m, cos_sza);
-
-            Eigen::MatrixXd u_bar(core + (m == 0 ? 1 : 0), num_columns);
-            for (int k = 0; k < num_columns; ++k) {
-                const Eigen::MatrixXd& psi_bar = cotangents[k].psi[m];
+            Eigen::MatrixXd coefficients(wide, column_coefficients.cols());
+            Eigen::MatrixXd u_bar(core + (m == 0 ? 1 : 0), wide);
+            for (int c = 0; c < wide; ++c) {
+                const ColumnSolution& bar = cotangents[group[c]][column[c]];
+                const Eigen::MatrixXd& psi_bar = bar.psi[m];
                 require_shape(psi_bar.rows() == n &&
                                   psi_bar.cols() == per_level,
                               "cotangents shaped as the solutions");
-                u_bar.col(k).head(core) = flatten(psi_bar);
+                coefficients.row(c) = column_coefficients.row(column[c]);
+                u_bar.col(c).head(core) = flatten(psi_bar);
                 if (m == 0) {
-                    u_bar(core, k) = cotangents[k].ground_radiance_diffuse;
+                    u_bar(core, c) = bar.ground_radiance_diffuse;
                 }
             }
             const Eigen::MatrixXd lambda = apply_inverse_transpose(m, u_bar);
-            project_transpose(m, lambda, num_columns, radiance_bar);
+            project_transpose(m, lambda, wide, radiance_bar);
 
-            Eigen::MatrixXd sigma(n * num_orders * components, num_columns);
-            for (int k = 0; k < num_columns; ++k) {
-                apply_scattering(m, num_orders, components, m_ssa, built,
-                                 solutions[k].psi[m], source);
-                sigma.col(k) = flatten(source);
-            }
-            Eigen::RowVectorXd boundary;
-            Eigen::RowVectorXd boundary_bar;
-            if (m == 0) {
-                boundary.resize(num_columns);
-                boundary_bar.setZero(num_columns);
-                for (int k = 0; k < num_columns; ++k) {
-                    boundary(k) =
-                        direct(k) + solutions[k].ground_radiance_diffuse;
-                }
-            }
+            const Eigen::MatrixXd& sigma = work->sigma[m];
             if (num_orders > 0 || m == 0) {
                 SweepTerms terms;
                 terms.m = m;
                 terms.num_orders = num_orders;
                 terms.components = components;
-                Eigen::MatrixXd sigma_bar =
-                    Eigen::MatrixXd::Zero(sigma.rows(), num_columns);
-                sweep_adjoint(terms, sigma, boundary, radiance_bar, &sigma_bar,
-                              m == 0 ? &boundary_bar : nullptr,
-                              gradient.extinction,
-                              m == 0 ? &radiance : nullptr);
-                for (int k = 0; k < num_columns; ++k) {
+                RowMatrix sigma_bar = RowMatrix::Zero(sigma.rows(), wide);
+                Eigen::RowVectorXd boundary_bar;
+                if (m == 0) {
+                    boundary_bar.setZero(wide);
+                }
+                Eigen::MatrixXd extinction_bar =
+                    Eigen::MatrixXd::Zero(n, groups);
+                if (has_derivative_tables(terms)) {
+                    table_adjoint_rows(terms, column, group, work->forward[m],
+                                       work->along_lo[m], work->along_hi[m],
+                                       radiance_bar, &sigma_bar,
+                                       m == 0 ? &boundary_bar : nullptr,
+                                       extinction_bar);
+                } else {
+                    // one set at a time through the sub-step sweep
+                    Eigen::RowVectorXd boundary;
+                    if (m == 0) {
+                        boundary.resize(num_columns);
+                        for (int k = 0; k < num_columns; ++k) {
+                            boundary(k) = direct(k) +
+                                          solutions[k].ground_radiance_diffuse;
+                        }
+                    }
+                    RowMatrix set_bar(radiance_bar.rows(),
+                                      components * num_columns);
+                    for (int g = 0; g < groups; ++g) {
+                        set_bar.setZero();
+                        bool any = false;
+                        for (int c = 0; c < wide; ++c) {
+                            if (group[c] != g) {
+                                continue;
+                            }
+                            any = true;
+                            for (int s = 0; s < components; ++s) {
+                                set_bar.col(s * num_columns + column[c]) =
+                                    radiance_bar.col(s * wide + c);
+                            }
+                        }
+                        if (!any) {
+                            continue;
+                        }
+                        Eigen::MatrixXd set_sigma_bar =
+                            Eigen::MatrixXd::Zero(sigma.rows(), num_columns);
+                        Eigen::RowVectorXd set_boundary_bar;
+                        if (m == 0) {
+                            set_boundary_bar.setZero(num_columns);
+                        }
+                        Eigen::VectorXd set_extinction_bar =
+                            Eigen::VectorXd::Zero(n);
+                        sweep_adjoint(terms, sigma, boundary, set_bar,
+                                      &set_sigma_bar,
+                                      m == 0 ? &set_boundary_bar : nullptr,
+                                      set_extinction_bar, nullptr);
+                        for (int c = 0; c < wide; ++c) {
+                            if (group[c] != g) {
+                                continue;
+                            }
+                            sigma_bar.col(c) = set_sigma_bar.col(column[c]);
+                            if (m == 0) {
+                                boundary_bar(c) = set_boundary_bar(column[c]);
+                            }
+                        }
+                        extinction_bar.col(g) = set_extinction_bar;
+                    }
+                }
+                for (int g = 0; g < groups; ++g) {
+                    gradients[g].extinction += extinction_bar.col(g);
+                }
+                for (int c = 0; c < wide; ++c) {
+                    const int g = group[c];
+                    const int k = column[c];
+                    const Eigen::VectorXd values = sigma_bar.col(c);
                     scattering_gradient(
                         m, num_orders, components, m_ssa, built,
                         solutions[k].psi[m],
-                        unflatten(sigma_bar.col(k), n, num_orders * components),
-                        gradient);
+                        unflatten(values, n, num_orders * components),
+                        gradients[g]);
+                    if (m == 0) {
+                        direct_bar(g, k) += boundary_bar(c);
+                    }
                 }
             }
             if (m == 0) {
-                direct_bar += boundary_bar;
-                add_forcing_radiance(m, coefficients, forcing, radiance);
-                for (int c = 0; c < m_rays.num_core(); ++c) {
-                    gradient.albedo +=
-                        2.0 * m_rays.core_weight()(c) * m_rays.core_mu()(c) *
-                        lambda.row(core).dot(radiance.row(m_ground_in_slot[c])
-                                                 .head(num_columns));
+                for (int c = 0; c < wide; ++c) {
+                    double total = 0.0;
+                    for (int q = 0; q < m_rays.num_core(); ++q) {
+                        total += 2.0 * m_rays.core_weight()(q) *
+                                 m_rays.core_mu()(q) *
+                                 work->albedo_radiance(m_ground_in_slot[q],
+                                                       column[c]);
+                    }
+                    gradients[group[c]].albedo += lambda(core, c) * total;
                 }
             }
             forcing_radiance_transpose(m, coefficients, radiance_bar,
@@ -755,26 +952,59 @@ namespace sasktran2::curved_column {
         }
 
         // F = H Y
-        const Eigen::MatrixXd sources_bar =
-            isotropic_sweep_transpose(forcing_bar);
+        const RowMatrix sources_bar = isotropic_sweep_transpose(forcing_bar);
         {
+            Eigen::MatrixXd extinction_bar = Eigen::MatrixXd::Zero(n, groups);
             SweepTerms isotropic;
             isotropic.isotropic = true;
-            const RowMatrix forcing_bar_rows = forcing_bar;
-            sweep_adjoint(isotropic, sources, Eigen::RowVectorXd(),
-                          forcing_bar_rows, nullptr, nullptr,
-                          gradient.extinction, nullptr);
+            const RowMatrix& forcing_bar_rows = forcing_bar;
+            if (has_derivative_tables(isotropic)) {
+                isotropic_extinction_adjoint(*work, column, group,
+                                             forcing_bar_rows, extinction_bar);
+            } else {
+                const int width = static_cast<int>(work->forcing.cols());
+                const int channels = width / (num_columns * num_legendre);
+                RowMatrix set_bar(forcing_bar_rows.rows(), width);
+                for (int g = 0; g < groups; ++g) {
+                    set_bar.setZero();
+                    for (int c = 0; c < wide; ++c) {
+                        if (group[c] != g) {
+                            continue;
+                        }
+                        for (int b = 0; b < channels; ++b) {
+                            set_bar.middleCols((b * num_columns + column[c]) *
+                                                   num_legendre,
+                                               num_legendre) =
+                                forcing_bar_rows.middleCols((b * wide + c) *
+                                                                num_legendre,
+                                                            num_legendre);
+                        }
+                    }
+                    Eigen::VectorXd set_extinction_bar =
+                        Eigen::VectorXd::Zero(n);
+                    sweep_adjoint(isotropic, work->sources,
+                                  Eigen::RowVectorXd(), set_bar, nullptr,
+                                  nullptr, set_extinction_bar, nullptr);
+                    extinction_bar.col(g) = set_extinction_bar;
+                }
+            }
+            for (int g = 0; g < groups; ++g) {
+                gradients[g].extinction += extinction_bar.col(g);
+            }
         }
         // Y = ssa coefficient_l T_k, coefficient a1 then (vector) b1
         const int channels = vector ? 2 : 1;
-        for (int b = 0; b < channels; ++b) {
-            const Eigen::MatrixXd& values = b == 0 ? m_legendre : m_b1;
-            Eigen::MatrixXd& values_bar =
-                b == 0 ? gradient.legendre : gradient.b1;
-            for (int k = 0; k < num_columns; ++k) {
+        for (int c = 0; c < wide; ++c) {
+            const int g = group[c];
+            const int k = column[c];
+            ColumnOptics& gradient = gradients[g];
+            for (int b = 0; b < channels; ++b) {
+                const Eigen::MatrixXd& values = b == 0 ? m_legendre : m_b1;
+                Eigen::MatrixXd& values_bar =
+                    b == 0 ? gradient.legendre : gradient.b1;
                 for (int l = 0; l < num_legendre; ++l) {
-                    const auto y_bar = sources_bar.col(
-                        (b * num_columns + k) * num_legendre + l);
+                    const auto y_bar =
+                        sources_bar.col((b * wide + c) * num_legendre + l);
                     const auto coefficient = values.row(l).transpose();
                     gradient.ssa.array() += y_bar.array() *
                                             coefficient.array() *
@@ -782,15 +1012,19 @@ namespace sasktran2::curved_column {
                     values_bar.row(l).transpose().array() +=
                         y_bar.array() * m_ssa.array() *
                         transmission.col(k).array();
-                    d_transmission.col(k).array() +=
+                    d_transmission[g].col(k).array() +=
                         y_bar.array() * m_ssa.array() * coefficient.array();
                 }
             }
         }
-        for (int k = 0; k < num_columns; ++k) {
-            const double mu0 = std::max(cos_sza(k), 0.0);
-            gradient.albedo += direct_bar(k) * mu0 * transmission(0, k) / kPi;
-            d_transmission(0, k) += direct_bar(k) * m_albedo * mu0 / kPi;
+        for (int g = 0; g < groups; ++g) {
+            for (int k = 0; k < num_columns; ++k) {
+                const double mu0 = std::max(cos_sza(k), 0.0);
+                gradients[g].albedo +=
+                    direct_bar(g, k) * mu0 * transmission(0, k) / kPi;
+                d_transmission[g](0, k) +=
+                    direct_bar(g, k) * m_albedo * mu0 / kPi;
+            }
         }
     }
 } // namespace sasktran2::curved_column

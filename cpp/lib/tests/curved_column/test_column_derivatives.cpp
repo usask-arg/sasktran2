@@ -335,6 +335,67 @@ TEST_CASE("curved column derivative tables match the sub-step sweeps",
     }
 }
 
+TEST_CASE("curved column multi-set adjoint matches one set at a time",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, altitudes(), 4);
+    const Setup s = setup();
+    for (int num_stokes : {1, 3}) {
+        for (bool tables : {false, true}) {
+            const ColumnOptics base = optics(num_stokes);
+            std::mt19937 rng(23 + num_stokes);
+            ColumnOperator op(rays, num_stokes);
+            op.set_derivatives(tables);
+            const auto solutions =
+                solve(rays, base, s, num_stokes, 1000, Solver::iterative, &op);
+            // set 1 and set 2 each miss one column, as a line of sight does
+            std::vector<std::vector<ColumnSolution>> sets;
+            for (int g = 0; g < 3; ++g) {
+                sets.push_back(random_like(solutions, rng));
+            }
+            for (int g = 1; g < 3; ++g) {
+                ColumnSolution& zero = sets[g][g - 1];
+                for (auto& psi : zero.psi) {
+                    psi.setZero();
+                }
+                zero.ground_radiance_direct = 0.0;
+                zero.ground_radiance_diffuse = 0.0;
+            }
+            ColumnOperator::AdjointWork work;
+            op.prepare_adjoint(s.cos_sza, s.transmission, solutions, work);
+            std::vector<ColumnOptics> gradients;
+            std::vector<Eigen::MatrixXd> transmission_gradients;
+            op.solve_adjoint(s.cos_sza, s.transmission, solutions, sets,
+                             gradients, transmission_gradients, &work);
+            REQUIRE(gradients.size() == 3);
+            auto close = [](const Eigen::MatrixXd& a,
+                            const Eigen::MatrixXd& b) {
+                const double scale = std::max(b.cwiseAbs().maxCoeff(), 1e-300);
+                return (a - b).cwiseAbs().maxCoeff() <= 1e-12 * scale;
+            };
+            for (int g = 0; g < 3; ++g) {
+                ColumnOptics gradient;
+                Eigen::MatrixXd transmission_gradient;
+                op.solve_adjoint(s.cos_sza, s.transmission, solutions, sets[g],
+                                 gradient, transmission_gradient);
+                INFO("stokes " << num_stokes << " tables " << tables << " set "
+                               << g);
+                REQUIRE(close(gradients[g].extinction, gradient.extinction));
+                REQUIRE(close(gradients[g].ssa, gradient.ssa));
+                REQUIRE(close(gradients[g].legendre, gradient.legendre));
+                REQUIRE(
+                    close(transmission_gradients[g], transmission_gradient));
+                REQUIRE(std::abs(gradients[g].albedo - gradient.albedo) <=
+                        1e-12 * std::abs(gradient.albedo));
+                if (num_stokes == 3) {
+                    REQUIRE(close(gradients[g].a2, gradient.a2));
+                    REQUIRE(close(gradients[g].a3, gradient.a3));
+                    REQUIRE(close(gradients[g].b1, gradient.b1));
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("curved column operator tangent is zero along a zero direction",
           "[curved_column]") {
     const RaySet rays(6372000.0, altitudes(), 4);

@@ -17,6 +17,7 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -78,6 +79,11 @@ namespace sasktran2::curved_column {
             /** JVP: tangents of coefficients and ground */
             Table d_coefficients;
             Eigen::VectorXd d_ground;
+            /** What every adjoint at this wavelength shares, prepared by the
+             *  first ray thread that needs it (under adjoint_lock) */
+            mutable ColumnOperator::AdjointWork adjoint_work;
+            std::unique_ptr<std::mutex> adjoint_lock =
+                std::make_unique<std::mutex>();
         };
 
         /** Per ray thread: VJP cotangents of the tables, and in Jacobian
@@ -261,12 +267,13 @@ namespace sasktran2::curved_column {
                                 ColumnOptics& d_optics,
                                 Eigen::MatrixXd& d_transmission) const;
             /** Pulls cotangents of the tables back to the native
-             *  parameters, adding to native_gradient. */
+             *  parameters, one set per column of native_gradient, adding to
+             *  it.  The sets share one operator adjoint. */
             void
             table_adjoint(const ThreadStorage& storage, int wavelidx,
-                          const Table& coefficient_bar,
-                          const Eigen::VectorXd& ground_bar,
-                          Eigen::Ref<Eigen::VectorXd> native_gradient) const;
+                          const std::vector<Table>& coefficient_bar,
+                          const std::vector<Eigen::VectorXd>& ground_bar,
+                          Eigen::Ref<Eigen::MatrixXd> native_gradient) const;
             void check_wavelength(const ThreadStorage& storage,
                                   int wavelidx) const {
                 if (storage.wavelength != wavelidx) {
@@ -555,6 +562,7 @@ namespace sasktran2::curved_column {
             }
             storage.op->solve(m_sza_grid->grid(), storage.transmission,
                               storage.solutions);
+            storage.adjoint_work.build = -1;
             // c_l = ssa B_l psi_l, B_l = [[a1, b1, 0], [b1, a2, 0],
             // [0, 0, a3]]; mode 0 has no U.
             for (int k = 0; k < num_columns; ++k) {
@@ -795,12 +803,12 @@ namespace sasktran2::curved_column {
                 after += ray.layer_od[i];
             }
             const GroundSample& ground = m_ground_samples[losidx];
-            Table coefficient_bar;
-            Eigen::VectorXd ground_bar;
-            Eigen::VectorXd gradient(source.derivative_size());
+            // one cotangent set per Stokes component, solved together
+            std::vector<Table> coefficient_bar(NSTOKES);
+            std::vector<Eigen::VectorXd> ground_bar(NSTOKES);
             for (int s = 0; s < NSTOKES; ++s) {
-                zero_like(storage.coefficients, coefficient_bar);
-                ground_bar.setZero(storage.ground.size());
+                zero_like(storage.coefficients, coefficient_bar[s]);
+                ground_bar[s].setZero(storage.ground.size());
                 Eigen::Matrix<double, NSTOKES, 1> weight;
                 for (int i = 0; i < num_layers; ++i) {
                     if (ray.layer_index[i] < 0) {
@@ -810,19 +818,20 @@ namespace sasktran2::curved_column {
                     weight(s) = factor[i];
                     source_value_adjoint(
                         storage, m_layer_samples[losidx][ray.layer_index[i]],
-                        weight, coefficient_bar);
+                        weight, coefficient_bar[s]);
                 }
                 if (s == 0 && ground.hit) {
                     for (int ks = 0; ks < ground.num_sza; ++ks) {
-                        ground_bar(ground.sza_index[ks]) +=
+                        ground_bar[s](ground.sza_index[ks]) +=
                             std::exp(-after) * ground.sza_weight[ks];
                     }
                 }
-                gradient.setZero();
-                table_adjoint(storage, block.start, coefficient_bar, ground_bar,
-                              gradient);
-                source.deriv.row(s) += gradient.transpose();
             }
+            Eigen::MatrixXd gradient =
+                Eigen::MatrixXd::Zero(source.derivative_size(), NSTOKES);
+            table_adjoint(storage, block.start, coefficient_bar, ground_bar,
+                          gradient);
+            source.deriv += gradient.transpose();
             ray.layer_index.clear();
             ray.layer_od.clear();
         }
@@ -949,107 +958,135 @@ namespace sasktran2::curved_column {
         template <int NSTOKES>
         void CurvedColumnSource<NSTOKES>::table_adjoint(
             const ThreadStorage& storage, int wavelidx,
-            const Table& coefficient_bar, const Eigen::VectorXd& ground_bar,
-            Eigen::Ref<Eigen::VectorXd> native_gradient) const {
+            const std::vector<Table>& coefficient_bar,
+            const std::vector<Eigen::VectorXd>& ground_bar,
+            Eigen::Ref<Eigen::MatrixXd> native_gradient) const {
             const auto& atmosphere = m_atmosphere->storage();
             const int num_levels = m_rays->num_levels();
             const int num_columns = static_cast<int>(storage.solutions.size());
             const int num_legendre = storage.num_legendre;
+            const int groups = static_cast<int>(coefficient_bar.size());
             const ColumnOptics& optics = storage.optics;
+            {
+                // every line of sight at this wavelength shares the work
+                std::lock_guard<std::mutex> lock(*storage.adjoint_lock);
+                if (storage.adjoint_work.build != storage.op->build_count()) {
+                    storage.op->prepare_adjoint(
+                        m_sza_grid->grid(), storage.transmission,
+                        storage.solutions, storage.adjoint_work);
+                }
+            }
 
             // c = D psi with D = ssa B_l symmetric: psi_bar = D c_bar
-            ColumnOptics table_gradient;
-            table_gradient.ssa.setZero(num_levels);
-            table_gradient.legendre.setZero(num_legendre, num_levels);
-            if constexpr (NSTOKES == 3) {
-                table_gradient.a2.setZero(num_legendre, num_levels);
-                table_gradient.a3.setZero(num_legendre, num_levels);
-                table_gradient.b1.setZero(num_legendre, num_levels);
-            }
-            std::vector<ColumnSolution> cotangents(num_columns);
-            for (int k = 0; k < num_columns; ++k) {
-                cotangents[k].psi.resize(num_legendre);
-                for (int m = 0; m < num_legendre; ++m) {
-                    const int lm = num_legendre - m;
-                    const int components = storage.op->num_components(m);
-                    apply_scattering(m, lm, components, optics.ssa, optics,
-                                     coefficient_bar[k][m],
-                                     cotangents[k].psi[m]);
-                    scattering_gradient(m, lm, components, optics.ssa, optics,
-                                        storage.solutions[k].psi[m],
-                                        coefficient_bar[k][m], table_gradient);
+            std::vector<ColumnOptics> table_gradient(groups);
+            std::vector<std::vector<ColumnSolution>> cotangents(groups);
+            for (int g = 0; g < groups; ++g) {
+                table_gradient[g].ssa.setZero(num_levels);
+                table_gradient[g].legendre.setZero(num_legendre, num_levels);
+                if constexpr (NSTOKES == 3) {
+                    table_gradient[g].a2.setZero(num_legendre, num_levels);
+                    table_gradient[g].a3.setZero(num_legendre, num_levels);
+                    table_gradient[g].b1.setZero(num_legendre, num_levels);
                 }
-                cotangents[k].ground_radiance_diffuse = ground_bar(k);
-                cotangents[k].ground_radiance_direct = 0.0;
+                cotangents[g].resize(num_columns);
+                for (int k = 0; k < num_columns; ++k) {
+                    ColumnSolution& cotangent = cotangents[g][k];
+                    cotangent.psi.resize(num_legendre);
+                    for (int m = 0; m < num_legendre; ++m) {
+                        const int lm = num_legendre - m;
+                        const int components = storage.op->num_components(m);
+                        const Eigen::MatrixXd& bar = coefficient_bar[g][k][m];
+                        if (bar.isZero(0.0)) {
+                            // columns the line of sight does not reach
+                            cotangent.psi[m].setZero(num_levels,
+                                                     lm * components);
+                            continue;
+                        }
+                        apply_scattering(m, lm, components, optics.ssa, optics,
+                                         bar, cotangent.psi[m]);
+                        scattering_gradient(m, lm, components, optics.ssa,
+                                            optics, storage.solutions[k].psi[m],
+                                            bar, table_gradient[g]);
+                    }
+                    cotangent.ground_radiance_diffuse = ground_bar[g](k);
+                    cotangent.ground_radiance_direct = 0.0;
+                }
             }
-            ColumnOptics gradient;
-            Eigen::MatrixXd transmission_bar;
+            std::vector<ColumnOptics> gradients;
+            std::vector<Eigen::MatrixXd> transmission_bar;
             storage.op->solve_adjoint(m_sza_grid->grid(), storage.transmission,
-                                      storage.solutions, cotangents, gradient,
-                                      transmission_bar);
-            gradient.ssa += table_gradient.ssa;
-            gradient.legendre += table_gradient.legendre;
-            if constexpr (NSTOKES == 3) {
-                gradient.a2 += table_gradient.a2;
-                gradient.a3 += table_gradient.a3;
-                gradient.b1 += table_gradient.b1;
-            }
+                                      storage.solutions, cotangents, gradients,
+                                      transmission_bar, &storage.adjoint_work);
 
-            // transmission = exp(-M extinction)
-            Eigen::VectorXd od_bar(num_levels * num_columns);
-            for (int k = 0; k < num_columns; ++k) {
-                for (int j = 0; j < num_levels; ++j) {
-                    od_bar(j + k * num_levels) =
-                        -storage.transmission(j, k) * transmission_bar(j, k);
-                }
-            }
-            gradient.extinction.noalias() +=
-                m_solar_matrix.transpose() * od_bar;
-
-            native_gradient.head(num_levels) += gradient.extinction;
-            native_gradient.segment(m_atmosphere->ssa_deriv_start_index(),
-                                    num_levels) += gradient.ssa;
             constexpr int stack = NSTOKES == 1 ? 1 : 4;
             const bool delta_m = atmosphere.applied_f_order > 0;
             const int scat_start = m_atmosphere->scat_deriv_start_index();
-            for (int g = 0; g < m_atmosphere->num_scattering_deriv_groups();
-                 ++g) {
-                for (int j = 0; j < num_levels; ++j) {
-                    const double f = delta_m ? atmosphere.f(j, wavelidx) : 0.0;
-                    const double peak = delta_m
-                                            ? atmosphere.d_f(j, wavelidx, g) /
-                                                  ((1.0 - f) * (1.0 - f))
-                                            : 0.0;
-                    double total = 0.0;
-                    for (int l = 0; l < num_legendre; ++l) {
-                        const double removed = (2.0 * l + 1.0) * peak;
-                        total +=
-                            gradient.legendre(l, j) *
-                            (atmosphere.d_leg_coeff(stack * l, j, wavelidx, g) -
-                             removed);
-                        if constexpr (NSTOKES == 3) {
-                            total += gradient.a2(l, j) *
-                                         (atmosphere.d_leg_coeff(4 * l + 1, j,
-                                                                 wavelidx, g) -
-                                          removed) +
-                                     gradient.a3(l, j) *
-                                         (atmosphere.d_leg_coeff(4 * l + 2, j,
-                                                                 wavelidx, g) -
-                                          removed) +
-                                     gradient.b1(l, j) *
-                                         atmosphere.d_leg_coeff(4 * l + 3, j,
-                                                                wavelidx, g);
-                        }
-                    }
-                    native_gradient(scat_start + g * num_levels + j) += total;
-                }
-            }
             const auto& surface = m_atmosphere->surface();
-            for (int d = 0; d < surface.num_deriv(); ++d) {
-                native_gradient(m_atmosphere->surface_deriv_start_index() +
-                                d) +=
-                    gradient.albedo * kPi *
-                    surface.d_brdf(wavelidx, 1.0, 1.0, 0.0, d)(0, 0);
+            Eigen::VectorXd od_bar(num_levels * num_columns);
+            for (int g = 0; g < groups; ++g) {
+                ColumnOptics& gradient = gradients[g];
+                auto native = native_gradient.col(g);
+                gradient.ssa += table_gradient[g].ssa;
+                gradient.legendre += table_gradient[g].legendre;
+                if constexpr (NSTOKES == 3) {
+                    gradient.a2 += table_gradient[g].a2;
+                    gradient.a3 += table_gradient[g].a3;
+                    gradient.b1 += table_gradient[g].b1;
+                }
+
+                // transmission = exp(-M extinction)
+                for (int k = 0; k < num_columns; ++k) {
+                    for (int j = 0; j < num_levels; ++j) {
+                        od_bar(j + k * num_levels) =
+                            -storage.transmission(j, k) *
+                            transmission_bar[g](j, k);
+                    }
+                }
+                gradient.extinction.noalias() +=
+                    m_solar_matrix.transpose() * od_bar;
+
+                native.head(num_levels) += gradient.extinction;
+                native.segment(m_atmosphere->ssa_deriv_start_index(),
+                               num_levels) += gradient.ssa;
+                for (int d = 0; d < m_atmosphere->num_scattering_deriv_groups();
+                     ++d) {
+                    for (int j = 0; j < num_levels; ++j) {
+                        const double f =
+                            delta_m ? atmosphere.f(j, wavelidx) : 0.0;
+                        const double peak =
+                            delta_m ? atmosphere.d_f(j, wavelidx, d) /
+                                          ((1.0 - f) * (1.0 - f))
+                                    : 0.0;
+                        double total = 0.0;
+                        for (int l = 0; l < num_legendre; ++l) {
+                            const double removed = (2.0 * l + 1.0) * peak;
+                            total += gradient.legendre(l, j) *
+                                     (atmosphere.d_leg_coeff(stack * l, j,
+                                                             wavelidx, d) -
+                                      removed);
+                            if constexpr (NSTOKES == 3) {
+                                total +=
+                                    gradient.a2(l, j) *
+                                        (atmosphere.d_leg_coeff(4 * l + 1, j,
+                                                                wavelidx, d) -
+                                         removed) +
+                                    gradient.a3(l, j) *
+                                        (atmosphere.d_leg_coeff(4 * l + 2, j,
+                                                                wavelidx, d) -
+                                         removed) +
+                                    gradient.b1(l, j) *
+                                        atmosphere.d_leg_coeff(4 * l + 3, j,
+                                                               wavelidx, d);
+                            }
+                        }
+                        native(scat_start + d * num_levels + j) += total;
+                    }
+                }
+                for (int d = 0; d < surface.num_deriv(); ++d) {
+                    native(m_atmosphere->surface_deriv_start_index() + d) +=
+                        gradient.albedo * kPi *
+                        surface.d_brdf(wavelidx, 1.0, 1.0, 0.0, d)(0, 0);
+                }
             }
         }
 
@@ -1126,8 +1163,8 @@ namespace sasktran2::curved_column {
                 }
                 ground_bar += ray.ground_bar;
             }
-            table_adjoint(storage, block.start, coefficient_bar, ground_bar,
-                          native_gradient.col(0));
+            table_adjoint(storage, block.start, {coefficient_bar}, {ground_bar},
+                          native_gradient.leftCols(1));
         }
 
         template <int NSTOKES>

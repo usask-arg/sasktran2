@@ -1166,10 +1166,9 @@ namespace sasktran2::curved_column {
         return out;
     }
 
-    Eigen::MatrixXd ColumnOperator::isotropic_sweep_transpose(
-        const Eigen::MatrixXd& out_bar) const {
-        const int width = static_cast<int>(out_bar.cols());
-        const RowMatrix bar = out_bar;
+    RowMatrix
+    ColumnOperator::isotropic_sweep_transpose(const RowMatrix& bar) const {
+        const int width = static_cast<int>(bar.cols());
         RowMatrix sources_bar = RowMatrix::Zero(m_rays.num_levels(), width);
         Eigen::RowVectorXd path_bar(width);
         const int num_rays = static_cast<int>(m_ray_start.size()) - 1;
@@ -1532,150 +1531,246 @@ namespace sasktran2::curved_column {
         });
     }
 
-    // Transpose of the tangent of table_sweep(), as sweep_adjoint():
-    //   trans_bar = path_bar . path_before,
-    //   k_lo_bar += path_bar . W_alpha sigma - trans trans_bar g0 (k_hi with
-    //   W_beta and g1), sigma_bar += W^T path_bar.
-    void ColumnOperator::table_sweep_adjoint(
-        const SweepTerms& terms, const Eigen::MatrixXd& sigma_in,
-        const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
-        Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
-        Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const {
-        const bool isotropic = terms.isotropic;
+    void ColumnOperator::table_forward(const SweepTerms& terms,
+                                       const Eigen::MatrixXd& sigma_in,
+                                       const Eigen::RowVectorXd& boundary,
+                                       RowMatrix& forward, RowMatrix& along_lo,
+                                       RowMatrix& along_hi) const {
         const int m = terms.m;
-        const int components = isotropic ? 1 : terms.components;
+        const int components = terms.components;
         const int cols = static_cast<int>(sigma_in.cols());
         const int width = components * cols;
-        const int ns = isotropic ? 1 : terms.num_orders;
-        const int per_level = isotropic ? 1 : ns * components;
-        const bool has_source = per_level > 0;
+        const int ns = terms.num_orders;
+        const bool sourced = ns > 0;
         const bool has_boundary = boundary.size() > 0;
         const RowMatrix sigma = sigma_in;
-        RowMatrix sigma_bar_rows;
-        if (sigma_bar != nullptr) {
-            sigma_bar_rows.setZero(sigma_in.rows(), cols);
-        }
-        if (radiance != nullptr) {
-            radiance->setZero(m_rays.num_nodes(), width);
-        }
-        const SegmentSources sources{
-            isotropic,
-            components,
-            cols,
-            ns,
-            per_level,
-            m_num_stokes == 3 ? 6 : 2,
-            isotropic || !has_source ? nullptr : &m_segment_orders[m]};
-        const bool sourced = has_source && (isotropic || ns > 0);
-        const double* table =
-            sourced && !isotropic ? m_tables[m].data() : nullptr;
+        forward.setZero(m_rays.num_nodes(), width);
+        along_lo.setZero(m_rays.num_segments(), width);
+        along_hi.setZero(m_rays.num_segments(), width);
+        const SegmentSources sources{false,
+                                     components,
+                                     cols,
+                                     ns,
+                                     ns * components,
+                                     m_num_stokes == 3 ? 6 : 2,
+                                     sourced ? &m_segment_orders[m] : nullptr};
+        const double* table = sourced ? m_tables[m].data() : nullptr;
         const double* table_a =
-            sourced && !isotropic ? m_derivative_tables[0][m].data() : nullptr;
+            sourced ? m_derivative_tables[0][m].data() : nullptr;
         const double* table_b =
-            sourced && !isotropic ? m_derivative_tables[1][m].data() : nullptr;
-        std::vector<double> values; // path at the nodes of the current ray
-        std::vector<double> path_bar(width);
-        std::vector<double> along(width);
-        auto dot = [width](const double* a, const double* b) {
-            double total = 0.0;
-            for (int i = 0; i < width; ++i) {
-                total += a[i] * b[i];
-            }
-            return total;
-        };
+            sourced ? m_derivative_tables[1][m].data() : nullptr;
+        std::vector<double> path(width);
 
         with_fixed_shape(components, cols, [&](auto fs, auto fc) {
+            constexpr int FS = decltype(fs)::value;
+            constexpr int FC = decltype(fc)::value;
+            auto store = [&](int node) {
+                std::copy(path.begin(), path.end(),
+                          forward.row(m_node_slot[node]).data());
+            };
+            const int num_rays = static_cast<int>(m_ray_start.size()) - 1;
+            for (int ray = 0; ray < num_rays; ++ray) {
+                const int first = m_ray_start[ray];
+                const int last = m_ray_start[ray + 1];
+                const int start_node = m_rays.seg_from()[first];
+                std::fill(path.begin(), path.end(), 0.0);
+                if (has_boundary && m_is_ground_out[start_node]) {
+                    for (int k = 0; k < cols; ++k) {
+                        path[k] = boundary(k);
+                    }
+                }
+                store(start_node);
+                for (int s = first; s < last; ++s) {
+                    const double trans = m_seg_trans[s];
+                    for (int i = 0; i < width; ++i) {
+                        path[i] *= trans;
+                    }
+                    if (sourced) {
+                        const int j0 = m_rays.seg_layer()[s];
+                        sources.add<FS, FC>(s, j0, table, 0.0, 0.0,
+                                            sigma.data(), path.data());
+                        sources.add<FS, FC>(s, j0, table_a, 0.0, 0.0,
+                                            sigma.data(),
+                                            along_lo.row(s).data());
+                        sources.add<FS, FC>(s, j0, table_b, 0.0, 0.0,
+                                            sigma.data(),
+                                            along_hi.row(s).data());
+                    }
+                    store(m_rays.seg_to()[s]);
+                }
+            }
+        });
+    }
+
+    // Reverse pass of the tangent of table_sweep(), for several cotangents
+    // side by side, from AdjointWork's forward pass: per segment
+    //   trans_bar = path_bar . path_before,
+    //   k_lo_bar += path_bar . W_alpha sigma - trans trans_bar g0 (k_hi with
+    //   W_beta and g1), sigma_bar += W^T path_bar,
+    // with the dot products summed per set.
+    void ColumnOperator::table_adjoint_rows(
+        const SweepTerms& terms, const std::vector<int>& column,
+        const std::vector<int>& group, const RowMatrix& forward,
+        const RowMatrix& along_lo, const RowMatrix& along_hi,
+        const RowMatrix& radiance_bar, RowMatrix* sigma_bar,
+        Eigen::RowVectorXd* boundary_bar,
+        Eigen::MatrixXd& extinction_bar) const {
+        const int m = terms.m;
+        const int components = terms.components;
+        const int wide = static_cast<int>(radiance_bar.cols()) / components;
+        const int cols = static_cast<int>(forward.cols()) / components;
+        const int groups = static_cast<int>(extinction_bar.cols());
+        const int width = components * wide;
+        const int ns = terms.num_orders;
+        const bool sourced = ns > 0;
+        const SegmentSources sources{false,
+                                     components,
+                                     wide,
+                                     ns,
+                                     ns * components,
+                                     m_num_stokes == 3 ? 6 : 2,
+                                     sourced ? &m_segment_orders[m] : nullptr};
+        const double* table = sourced ? m_tables[m].data() : nullptr;
+        std::vector<double> path_bar(width);
+        std::vector<double> trans_bar(groups);
+        std::vector<double> lo_bar(groups);
+        std::vector<double> hi_bar(groups);
+        // out[group] = sum_s sum_c bar[s * wide + c] v[s * cols + column[c]]
+        auto group_dot = [&](const double* bar, const double* v,
+                             std::vector<double>& out) {
+            std::fill(out.begin(), out.end(), 0.0);
+            for (int s = 0; s < components; ++s) {
+                const double* b = bar + s * wide;
+                const double* x = v + s * cols;
+                for (int c = 0; c < wide; ++c) {
+                    out[group[c]] += b[c] * x[column[c]];
+                }
+            }
+        };
+
+        with_fixed_shape(components, wide, [&](auto fs, auto fc) {
             constexpr int FS = decltype(fs)::value;
             constexpr int FC = decltype(fc)::value;
             const int num_rays = static_cast<int>(m_ray_start.size()) - 1;
             for (int ray = 0; ray < num_rays; ++ray) {
                 const int first = m_ray_start[ray];
                 const int last = m_ray_start[ray + 1];
-                const int start_node = m_rays.seg_from()[first];
-                // forward
-                values.assign(static_cast<size_t>(last - first + 1) * width,
-                              0.0);
-                if (has_boundary && m_is_ground_out[start_node]) {
-                    for (int k = 0; k < cols; ++k) {
-                        values[k] = boundary(k);
-                    }
-                }
-                for (int s = first; s < last; ++s) {
-                    double* before =
-                        values.data() + static_cast<size_t>(s - first) * width;
-                    double* after = before + width;
-                    const double trans = m_seg_trans[s];
-                    for (int i = 0; i < width; ++i) {
-                        after[i] = trans * before[i];
-                    }
-                    if (sourced) {
-                        sources.add<FS, FC>(s, m_rays.seg_layer()[s], table,
-                                            m_iso_lo[s], m_iso_hi[s],
-                                            sigma.data(), after);
-                    }
-                }
-                if (radiance != nullptr) {
-                    std::copy_n(values.data(), width,
-                                radiance->row(m_node_slot[start_node]).data());
-                    for (int s = first; s < last; ++s) {
-                        std::copy_n(
-                            values.data() +
-                                static_cast<size_t>(s - first + 1) * width,
-                            width,
-                            radiance->row(m_node_slot[m_rays.seg_to()[s]])
-                                .data());
-                    }
-                }
-
-                // reverse
-                const double* end_bar =
+                std::copy_n(
                     radiance_bar.row(m_node_slot[m_rays.seg_to()[last - 1]])
-                        .data();
-                std::copy_n(end_bar, width, path_bar.data());
+                        .data(),
+                    width, path_bar.data());
                 for (int s = last - 1; s >= first; --s) {
                     const int j0 = m_rays.seg_layer()[s];
                     const double trans = m_seg_trans[s];
-                    const double trans_bar = dot(
-                        path_bar.data(),
-                        values.data() + static_cast<size_t>(s - first) * width);
-                    double k0_bar = -trans * trans_bar * m_seg_g0[s];
-                    double k1_bar = -trans * trans_bar * m_seg_g1[s];
+                    const int from = m_rays.seg_from()[s];
+                    group_dot(path_bar.data(),
+                              forward.row(m_node_slot[from]).data(), trans_bar);
                     if (sourced) {
+                        group_dot(path_bar.data(), along_lo.row(s).data(),
+                                  lo_bar);
+                        group_dot(path_bar.data(), along_hi.row(s).data(),
+                                  hi_bar);
                         if (sigma_bar != nullptr) {
-                            sources.add_transpose<FS, FC>(
-                                s, j0, table, m_iso_lo[s], m_iso_hi[s],
-                                path_bar.data(), sigma_bar_rows.data());
+                            sources.add_transpose<FS, FC>(s, j0, table, 0.0,
+                                                          0.0, path_bar.data(),
+                                                          sigma_bar->data());
                         }
-                        std::fill(along.begin(), along.end(), 0.0);
-                        sources.add<FS, FC>(
-                            s, j0, table_a, m_iso_derivative[0][s],
-                            m_iso_derivative[1][s], sigma.data(), along.data());
-                        k0_bar += dot(path_bar.data(), along.data());
-                        std::fill(along.begin(), along.end(), 0.0);
-                        sources.add<FS, FC>(
-                            s, j0, table_b, m_iso_derivative[2][s],
-                            m_iso_derivative[3][s], sigma.data(), along.data());
-                        k1_bar += dot(path_bar.data(), along.data());
                     }
-                    extinction_bar(j0) += k0_bar;
-                    extinction_bar(j0 + 1) += k1_bar;
+                    for (int g = 0; g < groups; ++g) {
+                        const double attenuation = -trans * trans_bar[g];
+                        extinction_bar(j0, g) += attenuation * m_seg_g0[s] +
+                                                 (sourced ? lo_bar[g] : 0.0);
+                        extinction_bar(j0 + 1, g) +=
+                            attenuation * m_seg_g1[s] +
+                            (sourced ? hi_bar[g] : 0.0);
+                    }
                     const double* from_bar =
-                        radiance_bar.row(m_node_slot[m_rays.seg_from()[s]])
-                            .data();
+                        radiance_bar.row(m_node_slot[from]).data();
                     for (int i = 0; i < width; ++i) {
                         path_bar[i] = trans * path_bar[i] + from_bar[i];
                     }
                 }
-                if (boundary_bar != nullptr && has_boundary &&
-                    m_is_ground_out[start_node]) {
-                    for (int k = 0; k < cols; ++k) {
+                const int start_node = m_rays.seg_from()[first];
+                if (boundary_bar != nullptr && m_is_ground_out[start_node]) {
+                    for (int k = 0; k < wide; ++k) {
                         (*boundary_bar)(k) += path_bar[k];
                     }
                 }
             }
         });
-        if (sigma_bar != nullptr) {
-            *sigma_bar += sigma_bar_rows;
+    }
+
+    void ColumnOperator::isotropic_extinction_adjoint(
+        const AdjointWork& work, const std::vector<int>& wide_column,
+        const std::vector<int>& wide_group, const RowMatrix& forcing_bar,
+        Eigen::MatrixXd& extinction_bar) const {
+        const int width = static_cast<int>(work.forcing_rows.cols());
+        const int wide_width = static_cast<int>(forcing_bar.cols());
+        const int L = m_num_legendre;
+        const int wide = static_cast<int>(wide_column.size());
+        const int num_columns = width / (wide_width / wide);
+        const int groups = static_cast<int>(extinction_bar.cols());
+        // forcing_bar column (b * wide + c) * L + l is forcing column (b *
+        // cols + wide_column[c]) * L + l of set wide_group[c]
+        std::vector<int> column(wide_width);
+        std::vector<int> group(wide_width);
+        for (int p = 0; p < wide_width; ++p) {
+            const int l = p % L;
+            const int b = (p / L) / wide;
+            const int c = (p / L) % wide;
+            column[p] = (b * num_columns + wide_column[c]) * L + l;
+            group[p] = wide_group[c];
+        }
+        std::vector<double> path_bar(wide_width);
+        std::vector<double> lo(width);
+        std::vector<double> hi(width);
+        std::vector<double> trans_bar(groups);
+        std::vector<double> lo_bar(groups);
+        std::vector<double> hi_bar(groups);
+        const int num_rays = static_cast<int>(m_ray_start.size()) - 1;
+        for (int ray = 0; ray < num_rays; ++ray) {
+            const int first = m_ray_start[ray];
+            const int last = m_ray_start[ray + 1];
+            std::copy_n(
+                forcing_bar.row(m_node_slot[m_rays.seg_to()[last - 1]]).data(),
+                wide_width, path_bar.data());
+            for (int s = last - 1; s >= first; --s) {
+                const int j0 = m_rays.seg_layer()[s];
+                const double trans = m_seg_trans[s];
+                const int from = m_rays.seg_from()[s];
+                const double* before =
+                    work.forcing_rows.row(m_node_slot[from]).data();
+                const double* s0 = work.sources_rows.row(j0).data();
+                const double* s1 = work.sources_rows.row(j0 + 1).data();
+                for (int q = 0; q < width; ++q) {
+                    lo[q] = m_iso_derivative[0][s] * s0[q] +
+                            m_iso_derivative[1][s] * s1[q];
+                    hi[q] = m_iso_derivative[2][s] * s0[q] +
+                            m_iso_derivative[3][s] * s1[q];
+                }
+                std::fill(trans_bar.begin(), trans_bar.end(), 0.0);
+                std::fill(lo_bar.begin(), lo_bar.end(), 0.0);
+                std::fill(hi_bar.begin(), hi_bar.end(), 0.0);
+                for (int p = 0; p < wide_width; ++p) {
+                    const double bar = path_bar[p];
+                    const int q = column[p];
+                    trans_bar[group[p]] += bar * before[q];
+                    lo_bar[group[p]] += bar * lo[q];
+                    hi_bar[group[p]] += bar * hi[q];
+                }
+                for (int g = 0; g < groups; ++g) {
+                    const double attenuation = -trans * trans_bar[g];
+                    extinction_bar(j0, g) +=
+                        attenuation * m_seg_g0[s] + lo_bar[g];
+                    extinction_bar(j0 + 1, g) +=
+                        attenuation * m_seg_g1[s] + hi_bar[g];
+                }
+                const double* from_bar =
+                    forcing_bar.row(m_node_slot[from]).data();
+                for (int p = 0; p < wide_width; ++p) {
+                    path_bar[p] = trans * path_bar[p] + from_bar[p];
+                }
+            }
         }
     }
 } // namespace sasktran2::curved_column

@@ -602,25 +602,49 @@ from sharing the new solver.
   meets the tolerance, instead of applying the operator once more to
   recompute it. A forward solve takes 80 applications instead of 96, with
   the same accuracy against the dense solve.
-- **Cost:** `tools/curved_column/benchmark_derivatives.py`, as §5.9, on a more
-  heavily loaded machine (DO's Jacobian was 3029 ms here against 1887 ms in
-  §5.9). Peak memory is 0.32 GB for the vector Jacobian.
+- **Shared adjoint work** (`ColumnOperator::prepare_adjoint`). Everything an
+  adjoint needs from the solutions alone is computed once per wavelength:
+  - the solar forcing and its isotropic sweep;
+  - the scattered sources;
+  - the forward table sweeps, and the radiance for the surface term.
+
+  The source prepares it lazily, under a lock, when the first line of sight
+  of a wavelength needs it. Every later line of sight reuses it.
+- **Batched Stokes rows.** The NSTOKES rows of one line of sight are solved in
+  one multi-set `solve_adjoint`. The transposed GMRES, the reverse sweeps and
+  the forcing transpose then work on NSTOKES × columns at once. The
+  tables-side dot products are summed per set. Cotangent columns that are
+  exactly zero are dropped, because a line of sight reaches only the solar
+  columns it interpolates between. The forcing cotangent stays row-major from
+  `forcing_radiance_transpose` through `isotropic_sweep_transpose`.
+  - The C++ tests check the multi-set adjoint, with zeroed columns, against
+    one set at a time to 1e-12.
+  - Per line of sight in the operator harness (66 levels, 16 streams, two of
+    five columns reached): the vector adjoint fell from 755 ms to 246 ms, and
+    scalar from 77 ms to 46 ms.
+- **Cost:** `tools/curved_column/benchmark_derivatives.py`, as §5.9, on a
+  heavily loaded machine (load average 25-40). Repeat runs vary by about 10 %.
+  Peak memory is about 0.4 GB for the vector Jacobian.
 
   | Source | Stokes | Streams | Radiance | Jacobian | JVP | VJP |
   |---|---|---|---|---|---|---|
-  | CC | 1 | 16 | 80 | 572 | 158 | 173 |
-  | CC | 1 | 8 | 49 | 337 | 84 | 94 |
-  | DO (`num_sza` = 1) | 1 | 16 | 46 | 3029 | | |
-  | CC | 3 | 16 | 196 | 3808 | 515 | 566 |
-  | CC | 3 | 8 | 116 | 2139 | 249 | 281 |
+  | CC | 1 | 16 | 79 | 548 | 162 | 187 |
+  | CC | 1 | 8 | 46 | 312 | 82 | 99 |
+  | DO (`num_sza` = 1) | 1 | 16 | 47 | 2718 | | |
+  | CC | 3 | 16 | 221 | 2631 | 582 | 614 |
+  | CC | 3 | 8 | 122 | 1813 | 255 | 292 |
 
-  - Against §5.9, the Jacobian is 4× faster for scalar and 5.8× for vector.
-    The JVP and VJP are 3.9-4.9× faster.
-  - The Jacobian still runs one adjoint per line of sight and Stokes
-    component. Batching the lines of sight would gain at most about 1.5×:
-    at five columns the kernels already cost close to their per-column
-    minimum, and an application costs 1.1 ms per column at 5 columns
-    against 0.7 ms at 80.
+  - At 16 streams, against §5.9, the Jacobian is 4.2× faster for scalar and
+    8.3× for vector. The JVP and VJP are 3.8-4.5× faster.
+  - Of the 2.6 s vector Jacobian, the engine without a multiple-scatter
+    source takes 0.12 s, and the forward build and solve with derivatives take
+    0.27 s. Almost all the rest is the five per-line-of-sight adjoints. On
+    these limb rays each reaches most of the five solar columns, so each
+    adjoint carries about fifteen columns.
+  - Batching the lines of sight as well would need the adjoints solved in
+    `calculate()` rather than per ray. The kernels already run near their
+    per-column minimum at fifteen columns, so the gain would be about 1.3× at
+    most.
 
 ## 6. Risks and open points
 
@@ -638,7 +662,7 @@ from sharing the new solver.
    0.15-0.4 % error on scalar multiple scatter (main §5.4); for Q and U it is
    not measured. Gate P3 is set at 1 % for that reason.
 4. **Jacobian cost** (section 5.6). Measured at 4.5-15× a radiance run with
-   five lines of sight (§5.9), and at 7-19× after §5.11 sped up radiance and
+   five lines of sight (§5.9), and at 7-15× after §5.11 sped up radiance and
    derivatives. It still grows with the number of lines of sight.
 5. **Unscaled derivatives in `start_of_ray_source`** (section 5.6), confirmed
    by D3 before it is relied on. Settled: D3 is met (§5.9).
