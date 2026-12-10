@@ -18,9 +18,9 @@ correction and whose table 5.3 measures it with the Python prototype
    direction count (section 2).
 
 Out of scope for this stage: derivatives in 2D or with the ladder (rejected
-with a clear message), the ladder for `num_stokes = 3`, `OrbitalPlaneEngine`
-(it composes `Geometry2D` engines, so it follows once the engine accepts CC),
-and diffuse-ray refraction.
+with a clear message), the ladder for `num_stokes = 3`, and diffuse-ray
+refraction. `OrbitalPlaneEngine` composes `Geometry2D` engines, so it followed
+once the engine accepted CC (section 8.6).
 
 ## 2. Why: successive orders in 2D
 
@@ -116,6 +116,14 @@ of the correction exist too. The stencil derivative is the three-point formula
 (centred in the middle, second-order one-sided at ±1). With the ladder on, 2D
 uses at least three columns spanning at least ±1°: a line of sight that crosses
 the plane sees a single α, and one column has no D_α.
+
+In 1D, a column within δ of the subsolar point has a sub-column past it
+(Θ − δ < 0). That sub-column is the column at |Θ − δ| turned by π, so it is
+kept in its column's frame: mode m times (−1)^m, and cot of the signed angle.
+At Θ = 0 the rotation term cot Θ ∂_φF is replaced by its limit ∂_Θ ∂_φF
+(a stencil derivative), since ∂_φF vanishes there. Without this, the
+sub-column took cot = cos/10⁻⁶ and the ladder changed the limb by up to 0.9 %
+with the subsolar point on the lines of sight (section 8.6).
 
 ### 4.2 Modes
 
@@ -328,6 +336,51 @@ the time at roughly 30 MB per column and thread.
 
 - Ladder with `num_stokes = 3`, derivatives in 2D or with the ladder
   (rejected with a message).
-- `OrbitalPlaneEngine` still accepts only SO.
+- Derivatives with `OrbitalPlaneEngine` (radiance only; section 8.6).
 - SO 2D at 590 directions (about 40 GB) was not run, so no 2D reference is
   converged to better than about 0.2 % of MS.
+
+### 8.6 `OrbitalPlaneEngine`
+
+The orbital engine builds one `Geometry2D` engine per time group, each with its
+own plane, local radius and sun vector, so it needed only its source check
+opened. Derivative-enabled `calculate_radiance` and `linearize` raise
+`NotImplementedError`; `calculate_radiance(..., derivatives=False)` works.
+`LambertianSurface2D` reaches the source through the group's spatial albedo.
+
+Scene: track in the x-z plane at 0.5°, the levels of 8.1, limb rays from
+700 km at tangents 10–40 km looking along the track, the optics of 8.1 with
+the front at track angle 0, albedo 0.3, 15 columns per group.
+
+- **Uniform atmosphere, two groups, against `Geometry1D`** at each tangent
+  point's SZA and relative azimuth (`tests/engine/test_curved_column_2d.py`):
+  total within 0.065 %, MS within 0.12 %, the level of 8.1. Same with two
+  ladder orders, also with the subsolar point on one group's lines of sight
+  (SZA 5.7° at its tangent point): agreement to 0.001 % in the ladder
+  correction there. With the subsolar point exactly at the tangent point
+  the 2D ladder differs from 1D by 0.01 % of total radiance (2D columns on
+  both sides of it have frames turned by π; their differences are not
+  rotated). This test found the 1D subsolar error described in section 4 (0.9 %).
+- **Front, one group, against orbital SO at 110 directions** (paired 2D
+  effect, % of MS, tangents 10–40 km):
+
+| Sun | Look | SO 110 effect | CC local columns: error | CC ladder 2: error |
+|---|---|---|---|---|
+| in plane | along +track | −1.73 −0.24 0.40 0.35 | −0.26 −0.37 −0.48 −0.42 | −0.01 0.16 −0.19 −0.09 |
+| in plane | back | 1.47 0.75 0.41 0.35 | −0.02 −0.21 −0.48 −0.42 | 0.05 −0.08 −0.20 −0.10 |
+| perpendicular | along +track | −1.25 −0.38 −0.13 −0.08 | 0.54 0.09 0.13 0.08 | 0.57 0.17 0.13 0.08 |
+| perpendicular | back | 1.15 0.16 −0.06 −0.07 | −0.42 0.16 0.07 0.07 | −0.47 0.05 0.06 0.06 |
+
+  In the plane this repeats 8.2 at 110 directions. CC's 2D effect is the
+  same as in plain `Geometry2D` (−2.00 against −1.99, 0.73 against 0.72 at
+  10 km), but SO's perpendicular effect at 10 km is 1.15–1.25 here against
+  0.95 in plain `Geometry2D` for the same scene. Putting SO's 15 columns on
+  CC's span (1.07° apart instead of the group grid's 2.5°) changed it by
+  0.01, so the cause is elsewhere in SO and the perpendicular SO reference
+  is uncertain to about that amount.
+- **Cost** (4 threads, one wavelength, whole process): SO 110, one group,
+  4.1–4.4 GB and 24–26 s. CC, one group: 0.24 GB and 0.17 s per call (local
+  columns), 0.50 GB and 1.9 s (ladder 2). CC, ten groups (40 lines of
+  sight): 0.47 GB and 0.5 s, or 1.16 GB and 6.3 s. The groups' engines are
+  resident, so SO's memory grows with the number of groups; ten groups at
+  110 directions would need about 40 GB (estimated, not run).

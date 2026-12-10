@@ -65,6 +65,13 @@ namespace sasktran2::curved_column {
             double along_sin = 0.0;
             /** arc length [rad] per radian of horizontal angle */
             double along_scale = 1.0;
+            /** 1D: the sub-column lies past the subsolar point (signed SZA
+             *  below zero).  Its field is kept in its column's solar frame,
+             *  which is its own turned by pi: mode m times (-1)^m. */
+            bool mirror = false;
+            /** 1D: the sub-column is at the subsolar point, where cot(SZA)
+             *  dF/dphi is replaced by its limit, d/dSZA of dF/dphi. */
+            bool subsolar = false;
         };
 
         /** Where one traced layer samples the source table. */
@@ -631,13 +638,19 @@ namespace sasktran2::curved_column {
                         num_sub == 1 ? 0.0 : (j - num_sub / 2) * kLadderStep;
                     LadderPoint& point = m_ladder_points[c];
                     if (m_geometry_2d == nullptr) {
+                        // signed SZA along the column's great circle through
+                        // the subsolar point: below zero is past it
                         const double sza =
                             std::acos(std::clamp(column_values(k), -1.0, 1.0)) +
                             offset;
                         m_sub_cos_sza(c) =
                             offset == 0.0 ? column_values(k) : std::cos(sza);
-                        point.cot_sza =
-                            std::cos(sza) / std::max(std::sin(sza), 1e-6);
+                        point.mirror = sza < 0.0;
+                        if (std::abs(std::sin(sza)) < 1e-6) {
+                            point.subsolar = true;
+                        } else {
+                            point.cot_sza = std::cos(sza) / std::sin(sza);
+                        }
                         // increasing offset moves away from the sun, -e_s
                         point.stencil_cos = -1.0;
                         continue;
@@ -1180,6 +1193,12 @@ namespace sasktran2::curved_column {
                     for (int m = 0; m < num_legendre; ++m) {
                         base[k][m] = radiance[m].middleCols(i * J, J);
                         sin_field[k][m].setZero(base[k][m].rows(), J);
+                        for (int j = 0; j < J; ++j) {
+                            if (m % 2 == 1 &&
+                                m_ladder_points[k * J + j].mirror) {
+                                base[k][m].col(j) *= -1.0;
+                            }
+                        }
                     }
                 }
             }
@@ -1422,12 +1441,22 @@ namespace sasktran2::curved_column {
                     add_times_cos(dc, ds, point.along_cos, ac, as);
                     add_times_sin(dc, ds, point.along_sin, ac, as);
                 }
-                // rotation of e_s: sin(phi) cot(SZA) dF/dphi
+                // rotation of e_s: sin(phi) cot(SZA) dF/dphi.  At the
+                // subsolar point dF/dphi vanishes and the product is its
+                // derivative in SZA.
                 for (int m = 0; m < modes; ++m) {
-                    gc[m] = m * sin[k][m].col(j);
-                    gs[m] = -m * cos[k][m].col(j);
+                    if (point.subsolar) {
+                        gc[m] = m * stencil(sin[k][m].col(0), sin[k][m].col(1),
+                                            sin[k][m].col(2), j, kLadderStep);
+                        gs[m] = -m * stencil(cos[k][m].col(0), cos[k][m].col(1),
+                                             cos[k][m].col(2), j, kLadderStep);
+                    } else {
+                        gc[m] = m * sin[k][m].col(j);
+                        gs[m] = -m * cos[k][m].col(j);
+                    }
                 }
-                add_times_sin(gc, gs, point.cot_sza, ac, as);
+                add_times_sin(gc, gs, point.subsolar ? 1.0 : point.cot_sza, ac,
+                              as);
                 for (int m = 0; m < modes; ++m) {
                     source[m].col(j) = -(streaming.array() * ac[m].array());
                     if (m > 0) {

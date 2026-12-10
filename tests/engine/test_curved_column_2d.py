@@ -216,3 +216,167 @@ def test_ladder_rejects_polarisation():
     config = _config(ladder=1, num_stokes=3)
     with pytest.raises(RuntimeError, match="Failed to create Engine"):
         sk.Engine(config, geometry, viewing)
+
+
+# OrbitalPlaneEngine: every time group is a Geometry2D engine of its own.
+ORBIT_TRACK = np.arange(-0.8, 0.8 + 1e-9, np.radians(0.5))
+ORBIT_START = np.datetime64("2026-01-01T00:00:00", "ns")
+OBSERVER_ALTITUDE = 700e3
+
+
+def _orbital_engine(sun, slices, backward=False, **config):
+    """Limb views from 700 km of tangent points at track angles ``slices``
+    (one 60 s time group each), along the track (towards increasing angle,
+    or back).  The track is the x-z plane."""
+    directions = np.column_stack(
+        (np.sin(ORBIT_TRACK), np.zeros_like(ORBIT_TRACK), np.cos(ORBIT_TRACK))
+    )
+    geometry = sk.OrbitalPlaneGeometry(scenes.RG, scenes.ALT, scenes.RG * directions)
+    times, observers, tangent_points, vertical_slice = [], [], [], []
+    for index, angle in enumerate(slices):
+        up = np.array([np.sin(angle), 0.0, np.cos(angle)])
+        forward = np.array([np.cos(angle), 0.0, -np.sin(angle)])
+        if backward:
+            forward = -forward
+        for tangent in TANGENTS:
+            distance = np.sqrt(
+                (scenes.RG + OBSERVER_ALTITUDE) ** 2 - (scenes.RG + tangent) ** 2
+            )
+            tangent_points.append((scenes.RG + tangent) * up)
+            observers.append(tangent_points[-1] - distance * forward)
+            times.append(ORBIT_START + np.timedelta64(60 * index, "s"))
+            vertical_slice.append(index)
+    viewing = sk.OrbitalPlaneViewingGeometry.from_tangent_locations(
+        np.array(times),
+        np.array(observers),
+        np.array(tangent_points),
+        vertical_slice=np.array(vertical_slice),
+    )
+    config = _config(**config)
+    engine = sk.OrbitalPlaneEngine(
+        config,
+        geometry,
+        viewing,
+        time_group_duration_s=30,
+        sun_vectors_ecef=np.tile(sun, (len(slices), 1)),
+    )
+    return engine, geometry, config
+
+
+def _orbital_atmosphere(geometry, config, front=0.0, derivatives=False):
+    k, ssa, beta = _optics(ORBIT_TRACK, front=front)
+    atmosphere = sk.Atmosphere(
+        geometry,
+        config,
+        wavelengths_nm=np.array([450.0]),
+        calculate_derivatives=derivatives,
+    )
+    # rows of the atmosphere: altitude fastest within each track position
+    atmosphere.storage.total_extinction[:, 0] = k.ravel()
+    atmosphere.storage.ssa[:, 0] = ssa.ravel()
+    atmosphere.leg_coeff.a1[:, :, 0] = 0.0
+    atmosphere.leg_coeff.a1[:NMOM, :, 0] = beta.reshape(-1, NMOM).T
+    atmosphere.storage.solar_irradiance[:] = 1.0
+    atmosphere.surface.albedo[:] = 0.3
+    return atmosphere
+
+
+def _orbital_radiance(sun, slices, backward=False, **config):
+    engine, geometry, config = _orbital_engine(sun, slices, backward, **config)
+    atmosphere = _orbital_atmosphere(geometry, config)
+    return engine.calculate_radiance(atmosphere)["radiance"].to_numpy()[0, :, 0]
+
+
+def _unit(vector):
+    vector = np.asarray(vector, dtype=float)
+    return vector / np.linalg.norm(vector)
+
+
+@pytest.mark.parametrize("ladder", [0, 2])
+@pytest.mark.parametrize(
+    "sun",
+    [
+        # in the plane: SZA 29 and 6 degrees at the two tangent points, the
+        # subsolar point on the second group's lines of sight
+        _unit([np.sin(0.3), 0.0, np.cos(0.3)]),
+        _unit([0.7 * np.sin(0.3), 0.6, 0.7 * np.cos(0.3)]),
+    ],
+)
+def test_orbital_engine_matches_geometry1d_in_a_uniform_atmosphere(sun, ladder):
+    # A horizontally uniform atmosphere seen from two time groups equals the
+    # 1D source at each tangent point's solar zenith and relative azimuth
+    # angles.  The remaining difference (< 0.07 %) is the 2D ray tracing, as
+    # in test_uniform_atmosphere_matches_geometry1d.  Near the subsolar point
+    # this also checks the 1D ladder there (it once gave 0.9 % here).
+    slices = (-0.2, 0.2)
+    orbital = _orbital_radiance(sun, slices, ladder=ladder)
+    for index, angle in enumerate(slices):
+        up = np.array([np.sin(angle), 0.0, np.cos(angle)])
+        forward = np.array([np.cos(angle), 0.0, -np.sin(angle)])
+        cos_sza = sun @ up
+        horizontal = _unit(sun - cos_sza * up)
+        relative_azimuth = np.arccos(np.clip(horizontal @ forward, -1.0, 1.0))
+        rays = [
+            sk.TangentAltitudeSolar(t, relative_azimuth, OBSERVER_ALTITUDE, cos_sza)
+            for t in TANGENTS
+        ]
+        one_d = _radiance_1d(cos_sza, 0.0, rays, ladder=ladder)
+        np.testing.assert_allclose(orbital[4 * index : 4 * index + 4], one_d, rtol=1e-3)
+
+
+def test_ladder_is_small_with_the_sun_near_overhead():
+    # Sub-columns past the subsolar point are mirrored into their column's
+    # frame; the field is nearly azimuthally symmetric there, so horizontal
+    # transport changes the limb very little.
+    cos_sza = np.cos(np.radians(5.7))
+    rays = _limb(cos_sza, 0.0, 0.0)
+    plain = _radiance_1d(cos_sza, 0.0, rays)
+    corrected = _radiance_1d(cos_sza, 0.0, rays, ladder=2)
+    np.testing.assert_allclose(corrected, plain, rtol=5e-4)
+
+
+def test_orbital_engine_spatial_albedo_matches_lambertian():
+    sun = _unit([np.sin(0.9), 0.0, np.cos(0.9)])
+    engine, geometry, config = _orbital_engine(sun, (0.0,))
+    k, ssa, beta = _optics(ORBIT_TRACK)
+    moments = np.zeros((config.num_streams, *k.shape, 1))
+    moments[:NMOM, ..., 0] = np.moveaxis(beta, -1, 0)
+    atmosphere = sk.Atmosphere(
+        geometry,
+        config,
+        wavelengths_nm=np.array([450.0]),
+        calculate_derivatives=False,
+    )
+    atmosphere["optics"] = sk.constituent.Manual(
+        k[..., np.newaxis], ssa[..., np.newaxis], moments
+    )
+
+    def radiance(surface):
+        atmosphere["surface"] = surface
+        return engine.calculate_radiance(atmosphere)["radiance"].to_numpy()
+
+    plain = radiance(sk.constituent.LambertianSurface(0.3))
+    assert np.all(plain > 0)
+    uniform = radiance(
+        sk.constituent.LambertianSurface2D(np.full(len(ORBIT_TRACK), 0.3))
+    )
+    np.testing.assert_allclose(uniform, plain, rtol=1e-10)
+    # a darker surface behind the tangent point, a brighter one ahead
+    step = radiance(
+        sk.constituent.LambertianSurface2D(np.where(ORBIT_TRACK < 0.0, 0.1, 0.5))
+    )
+    dark = radiance(sk.constituent.LambertianSurface(0.1))
+    bright = radiance(sk.constituent.LambertianSurface(0.5))
+    assert np.all((dark < step) & (step < bright))
+
+
+def test_orbital_engine_rejects_curved_column_derivatives():
+    sun = _unit([np.sin(0.9), 0.0, np.cos(0.9)])
+    engine, geometry, config = _orbital_engine(sun, (0.0,))
+    atmosphere = _orbital_atmosphere(geometry, config, derivatives=True)
+    with pytest.raises(NotImplementedError, match="radiance only"):
+        engine.calculate_radiance(atmosphere)
+    with pytest.raises(NotImplementedError, match="radiance only"):
+        engine.linearize(atmosphere)
+    radiance = engine.calculate_radiance(atmosphere, derivatives=False)
+    assert np.all(np.isfinite(radiance["radiance"].to_numpy()))

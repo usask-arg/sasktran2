@@ -505,6 +505,9 @@ class Config:
         For the successive-orders source with Geometry1D, this is the number of solar-zenith-angle discretizations.
         With Geometry2D, it is the number of evenly spaced horizontal source columns spanning the atmosphere grid unless
         ``successive_orders_horizontal_angle_grid_radians`` is supplied.
+        For the curved-column source it is the number of columns, evenly spaced in cos(SZA) (Geometry1D) or in
+        horizontal angle (Geometry2D and each group of ``OrbitalPlaneEngine``) over what the lines of sight cross;
+        the 2D ladder correction uses at least 3.
         Defaults to 1, indicating that the multiple scatter source is estimated only at the reference point.
         """
         return self._config.num_sza
@@ -517,6 +520,9 @@ class Config:
         For the successive-orders source with Geometry1D, this is the number of solar-zenith-angle discretizations.
         With Geometry2D, it is the number of evenly spaced horizontal source columns spanning the atmosphere grid unless
         ``successive_orders_horizontal_angle_grid_radians`` is supplied.
+        For the curved-column source it is the number of columns, evenly spaced in cos(SZA) (Geometry1D) or in
+        horizontal angle (Geometry2D and each group of ``OrbitalPlaneEngine``) over what the lines of sight cross;
+        the 2D ladder correction uses at least 3.
         Defaults to 1, indicating that the multiple scatter source is estimated only at the reference point.
         """
         self._config.num_sza = value

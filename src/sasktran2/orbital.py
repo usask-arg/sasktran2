@@ -994,6 +994,7 @@ class OrbitalPlaneEngine(Engine):
             not in (
                 sk.MultipleScatterSource.NoSource,
                 sk.MultipleScatterSource.SuccessiveOrders,
+                sk.MultipleScatterSource.CurvedColumn,
             )
             or config.emission_source
             not in (
@@ -1004,8 +1005,8 @@ class OrbitalPlaneEngine(Engine):
         ):
             msg = (
                 "OrbitalPlaneEngine supports exact single scattering, "
-                "successive-orders multiple scattering, occultation, standard "
-                "emission, and volume emission rate sources"
+                "successive-orders and curved-column multiple scattering, "
+                "occultation, standard emission, and volume emission rate sources"
             )
             raise NotImplementedError(msg)
         if (
@@ -1167,6 +1168,18 @@ class OrbitalPlaneEngine(Engine):
             )
             raise ValueError(msg)
 
+    def _reject_curved_column_derivatives(self) -> None:
+        if (
+            self._config.multiple_scatter_source
+            == sk.MultipleScatterSource.CurvedColumn
+        ):
+            msg = (
+                "OrbitalPlaneEngine with the curved-column source computes "
+                "radiance only; call calculate_radiance(..., derivatives=False) "
+                "or construct the atmosphere with calculate_derivatives=False"
+            )
+            raise NotImplementedError(msg)
+
     def _validate_orbital_atmosphere(self, atmosphere: sk.Atmosphere) -> None:
         if not isinstance(atmosphere, sk.Atmosphere):
             msg = "atmosphere must be a sasktran2.Atmosphere object"
@@ -1289,6 +1302,8 @@ class OrbitalPlaneEngine(Engine):
         include_derivatives: bool = True,
     ):
         self._validate_orbital_atmosphere(atmosphere)
+        if include_derivatives and atmosphere.calculate_derivatives:
+            self._reject_curved_column_derivatives()
         if internal_atmosphere is None:
             internal_atmosphere = atmosphere.internal_object()
             if include_derivatives:
@@ -1318,6 +1333,7 @@ class OrbitalPlaneEngine(Engine):
         validates but does not retain the preparation hint.
         """
         self._validate_orbital_atmosphere(atmosphere)
+        self._reject_curved_column_derivatives()
         internal_atmosphere = atmosphere.internal_object()
         self._prepare_refraction(atmosphere)
         self._prepare_surface(atmosphere)
