@@ -29,11 +29,11 @@ namespace sasktran2::curved_column {
         constexpr double kNoSource = 1e-12;
 
         /** Restarted GMRES for every column of b at once (the operator is
-         *  applied to all columns together), each column with its own
-         *  Krylov space.  x holds the initial guess (zero costs no
+         *  applied to the unconverged columns together), each column with its
+         *  own Krylov space.  x holds the initial guess (zero costs no
          *  application) and receives the solution; stops when every column's
-         * residual is at most tolerance times its right-hand side.  Returns the
-         * number of operator applications. */
+         *  residual, as GMRES tracks it, is at most tolerance times its
+         *  right-hand side.  Returns the number of operator applications. */
         template <class Apply>
         int block_gmres(const Apply& apply, const Eigen::MatrixXd& b,
                         Eigen::MatrixXd& x, double tolerance, int restart,
@@ -52,6 +52,33 @@ namespace sasktran2::curved_column {
             std::vector<char> active(cols);
             int applications = 0;
             bool start = x.isZero(0.0);
+            // apply() to the active columns of v only (w's other columns are
+            // left as they are): converged columns and zero right-hand sides
+            // cost nothing
+            std::vector<int> live;
+            Eigen::MatrixXd v_live;
+            Eigen::MatrixXd w_live;
+            auto apply_active = [&](const Eigen::MatrixXd& v,
+                                    Eigen::MatrixXd& out) {
+                live.clear();
+                for (int k = 0; k < cols; ++k) {
+                    if (active[k]) {
+                        live.push_back(k);
+                    }
+                }
+                if (static_cast<int>(live.size()) == cols) {
+                    apply(v, out);
+                    return;
+                }
+                v_live.resize(rows, live.size());
+                for (size_t i = 0; i < live.size(); ++i) {
+                    v_live.col(i) = v.col(live[i]);
+                }
+                apply(v_live, w_live);
+                for (size_t i = 0; i < live.size(); ++i) {
+                    out.col(live[i]) = w_live.col(i);
+                }
+            };
             while (true) {
                 Eigen::MatrixXd r;
                 if (start) {
@@ -77,10 +104,11 @@ namespace sasktran2::curved_column {
                     return applications;
                 }
                 std::vector<int> used(cols, 0);
+                bool remaining = false;
                 for (int i = 0; i < restart; ++i) {
-                    apply(basis[i], w);
+                    apply_active(basis[i], w);
                     ++applications;
-                    bool remaining = false;
+                    remaining = false;
                     for (int k = 0; k < cols; ++k) {
                         if (!active[k]) {
                             basis[i + 1].col(k).setZero();
@@ -140,6 +168,10 @@ namespace sasktran2::curved_column {
                         x.col(k) += y(j) * basis[j].col(k);
                     }
                 }
+                if (!remaining) {
+                    // converged within this cycle: no residual to recompute
+                    return applications;
+                }
             }
         }
     } // namespace
@@ -164,6 +196,29 @@ namespace sasktran2::curved_column {
                 m_iso_hi[s] += m_sub_hi[q];
             }
         }
+        // their derivatives along the level extinctions (derivative_weights)
+        for (auto& values : m_iso_derivative) {
+            values.assign(m_derivatives ? num_segments : 0, 0.0);
+        }
+        m_seg_g0.assign(m_derivatives ? num_segments : 0, 0.0);
+        m_seg_g1.assign(m_derivatives ? num_segments : 0, 0.0);
+        std::vector<double> alpha;
+        std::vector<double> beta;
+        if (m_derivatives) {
+            for (int s = 0; s < num_segments; ++s) {
+                derivative_weights(s, alpha, beta);
+                const int q0 = m_seg_ptr[s];
+                for (int q = q0; q < m_seg_ptr[s + 1]; ++q) {
+                    const double f = m_sub_frac[q];
+                    m_iso_derivative[0][s] += alpha[q - q0] * (1.0 - f);
+                    m_iso_derivative[1][s] += alpha[q - q0] * f;
+                    m_iso_derivative[2][s] += beta[q - q0] * (1.0 - f);
+                    m_iso_derivative[3][s] += beta[q - q0] * f;
+                    m_seg_g0[s] += (1.0 - f) * m_seg_dt[s];
+                    m_seg_g1[s] += f * m_seg_dt[s];
+                }
+            }
+        }
         m_ground_response.setZero(m_rays.num_nodes());
         {
             double ground = 0.0;
@@ -179,6 +234,9 @@ namespace sasktran2::curved_column {
                 m_ground_response(m_node_slot[b]) = ground;
                 previous = b;
             }
+        }
+        for (auto& tables : m_derivative_tables) {
+            tables.clear();
         }
         if (!per_mode) {
             m_tables.clear();
@@ -215,7 +273,9 @@ namespace sasktran2::curved_column {
                 auto& d = m_source_coefficients[j * num_legendre + l];
                 d = {c0 ? a1 : 0.0, c0 ? b1 : 0.0, c1 ? b1 : 0.0, c1 ? a2 : 0.0,
                      c2 ? a3 : 0.0};
-                if (c0 || (vector && (c1 || c2))) {
+                // derivatives need every order: a zero moment can have a
+                // non-zero derivative
+                if (c0 || (vector && (c1 || c2)) || m_derivatives) {
                     level_orders[j] = l + 1;
                 }
             }
@@ -232,6 +292,13 @@ namespace sasktran2::curved_column {
             m_table_orders[m] = ns;
             m_tables[m].assign(static_cast<size_t>(num_segments) * kinds * ns,
                                0.0);
+            if (m_derivatives) {
+                for (auto& tables : m_derivative_tables) {
+                    tables.resize(num_legendre);
+                    tables[m].assign(
+                        static_cast<size_t>(num_segments) * kinds * ns, 0.0);
+                }
+            }
             m_segment_orders[m].assign(num_segments, 0);
             for (int s = 0; s < num_segments; ++s) {
                 const int j0 = m_rays.seg_layer()[s];
@@ -304,143 +371,204 @@ namespace sasktran2::curved_column {
             d_cur[k].assign(M, 0.0);
             d_prev[k].assign(M, 0.0);
         }
-        // one segment's tables as [kind][i * M + m], contiguous over the
-        // modes, scattered to m_tables once the segment is summed
+        // One segment's tables as [set][kind][i * M + m], contiguous over
+        // the modes, scattered to the tables once the segment is summed.
+        // Set 0 has the weights (lo, hi); with derivatives sets 1 and 2 have
+        // their derivatives along the lower and upper level extinction,
+        // (alpha (1 - f), alpha f) and (beta (1 - f), beta f).
+        const int num_sets = m_derivatives ? 3 : 1;
         const size_t stride = static_cast<size_t>(end) * M;
-        std::vector<double> acc(kinds * stride);
+        const size_t set_stride = kinds * stride;
+        std::vector<double> acc(num_sets * set_stride);
         std::vector<double> minus_power(M + 3);
         std::vector<double> plus_power(M + 3);
-        for (int s = 0; s < num_segments; ++s) {
-            const int top = M > 0 ? m_segment_orders[0][s] : 0;
-            if (top == 0) {
-                continue;
-            }
-            const int modes = std::min(top, M);
-            const size_t used = static_cast<size_t>(top) * M;
-            for (int kind = 0; kind < kinds; ++kind) {
-                std::fill_n(acc.data() + kind * stride, used, 0.0);
-            }
-            double* p_lo = acc.data();
-            double* p_hi = p_lo + stride;
-            // R and T rows exist only for the vector tables
-            double* r_lo = vector ? p_lo + 2 * stride : nullptr;
-            double* r_hi = vector ? p_lo + 3 * stride : nullptr;
-            double* t_lo = vector ? p_lo + 4 * stride : nullptr;
-            double* t_hi = vector ? p_lo + 5 * stride : nullptr;
-            for (int q = m_seg_ptr[s]; q < m_seg_ptr[s + 1]; ++q) {
-                const double mu = m_sub_mu[q];
-                const double lo = m_sub_lo[q];
-                const double hi = m_sub_hi[q];
-                const double sine = std::sqrt(std::max(0.0, 1.0 - mu * mu));
-                double* p0 = pbuffer.data();
-                double* p1 = p0 + M;
-                double* p2 = p1 + M;
-                double power = 1.0;
-                for (int m = 0; m < modes; ++m) {
-                    p0[m] = pstart[m] * power;
-                    power *= sine;
-                    p_lo[m] += lo * p0[m];
-                    p_hi[m] += hi * p0[m];
-                }
-                for (int m = 0; m < std::min(top - 1, M); ++m) {
-                    p1[m] = mu * pfirst[m] * p0[m];
-                    p_lo[M + m] += lo * p1[m];
-                    p_hi[M + m] += hi * p1[m];
-                }
-                for (int i = 2; i < top; ++i) {
-                    const double* a = pa.data() + i * M;
-                    const double* b = pb.data() + i * M;
-                    double* out_lo = p_lo + i * M;
-                    double* out_hi = p_hi + i * M;
-                    const int count = std::min(top - i, M);
-                    for (int m = 0; m < count; ++m) {
-                        const double value = a[m] * mu * p1[m] - b[m] * p0[m];
-                        p2[m] = value;
-                        out_lo[m] += lo * value;
-                        out_hi[m] += hi * value;
-                    }
-                    double* rotate = p0;
-                    p0 = p1;
-                    p1 = p2;
-                    p2 = rotate;
-                }
-                if (!vector) {
+        auto run = [&](auto sets) {
+            constexpr int NSETS = decltype(sets)::value;
+            for (int s = 0; s < num_segments; ++s) {
+                const int top = M > 0 ? m_segment_orders[0][s] : 0;
+                if (top == 0) {
                     continue;
                 }
-                const double sm = std::sqrt(std::max(0.0, 1.0 - mu));
-                const double sp = std::sqrt(std::max(0.0, 1.0 + mu));
-                minus_power[0] = plus_power[0] = 1.0;
-                for (int k = 1; k <= modes + 2; ++k) {
-                    minus_power[k] = minus_power[k - 1] * sm;
-                    plus_power[k] = plus_power[k - 1] * sp;
+                const int modes = std::min(top, M);
+                const size_t used = static_cast<size_t>(top) * M;
+                for (int set = 0; set < NSETS; ++set) {
+                    for (int kind = 0; kind < kinds; ++kind) {
+                        std::fill_n(acc.data() + set * set_stride +
+                                        kind * stride,
+                                    used, 0.0);
+                    }
                 }
-                auto start = [&](int m) {
-                    const int am = std::abs(m - 2);
-                    d_cur[0][m] =
-                        gstart[0][m] * minus_power[am] * plus_power[m + 2];
-                    d_cur[1][m] =
-                        gstart[1][m] * minus_power[m + 2] * plus_power[am];
-                    d_prev[0][m] = 0.0;
-                    d_prev[1][m] = 0.0;
-                };
-                auto advance = [&](int i, int begin, int count) {
-                    for (int k = 0; k < 2; ++k) {
-                        const double* a = ga[k].data() + i * M;
-                        const double* b = gb[k].data() + i * M;
-                        const double* c = gc[k].data() + i * M;
-                        double* cur = d_cur[k].data();
-                        double* prev = d_prev[k].data();
-                        for (int m = begin; m < count; ++m) {
-                            const double next =
-                                (a[m] * mu - b[m]) * cur[m] - c[m] * prev[m];
-                            prev[m] = cur[m];
-                            cur[m] = next;
+                if (NSETS > 1) {
+                    derivative_weights(s, alpha, beta);
+                }
+                const int q0 = m_seg_ptr[s];
+                for (int q = q0; q < m_seg_ptr[s + 1]; ++q) {
+                    const double mu = m_sub_mu[q];
+                    double w_lo[NSETS];
+                    double w_hi[NSETS];
+                    w_lo[0] = m_sub_lo[q];
+                    w_hi[0] = m_sub_hi[q];
+                    if constexpr (NSETS > 1) {
+                        const double f = m_sub_frac[q];
+                        w_lo[1] = alpha[q - q0] * (1.0 - f);
+                        w_hi[1] = alpha[q - q0] * f;
+                        w_lo[2] = beta[q - q0] * (1.0 - f);
+                        w_hi[2] = beta[q - q0] * f;
+                    }
+                    // value into rows (kind, kind + 1) of every set
+                    auto deposit = [&](int kind, size_t index, double value) {
+                        double* base = acc.data() + kind * stride + index;
+                        for (int set = 0; set < NSETS; ++set) {
+                            base[set * set_stride] += w_lo[set] * value;
+                            base[set * set_stride + stride] +=
+                                w_hi[set] * value;
+                        }
+                    };
+                    const double sine = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+                    double* p0 = pbuffer.data();
+                    double* p1 = p0 + M;
+                    double* p2 = p1 + M;
+                    double power = 1.0;
+                    for (int m = 0; m < modes; ++m) {
+                        p0[m] = pstart[m] * power;
+                        power *= sine;
+                        deposit(0, m, p0[m]);
+                    }
+                    for (int m = 0; m < std::min(top - 1, M); ++m) {
+                        p1[m] = mu * pfirst[m] * p0[m];
+                        deposit(0, M + m, p1[m]);
+                    }
+                    for (int i = 2; i < top; ++i) {
+                        const double* a = pa.data() + i * M;
+                        const double* b = pb.data() + i * M;
+                        const int count = std::min(top - i, M);
+                        for (int m = 0; m < count; ++m) {
+                            p2[m] = a[m] * mu * p1[m] - b[m] * p0[m];
+                        }
+                        double* out = acc.data() + static_cast<size_t>(i) * M;
+                        for (int set = 0; set < NSETS; ++set) {
+                            double* out_lo = out + set * set_stride;
+                            double* out_hi = out_lo + stride;
+                            const double lo = w_lo[set];
+                            const double hi = w_hi[set];
+                            for (int m = 0; m < count; ++m) {
+                                out_lo[m] += lo * p2[m];
+                                out_hi[m] += hi * p2[m];
+                            }
+                        }
+                        double* rotate = p0;
+                        p0 = p1;
+                        p1 = p2;
+                        p2 = rotate;
+                    }
+                    if (!vector) {
+                        continue;
+                    }
+                    const double sm = std::sqrt(std::max(0.0, 1.0 - mu));
+                    const double sp = std::sqrt(std::max(0.0, 1.0 + mu));
+                    minus_power[0] = plus_power[0] = 1.0;
+                    for (int k = 1; k <= modes + 2; ++k) {
+                        minus_power[k] = minus_power[k - 1] * sm;
+                        plus_power[k] = plus_power[k - 1] * sp;
+                    }
+                    auto start = [&](int m) {
+                        const int am = std::abs(m - 2);
+                        d_cur[0][m] =
+                            gstart[0][m] * minus_power[am] * plus_power[m + 2];
+                        d_cur[1][m] =
+                            gstart[1][m] * minus_power[m + 2] * plus_power[am];
+                        d_prev[0][m] = 0.0;
+                        d_prev[1][m] = 0.0;
+                    };
+                    auto advance = [&](int i, int begin, int count) {
+                        for (int k = 0; k < 2; ++k) {
+                            const double* a = ga[k].data() + i * M;
+                            const double* b = gb[k].data() + i * M;
+                            const double* c = gc[k].data() + i * M;
+                            double* cur = d_cur[k].data();
+                            double* prev = d_prev[k].data();
+                            for (int m = begin; m < count; ++m) {
+                                const double next =
+                                    (a[m] * mu - b[m]) * cur[m] -
+                                    c[m] * prev[m];
+                                prev[m] = cur[m];
+                                cur[m] = next;
+                            }
+                        }
+                    };
+                    const double* plus = d_cur[0].data();
+                    const double* minus = d_cur[1].data();
+                    for (int i = 0; i < top; ++i) {
+                        const int count = std::min(top - i, M);
+                        // m >= 2 start at i = 0, m = 1 at i = 1, m = 0 at i = 2
+                        if (i == 0) {
+                            for (int m = 2; m < count; ++m) {
+                                start(m);
+                            }
+                        } else {
+                            advance(i, 2, count);
+                        }
+                        if (count > 1 && i >= 1) {
+                            i == 1 ? start(1) : advance(i, 1, 2);
+                        }
+                        if (count > 0 && i >= 2) {
+                            i == 2 ? start(0) : advance(i, 0, 1);
+                        }
+                        const int first = i >= 2 ? 0 : (i == 1 ? 1 : 2);
+                        const size_t row = static_cast<size_t>(i) * M;
+                        for (int m = first; m < count; ++m) {
+                            deposit(2, row + m, -0.5 * (plus[m] + minus[m]));
+                            deposit(4, row + m, -0.5 * (plus[m] - minus[m]));
                         }
                     }
-                };
-                const double* plus = d_cur[0].data();
-                const double* minus = d_cur[1].data();
-                for (int i = 0; i < top; ++i) {
-                    const int count = std::min(top - i, M);
-                    // m >= 2 start at i = 0, m = 1 at i = 1, m = 0 at i = 2
-                    if (i == 0) {
-                        for (int m = 2; m < count; ++m) {
-                            start(m);
+                }
+                for (int set = 0; set < NSETS; ++set) {
+                    std::vector<std::vector<double>>& tables =
+                        set == 0 ? m_tables : m_derivative_tables[set - 1];
+                    for (int m = 0; m < modes; ++m) {
+                        const int ns = m_table_orders[m];
+                        double* table = tables[m].data() +
+                                        static_cast<size_t>(s) * kinds * ns;
+                        const int orders = top - m;
+                        for (int kind = 0; kind < kinds; ++kind) {
+                            const double* from = acc.data() + set * set_stride +
+                                                 kind * stride + m;
+                            double* to = table + kind * ns;
+                            for (int i = 0; i < orders; ++i) {
+                                to[i] = from[static_cast<size_t>(i) * M];
+                            }
                         }
-                    } else {
-                        advance(i, 2, count);
-                    }
-                    if (count > 1 && i >= 1) {
-                        i == 1 ? start(1) : advance(i, 1, 2);
-                    }
-                    if (count > 0 && i >= 2) {
-                        i == 2 ? start(0) : advance(i, 0, 1);
-                    }
-                    const int first = i >= 2 ? 0 : (i == 1 ? 1 : 2);
-                    const size_t row = static_cast<size_t>(i) * M;
-                    for (int m = first; m < count; ++m) {
-                        const double r = -0.5 * (plus[m] + minus[m]);
-                        const double t = -0.5 * (plus[m] - minus[m]);
-                        r_lo[row + m] += lo * r;
-                        r_hi[row + m] += hi * r;
-                        t_lo[row + m] += lo * t;
-                        t_hi[row + m] += hi * t;
                     }
                 }
             }
-            for (int m = 0; m < modes; ++m) {
-                const int ns = m_table_orders[m];
-                double* table =
-                    m_tables[m].data() + static_cast<size_t>(s) * kinds * ns;
-                const int orders = top - m;
-                for (int kind = 0; kind < kinds; ++kind) {
-                    const double* from = acc.data() + kind * stride + m;
-                    double* to = table + kind * ns;
-                    for (int i = 0; i < orders; ++i) {
-                        to[i] = from[static_cast<size_t>(i) * M];
-                    }
-                }
-            }
+        };
+        if (m_derivatives) {
+            run(std::integral_constant<int, 3>{});
+        } else {
+            run(std::integral_constant<int, 1>{});
+        }
+    }
+
+    void ColumnOperator::derivative_weights(int s, std::vector<double>& alpha,
+                                            std::vector<double>& beta) const {
+        // c_q = exp(-tau after q) (1 - exp(-dtau_q)) and dtau_q = ((1 - f_q)
+        // k0 + f_q k1) dt give
+        // d c_q = dc_q d dtau_q - c_q sum_{q' > q} d dtau_q'
+        //       = alpha_q d k0 + beta_q d k1.
+        const int q0 = m_seg_ptr[s];
+        const int q1 = m_seg_ptr[s + 1];
+        const double dt = m_seg_dt[s];
+        alpha.resize(q1 - q0);
+        beta.resize(q1 - q0);
+        double after0 = 0.0; // sum over later sub-steps of (1 - f)
+        double after1 = 0.0; // and of f
+        for (int q = q1 - 1; q >= q0; --q) {
+            const double f = m_sub_frac[q];
+            alpha[q - q0] =
+                dt * (m_sub_dc[q] * (1.0 - f) - m_sub_c[q] * after0);
+            beta[q - q0] = dt * (m_sub_dc[q] * f - m_sub_c[q] * after1);
+            after0 += 1.0 - f;
+            after1 += f;
         }
     }
 
@@ -1189,11 +1317,365 @@ namespace sasktran2::curved_column {
                 w = v - w;
             },
             b, x, m_tolerance, kRestart, kMaxApplications);
-        m_applications += applications + 1;
+        m_applications += applications;
         Eigen::MatrixXd lambda = rhs;
         for (size_t i = 0; i < index.size(); ++i) {
             lambda.row(index[i]) = x.row(i);
         }
         return lambda;
+    }
+    bool ColumnOperator::has_derivative_tables(const SweepTerms& terms) const {
+        if (!m_derivatives || m_seg_g0.empty()) {
+            return false;
+        }
+        if (terms.isotropic) {
+            return true;
+        }
+        return terms.m < static_cast<int>(m_derivative_tables[0].size()) &&
+               terms.num_orders == m_table_orders[terms.m] &&
+               terms.components == num_components(terms.m);
+    }
+
+    namespace {
+        /** What the table sweeps share: the sources of one segment and the
+         *  tables (or isotropic weights) that integrate them. */
+        struct SegmentSources {
+            bool isotropic;
+            int components;
+            int cols;
+            int ns;        /**< orders per level of the sources */
+            int per_level; /**< rows per level of the sources */
+            int kinds;
+            const std::vector<int>* segment_orders;
+
+            /** out += the segment's integral of src (rows per level,
+             *  row-major) with table t, or the weights (lo, hi) if
+             *  isotropic. */
+            template <int FS, int FC>
+            void add(int s, int j0, const double* t, double lo, double hi,
+                     const double* src, double* out) const {
+                const double* s0 =
+                    src + static_cast<size_t>(j0) * per_level * cols;
+                const double* s1 = s0 + static_cast<size_t>(per_level) * cols;
+                if (isotropic) {
+                    for (int k = 0; k < cols; ++k) {
+                        out[k] += lo * s0[k] + hi * s1[k];
+                    }
+                    return;
+                }
+                const int orders = (*segment_orders)[s];
+                if (orders > 0) {
+                    add_segment<FS, FC>(components, cols, ns, orders,
+                                        t + static_cast<size_t>(s) * kinds * ns,
+                                        s0, s1, out);
+                }
+            }
+
+            /** Transpose of add(): src_bar += from path_bar. */
+            template <int FS, int FC>
+            void add_transpose(int s, int j0, const double* t, double lo,
+                               double hi, const double* path_bar,
+                               double* src_bar) const {
+                double* s0 =
+                    src_bar + static_cast<size_t>(j0) * per_level * cols;
+                double* s1 = s0 + static_cast<size_t>(per_level) * cols;
+                if (isotropic) {
+                    for (int k = 0; k < cols; ++k) {
+                        s0[k] += lo * path_bar[k];
+                        s1[k] += hi * path_bar[k];
+                    }
+                    return;
+                }
+                const int orders = (*segment_orders)[s];
+                if (orders > 0) {
+                    add_segment_transpose<FS, FC>(components, cols, ns, orders,
+                                                  t + static_cast<size_t>(s) *
+                                                          kinds * ns,
+                                                  path_bar, s0, s1);
+                }
+            }
+        };
+    } // namespace
+
+    // As sweep(), with the per-sub-step sums replaced by the tables:
+    //   path   <- trans path + W sigma,
+    //   d path <- trans d path + d trans path + W d sigma
+    //             + d k_lo W_alpha sigma + d k_hi W_beta sigma,
+    // d trans = -trans (g0 d k_lo + g1 d k_hi), W_alpha and W_beta the
+    // derivative tables (W_alpha sigma = sum_q alpha_q ((1 - f_q) e_lo,q + f_q
+    // e_hi,q) with e the sources at the sub-step's direction).
+    void ColumnOperator::table_sweep(
+        const SweepTerms& terms, const Eigen::MatrixXd& sigma_in,
+        const Eigen::RowVectorXd& boundary, const Eigen::VectorXd* d_extinction,
+        const Eigen::MatrixXd* d_sigma_in, const Eigen::RowVectorXd* d_boundary,
+        RowMatrix* radiance, RowMatrix* d_radiance) const {
+        const bool isotropic = terms.isotropic;
+        const int m = terms.m;
+        const int components = isotropic ? 1 : terms.components;
+        const int cols = static_cast<int>(sigma_in.cols());
+        const int width = components * cols;
+        const int ns = isotropic ? 1 : terms.num_orders;
+        const int per_level = isotropic ? 1 : ns * components;
+        const bool has_source = per_level > 0;
+        const bool has_boundary = boundary.size() > 0;
+        const bool tangent = d_radiance != nullptr;
+        const int num_nodes = m_rays.num_nodes();
+        const RowMatrix sigma = sigma_in;
+        RowMatrix d_sigma;
+        if (d_sigma_in != nullptr) {
+            d_sigma = *d_sigma_in;
+        }
+        if (radiance != nullptr) {
+            radiance->setZero(num_nodes, width);
+        }
+        if (tangent) {
+            d_radiance->setZero(num_nodes, width);
+        }
+        const SegmentSources sources{
+            isotropic,
+            components,
+            cols,
+            ns,
+            per_level,
+            m_num_stokes == 3 ? 6 : 2,
+            isotropic || !has_source ? nullptr : &m_segment_orders[m]};
+        const bool sourced = has_source && (isotropic || ns > 0);
+        const double* table =
+            sourced && !isotropic ? m_tables[m].data() : nullptr;
+        const double* table_a =
+            sourced && !isotropic ? m_derivative_tables[0][m].data() : nullptr;
+        const double* table_b =
+            sourced && !isotropic ? m_derivative_tables[1][m].data() : nullptr;
+        std::vector<double> path(width);
+        std::vector<double> d_path(width);
+        std::vector<double> along_lo(width);
+        std::vector<double> along_hi(width);
+
+        with_fixed_shape(components, cols, [&](auto fs, auto fc) {
+            constexpr int FS = decltype(fs)::value;
+            constexpr int FC = decltype(fc)::value;
+            auto store = [&](int node) {
+                const int slot = m_node_slot[node];
+                if (radiance != nullptr) {
+                    std::copy(path.begin(), path.end(),
+                              radiance->row(slot).data());
+                }
+                if (tangent) {
+                    std::copy(d_path.begin(), d_path.end(),
+                              d_radiance->row(slot).data());
+                }
+            };
+            const int num_rays = static_cast<int>(m_ray_start.size()) - 1;
+            for (int ray = 0; ray < num_rays; ++ray) {
+                const int first = m_ray_start[ray];
+                const int last = m_ray_start[ray + 1];
+                const int start_node = m_rays.seg_from()[first];
+                std::fill(path.begin(), path.end(), 0.0);
+                std::fill(d_path.begin(), d_path.end(), 0.0);
+                if (has_boundary && m_is_ground_out[start_node]) {
+                    for (int k = 0; k < cols; ++k) {
+                        path[k] = boundary(k);
+                        if (d_boundary != nullptr) {
+                            d_path[k] = (*d_boundary)(k);
+                        }
+                    }
+                }
+                store(start_node);
+                for (int s = first; s < last; ++s) {
+                    const int j0 = m_rays.seg_layer()[s];
+                    const double trans = m_seg_trans[s];
+                    double dk0 = 0.0;
+                    double dk1 = 0.0;
+                    if (tangent) {
+                        if (d_extinction != nullptr) {
+                            dk0 = (*d_extinction)(j0);
+                            dk1 = (*d_extinction)(j0 + 1);
+                        }
+                        const double d_trans =
+                            -trans * (dk0 * m_seg_g0[s] + dk1 * m_seg_g1[s]);
+                        for (int i = 0; i < width; ++i) {
+                            d_path[i] = trans * d_path[i] + d_trans * path[i];
+                        }
+                    }
+                    for (int i = 0; i < width; ++i) {
+                        path[i] *= trans;
+                    }
+                    if (sourced) {
+                        sources.add<FS, FC>(s, j0, table, m_iso_lo[s],
+                                            m_iso_hi[s], sigma.data(),
+                                            path.data());
+                        if (tangent && (dk0 != 0.0 || dk1 != 0.0)) {
+                            std::fill(along_lo.begin(), along_lo.end(), 0.0);
+                            std::fill(along_hi.begin(), along_hi.end(), 0.0);
+                            sources.add<FS, FC>(s, j0, table_a,
+                                                m_iso_derivative[0][s],
+                                                m_iso_derivative[1][s],
+                                                sigma.data(), along_lo.data());
+                            sources.add<FS, FC>(s, j0, table_b,
+                                                m_iso_derivative[2][s],
+                                                m_iso_derivative[3][s],
+                                                sigma.data(), along_hi.data());
+                            for (int i = 0; i < width; ++i) {
+                                d_path[i] +=
+                                    dk0 * along_lo[i] + dk1 * along_hi[i];
+                            }
+                        }
+                        if (tangent && d_sigma_in != nullptr) {
+                            sources.add<FS, FC>(s, j0, table, m_iso_lo[s],
+                                                m_iso_hi[s], d_sigma.data(),
+                                                d_path.data());
+                        }
+                    }
+                    store(m_rays.seg_to()[s]);
+                }
+            }
+        });
+    }
+
+    // Transpose of the tangent of table_sweep(), as sweep_adjoint():
+    //   trans_bar = path_bar . path_before,
+    //   k_lo_bar += path_bar . W_alpha sigma - trans trans_bar g0 (k_hi with
+    //   W_beta and g1), sigma_bar += W^T path_bar.
+    void ColumnOperator::table_sweep_adjoint(
+        const SweepTerms& terms, const Eigen::MatrixXd& sigma_in,
+        const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
+        Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
+        Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const {
+        const bool isotropic = terms.isotropic;
+        const int m = terms.m;
+        const int components = isotropic ? 1 : terms.components;
+        const int cols = static_cast<int>(sigma_in.cols());
+        const int width = components * cols;
+        const int ns = isotropic ? 1 : terms.num_orders;
+        const int per_level = isotropic ? 1 : ns * components;
+        const bool has_source = per_level > 0;
+        const bool has_boundary = boundary.size() > 0;
+        const RowMatrix sigma = sigma_in;
+        RowMatrix sigma_bar_rows;
+        if (sigma_bar != nullptr) {
+            sigma_bar_rows.setZero(sigma_in.rows(), cols);
+        }
+        if (radiance != nullptr) {
+            radiance->setZero(m_rays.num_nodes(), width);
+        }
+        const SegmentSources sources{
+            isotropic,
+            components,
+            cols,
+            ns,
+            per_level,
+            m_num_stokes == 3 ? 6 : 2,
+            isotropic || !has_source ? nullptr : &m_segment_orders[m]};
+        const bool sourced = has_source && (isotropic || ns > 0);
+        const double* table =
+            sourced && !isotropic ? m_tables[m].data() : nullptr;
+        const double* table_a =
+            sourced && !isotropic ? m_derivative_tables[0][m].data() : nullptr;
+        const double* table_b =
+            sourced && !isotropic ? m_derivative_tables[1][m].data() : nullptr;
+        std::vector<double> values; // path at the nodes of the current ray
+        std::vector<double> path_bar(width);
+        std::vector<double> along(width);
+        auto dot = [width](const double* a, const double* b) {
+            double total = 0.0;
+            for (int i = 0; i < width; ++i) {
+                total += a[i] * b[i];
+            }
+            return total;
+        };
+
+        with_fixed_shape(components, cols, [&](auto fs, auto fc) {
+            constexpr int FS = decltype(fs)::value;
+            constexpr int FC = decltype(fc)::value;
+            const int num_rays = static_cast<int>(m_ray_start.size()) - 1;
+            for (int ray = 0; ray < num_rays; ++ray) {
+                const int first = m_ray_start[ray];
+                const int last = m_ray_start[ray + 1];
+                const int start_node = m_rays.seg_from()[first];
+                // forward
+                values.assign(static_cast<size_t>(last - first + 1) * width,
+                              0.0);
+                if (has_boundary && m_is_ground_out[start_node]) {
+                    for (int k = 0; k < cols; ++k) {
+                        values[k] = boundary(k);
+                    }
+                }
+                for (int s = first; s < last; ++s) {
+                    double* before =
+                        values.data() + static_cast<size_t>(s - first) * width;
+                    double* after = before + width;
+                    const double trans = m_seg_trans[s];
+                    for (int i = 0; i < width; ++i) {
+                        after[i] = trans * before[i];
+                    }
+                    if (sourced) {
+                        sources.add<FS, FC>(s, m_rays.seg_layer()[s], table,
+                                            m_iso_lo[s], m_iso_hi[s],
+                                            sigma.data(), after);
+                    }
+                }
+                if (radiance != nullptr) {
+                    std::copy_n(values.data(), width,
+                                radiance->row(m_node_slot[start_node]).data());
+                    for (int s = first; s < last; ++s) {
+                        std::copy_n(
+                            values.data() +
+                                static_cast<size_t>(s - first + 1) * width,
+                            width,
+                            radiance->row(m_node_slot[m_rays.seg_to()[s]])
+                                .data());
+                    }
+                }
+
+                // reverse
+                const double* end_bar =
+                    radiance_bar.row(m_node_slot[m_rays.seg_to()[last - 1]])
+                        .data();
+                std::copy_n(end_bar, width, path_bar.data());
+                for (int s = last - 1; s >= first; --s) {
+                    const int j0 = m_rays.seg_layer()[s];
+                    const double trans = m_seg_trans[s];
+                    const double trans_bar = dot(
+                        path_bar.data(),
+                        values.data() + static_cast<size_t>(s - first) * width);
+                    double k0_bar = -trans * trans_bar * m_seg_g0[s];
+                    double k1_bar = -trans * trans_bar * m_seg_g1[s];
+                    if (sourced) {
+                        if (sigma_bar != nullptr) {
+                            sources.add_transpose<FS, FC>(
+                                s, j0, table, m_iso_lo[s], m_iso_hi[s],
+                                path_bar.data(), sigma_bar_rows.data());
+                        }
+                        std::fill(along.begin(), along.end(), 0.0);
+                        sources.add<FS, FC>(
+                            s, j0, table_a, m_iso_derivative[0][s],
+                            m_iso_derivative[1][s], sigma.data(), along.data());
+                        k0_bar += dot(path_bar.data(), along.data());
+                        std::fill(along.begin(), along.end(), 0.0);
+                        sources.add<FS, FC>(
+                            s, j0, table_b, m_iso_derivative[2][s],
+                            m_iso_derivative[3][s], sigma.data(), along.data());
+                        k1_bar += dot(path_bar.data(), along.data());
+                    }
+                    extinction_bar(j0) += k0_bar;
+                    extinction_bar(j0 + 1) += k1_bar;
+                    const double* from_bar =
+                        radiance_bar.row(m_node_slot[m_rays.seg_from()[s]])
+                            .data();
+                    for (int i = 0; i < width; ++i) {
+                        path_bar[i] = trans * path_bar[i] + from_bar[i];
+                    }
+                }
+                if (boundary_bar != nullptr && has_boundary &&
+                    m_is_ground_out[start_node]) {
+                    for (int k = 0; k < cols; ++k) {
+                        (*boundary_bar)(k) += path_bar[k];
+                    }
+                }
+            }
+        });
+        if (sigma_bar != nullptr) {
+            *sigma_bar += sigma_bar_rows;
+        }
     }
 } // namespace sasktran2::curved_column

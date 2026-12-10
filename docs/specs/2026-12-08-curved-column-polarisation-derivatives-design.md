@@ -582,6 +582,46 @@ from sharing the new solver.
   5× for vector. Before this work, under similar load, the scalar curved
   column took 124 ms against 288 ms for successive orders.
 
+### 5.11 Derivative speed
+
+- **Derivative tables** (`ColumnOperator::set_derivatives`, which the engine
+  turns on when the atmosphere has derivatives). Each sub-step weight's
+  derivative is linear in the extinction at the two bounding levels,
+  d c_q = α_q dk_lo + β_q dk_hi. So the tangent and adjoint sweeps run on
+  per-segment tables, as the forward kernels do, instead of evaluating the
+  angular functions at every sub-step. Per sweep that is 2-3.5× faster.
+  - Two extra tables per mode hold α and β times the angular functions.
+  - With derivatives, the tables keep every order below the cap, because a
+    pruned zero moment can have a non-zero derivative.
+  - The table path agrees with the per-sub-step sweeps to rounding, about
+    1e-16. The C++ tests check this to 1e-12, and run finite differences and
+    the adjoint identity on both paths.
+- **GMRES.** Only unconverged columns are passed to the operator, so a
+  Jacobian adjoint that touches two of the five SZA columns works on two
+  columns. A solve also returns as soon as every column's tracked residual
+  meets the tolerance, instead of applying the operator once more to
+  recompute it. A forward solve takes 80 applications instead of 96, with
+  the same accuracy against the dense solve.
+- **Cost:** `tools/curved_column/benchmark_derivatives.py`, as §5.9, on a more
+  heavily loaded machine (DO's Jacobian was 3029 ms here against 1887 ms in
+  §5.9). Peak memory is 0.32 GB for the vector Jacobian.
+
+  | Source | Stokes | Streams | Radiance | Jacobian | JVP | VJP |
+  |---|---|---|---|---|---|---|
+  | CC | 1 | 16 | 80 | 572 | 158 | 173 |
+  | CC | 1 | 8 | 49 | 337 | 84 | 94 |
+  | DO (`num_sza` = 1) | 1 | 16 | 46 | 3029 | | |
+  | CC | 3 | 16 | 196 | 3808 | 515 | 566 |
+  | CC | 3 | 8 | 116 | 2139 | 249 | 281 |
+
+  - Against §5.9, the Jacobian is 4× faster for scalar and 5.8× for vector.
+    The JVP and VJP are 3.9-4.9× faster.
+  - The Jacobian still runs one adjoint per line of sight and Stokes
+    component. Batching the lines of sight would gain at most about 1.5×:
+    at five columns the kernels already cost close to their per-column
+    minimum, and an application costs 1.1 ms per column at 5 columns
+    against 0.7 ms at 80.
+
 ## 6. Risks and open points
 
 1. **Sign of U.** Section 4.3; settled by gates P2 and P4, not by derivation.
@@ -598,7 +638,8 @@ from sharing the new solver.
    0.15-0.4 % error on scalar multiple scatter (main §5.4); for Q and U it is
    not measured. Gate P3 is set at 1 % for that reason.
 4. **Jacobian cost** (section 5.6). Measured at 4.5-15× a radiance run with
-   five lines of sight (§5.9). It is still open.
+   five lines of sight (§5.9), and at 7-19× after §5.11 sped up radiance and
+   derivatives. It still grows with the number of lines of sight.
 5. **Unscaled derivatives in `start_of_ray_source`** (section 5.6), confirmed
    by D3 before it is relied on. Settled: D3 is met (§5.9).
 6. **Vector cost and memory** (section 4.5).

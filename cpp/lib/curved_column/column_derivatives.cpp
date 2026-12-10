@@ -197,6 +197,11 @@ namespace sasktran2::curved_column {
         const Eigen::RowVectorXd& boundary, const Eigen::VectorXd* d_extinction,
         const Eigen::MatrixXd* d_sigma, const Eigen::RowVectorXd* d_boundary,
         RowMatrix* radiance, RowMatrix* d_radiance) const {
+        if (has_derivative_tables(terms)) {
+            table_sweep(terms, sigma, boundary, d_extinction, d_sigma,
+                        d_boundary, radiance, d_radiance);
+            return;
+        }
         const int components = terms.isotropic ? 1 : terms.components;
         const int num_columns = static_cast<int>(sigma.cols());
         const int width = components * num_columns;
@@ -330,6 +335,11 @@ namespace sasktran2::curved_column {
         const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
         Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
         Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const {
+        if (has_derivative_tables(terms)) {
+            table_sweep_adjoint(terms, sigma, boundary, radiance_bar, sigma_bar,
+                                boundary_bar, extinction_bar, radiance);
+            return;
+        }
         const int components = terms.isotropic ? 1 : terms.components;
         const int num_columns = static_cast<int>(sigma.cols());
         const int width = components * num_columns;

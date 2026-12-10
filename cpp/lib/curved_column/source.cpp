@@ -531,6 +531,8 @@ namespace sasktran2::curved_column {
                 m_atmosphere->num_deriv() > 0
                     ? derivative_orders(wavelidx, num_used)
                     : 1);
+            // tables for the derivative sweeps
+            storage.op->set_derivatives(m_atmosphere->num_deriv() > 0);
             storage.op->build(optics);
             storage.num_legendre = storage.op->num_legendre();
             if constexpr (NSTOKES == 3) {

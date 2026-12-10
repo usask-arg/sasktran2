@@ -1,6 +1,8 @@
 // Gate D1 (operator): the tangent of ColumnOperator::solve against central
 // finite differences, and the adjoint identity <J t, c> = <t, J^T c>, for
-// both solvers; and the iterative solve against the dense one.
+// both solvers, with and without the derivative tables (set_derivatives());
+// the two sweeps against each other; and the iterative solve against the
+// dense one.
 
 #include "../../curved_column/column_operator.h"
 #include "../../curved_column/ray_set.h"
@@ -192,12 +194,13 @@ namespace {
         return total;
     }
 
-    void check(int num_stokes, int cap, Part part, Solver solver) {
+    void check(int num_stokes, int cap, Part part, Solver solver, bool tables) {
         const RaySet rays(6372000.0, altitudes(), 4);
         const ColumnOptics base = optics(num_stokes);
         const Setup s = setup();
         std::mt19937 rng(17 + static_cast<int>(part) + 10 * num_stokes + cap);
         ColumnOperator op(rays, num_stokes);
+        op.set_derivatives(tables);
         const auto solutions =
             solve(rays, base, s, num_stokes, cap, solver, &op);
         Eigen::MatrixXd d_transmission;
@@ -225,9 +228,9 @@ namespace {
                 const double error =
                     (tangent[k].psi[m] - fd).cwiseAbs().maxCoeff();
                 INFO("stokes " << num_stokes << " cap " << cap << " part "
-                               << static_cast<int>(part) << " column " << k
-                               << " mode " << m << " error " << error
-                               << " scale " << scale << " fd max "
+                               << static_cast<int>(part) << " tables " << tables
+                               << " column " << k << " mode " << m << " error "
+                               << error << " scale " << scale << " fd max "
                                << fd.cwiseAbs().maxCoeff());
                 REQUIRE(error <= 1e-6 * scale);
             }
@@ -268,8 +271,65 @@ TEST_CASE("curved column operator tangent matches finite differences",
             for (Part part : {Part::extinction, Part::ssa, Part::moments,
                               Part::albedo, Part::transmission, Part::all}) {
                 for (Solver solver : {Solver::iterative, Solver::dense}) {
-                    check(num_stokes, cap, part, solver);
+                    for (bool tables : {false, true}) {
+                        check(num_stokes, cap, part, solver, tables);
+                    }
                 }
+            }
+        }
+    }
+}
+
+TEST_CASE("curved column derivative tables match the sub-step sweeps",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, altitudes(), 4);
+    const Setup s = setup();
+    for (int num_stokes : {1, 3}) {
+        for (int cap : {1000, 2}) {
+            const ColumnOptics base = optics(num_stokes);
+            std::mt19937 rng(5 + num_stokes + cap);
+            Eigen::MatrixXd d_transmission;
+            const ColumnOptics d =
+                direction(base, Part::all, rng, d_transmission, s);
+            std::vector<ColumnSolution> tangent[2];
+            ColumnOptics gradient[2];
+            Eigen::MatrixXd transmission_gradient[2];
+            std::vector<ColumnSolution> cotangent;
+            for (int tables = 0; tables < 2; ++tables) {
+                ColumnOperator op(rays, num_stokes);
+                op.set_derivatives(tables == 1);
+                const auto solutions = solve(rays, base, s, num_stokes, cap,
+                                             Solver::iterative, &op);
+                if (tables == 0) {
+                    cotangent = random_like(solutions, rng);
+                }
+                op.solve_tangent(s.cos_sza, s.transmission, solutions, d,
+                                 d_transmission, tangent[tables]);
+                op.solve_adjoint(s.cos_sza, s.transmission, solutions,
+                                 cotangent, gradient[tables],
+                                 transmission_gradient[tables]);
+            }
+            auto close = [](const Eigen::MatrixXd& a,
+                            const Eigen::MatrixXd& b) {
+                const double scale = std::max(b.cwiseAbs().maxCoeff(), 1e-300);
+                return (a - b).cwiseAbs().maxCoeff() <= 1e-12 * scale;
+            };
+            INFO("stokes " << num_stokes << " cap " << cap);
+            for (size_t k = 0; k < tangent[0].size(); ++k) {
+                for (size_t m = 0; m < tangent[0][k].psi.size(); ++m) {
+                    REQUIRE(close(tangent[1][k].psi[m], tangent[0][k].psi[m]));
+                }
+            }
+            REQUIRE(close(gradient[1].extinction, gradient[0].extinction));
+            REQUIRE(close(gradient[1].ssa, gradient[0].ssa));
+            REQUIRE(close(gradient[1].legendre, gradient[0].legendre));
+            REQUIRE(close(transmission_gradient[1], transmission_gradient[0]));
+            REQUIRE(std::abs(gradient[1].albedo - gradient[0].albedo) <=
+                    1e-12 * std::abs(gradient[0].albedo));
+            if (num_stokes == 3) {
+                REQUIRE(close(gradient[1].a2, gradient[0].a2));
+                REQUIRE(close(gradient[1].a3, gradient[0].a3));
+                REQUIRE(close(gradient[1].b1, gradient[0].b1));
             }
         }
     }

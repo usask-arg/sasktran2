@@ -238,6 +238,17 @@ namespace sasktran2::curved_column {
          *  diagnostics. */
         long num_applications() const { return m_applications.load(); }
 
+        /** Prepare build() for solve_tangent() and solve_adjoint(): the
+         *  angular tables then cover every order below the cap in every
+         *  segment (a pruned zero moment can have a non-zero derivative), and
+         *  tables of their derivatives along the level extinctions are added,
+         *  so the derivative sweeps run on the tables like the forward solve
+         *  (about three times the table memory and build time).  Without it
+         *  the derivatives integrate every sub-step instead, which gives the
+         *  same result more slowly.  Applies from the next build(). */
+        void set_derivatives(bool derivatives) { m_derivatives = derivatives; }
+        bool derivatives() const { return m_derivatives; }
+
       private:
         /** Which moments a sweep integrates: orders m .. m + num_orders - 1
          *  of mode m, `components` Stokes components each, or (isotropic) one
@@ -363,6 +374,24 @@ namespace sasktran2::curved_column {
             const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
             Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
             Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const;
+        /** sweep() and sweep_adjoint() on the tables (set_derivatives()). */
+        void table_sweep(const SweepTerms& terms, const Eigen::MatrixXd& sigma,
+                         const Eigen::RowVectorXd& boundary,
+                         const Eigen::VectorXd* d_extinction,
+                         const Eigen::MatrixXd* d_sigma,
+                         const Eigen::RowVectorXd* d_boundary,
+                         RowMatrix* radiance, RowMatrix* d_radiance) const;
+        void table_sweep_adjoint(
+            const SweepTerms& terms, const Eigen::MatrixXd& sigma,
+            const Eigen::RowVectorXd& boundary, const RowMatrix& radiance_bar,
+            Eigen::MatrixXd* sigma_bar, Eigen::RowVectorXd* boundary_bar,
+            Eigen::VectorXd& extinction_bar, RowMatrix* radiance) const;
+        /** Whether table_sweep() can integrate these terms. */
+        bool has_derivative_tables(const SweepTerms& terms) const;
+        /** d c_q = alpha_q d k_lo + beta_q d k_hi for the sub-steps q of
+         *  segment s (k: extinction at the bounding levels). */
+        void derivative_weights(int s, std::vector<double>& alpha,
+                                std::vector<double>& beta) const;
         /** Number of orders of mode m that are sources (below the cap). */
         int num_source_orders(int m) const;
 
@@ -445,6 +474,17 @@ namespace sasktran2::curved_column {
         std::vector<std::vector<int>> m_segment_orders;
         std::vector<double> m_iso_lo; /**< [segment] sum of lower weights */
         std::vector<double> m_iso_hi;
+        /** set_derivatives(): m_derivative_tables[0] and [1] are m_tables
+         *  with the weights replaced by their derivatives along the lower
+         *  and upper level extinction, (alpha (1 - f), alpha f) and (beta (1 -
+         *  f), beta f) (derivative_weights()).  m_iso_derivative likewise
+         *  for m_iso_lo and m_iso_hi: (alpha lo, alpha hi, beta lo, beta hi).
+         *  m_seg_g0 and m_seg_g1: d tau_segment / d k_lo and d k_hi. */
+        bool m_derivatives = false;
+        std::array<std::vector<std::vector<double>>, 2> m_derivative_tables;
+        std::array<std::vector<double>, 4> m_iso_derivative;
+        std::vector<double> m_seg_g0;
+        std::vector<double> m_seg_g1;
         /** [level * L + l] masked ssa * (a1, b1 (column 0), b1 (column 1),
          *  a2, a3): entries of D, zero where build() would prune. */
         std::vector<std::array<double, 5>> m_source_coefficients;

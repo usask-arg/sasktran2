@@ -264,7 +264,7 @@ namespace sasktran2::curved_column {
             build_node_functions(num_legendre);
         }
 
-        build_tables(m_solver == Solver::iterative);
+        build_tables(m_solver == Solver::iterative || m_derivatives);
         m_active.assign(num_legendre, {});
         m_inactive.assign(num_legendre, {});
         m_lu.assign(num_legendre, {});
