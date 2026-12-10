@@ -146,15 +146,19 @@ namespace sasktran2::curved_column {
             std::uint64_t atmosphere_id = 0;
             std::uint64_t atmosphere_revision = 0;
             int atmosphere_num_deriv = -1;
-            /** P, R and T at the line-of-sight cosines (NSTOKES = 3) */
+            /** P, R and T at the line-of-sight cosines (NSTOKES = 3), or
+             *  P alone (NSTOKES = 1) */
             std::unique_ptr<GeneralisedRecurrence> functions;
+            std::unique_ptr<PbarRecurrence> recurrence;
             /** Ladder correction: coefficients of the sine modes, shaped as
              *  coefficients; empty without the ladder.  The line-of-sight
              *  source adds sin(m phi_true) times them, phi_true = -phi. */
             Table sine;
-            /** JVP: tangents of coefficients and ground */
+            /** JVP: tangents of coefficients and ground, zero if
+             *  zero_tangent */
             Table d_coefficients;
             Eigen::MatrixXd d_ground;
+            bool zero_tangent = false;
             /** Geometry2D: what a column's build needs again for its
              *  adjoint: the Legendre rows filled, the operator's minimum
              *  order count and the surface modes */
@@ -380,13 +384,46 @@ namespace sasktran2::curved_column {
             Eigen::Matrix<double, NSTOKES, 1>
             source_value(const ThreadStorage& storage, const Table& table,
                          const LayerSample& sample) const;
+            /** source_value() of table and of d_table (without the ladder's
+             *  sine modes), sharing the angular functions. */
+            void
+            source_values(const ThreadStorage& storage, const Table& table,
+                          const Table& d_table, const LayerSample& sample,
+                          Eigen::Matrix<double, NSTOKES, 1>& value,
+                          Eigen::Matrix<double, NSTOKES, 1>& d_value) const;
             /** Adds weight^T dJ/dtable at the sample to table_bar.  With
              *  only_column >= 0, table_bar has that column alone and the
-             *  sample's other columns are skipped. */
+             *  sample's other columns are skipped.  If value is not null it
+             *  is set to source_value() of the coefficients. */
             void source_value_adjoint(
                 const ThreadStorage& storage, const LayerSample& sample,
                 const Eigen::Matrix<double, NSTOKES, 1>& weight,
-                Table& table_bar, int only_column = -1) const;
+                Table& table_bar, int only_column = -1,
+                Eigen::Matrix<double, NSTOKES, 1>* value = nullptr) const;
+            /** Calls visit(m, lm, components, p, r, t, cos(m phi), sin(m
+             *  phi)) for every mode m of the sample's direction, with the
+             *  angular functions of orders m .. num_legendre - 1 (r and t
+             *  with NSTOKES = 3). */
+            template <typename Visit>
+            void visit_modes(const ThreadStorage& storage,
+                             const LayerSample& sample, Visit&& visit) const;
+            /** Mode m's term of source_value(), and of the sine modes'
+             *  if sine is not null. */
+            static void
+            add_mode_value(const Table& table, const Table* sine,
+                           const LayerSample& sample, int m, int lm,
+                           int components, const double* p, const double* r,
+                           const double* t, double cos_m, double sin_m,
+                           Eigen::Matrix<double, NSTOKES, 1>& value);
+            /** Mode m's term of source_value_adjoint(). */
+            static void
+            add_mode_adjoint(const LayerSample& sample, int m, int lm,
+                             int components, const double* p, const double* r,
+                             const double* t, double cos_m, double sin_m,
+                             const Eigen::Matrix<double, NSTOKES, 1>& weight,
+                             Table& table_bar, int only_column);
+            /** The angular functions of storage.num_legendre orders. */
+            static void prepare_functions(ThreadStorage& storage);
             /** Highest Legendre order (plus one) whose derivative is not
              *  zero at this wavelength anywhere in the atmosphere, at most
              *  num_used. */
@@ -1112,13 +1149,7 @@ namespace sasktran2::curved_column {
             storage.op->set_derivatives(m_atmosphere->num_deriv() > 0);
             storage.op->build(optics);
             storage.num_legendre = storage.op->num_legendre();
-            if constexpr (NSTOKES == 3) {
-                if (!storage.functions ||
-                    storage.functions->max_legendre() < storage.num_legendre) {
-                    storage.functions = std::make_unique<GeneralisedRecurrence>(
-                        storage.num_legendre);
-                }
-            }
+            prepare_functions(storage);
 
             const Eigen::VectorXd solar_od =
                 m_solar_matrix * atmosphere.total_extinction.col(wavelidx);
@@ -1433,13 +1464,7 @@ namespace sasktran2::curved_column {
             pad_table(storage.coefficients, max_legendre, num_levels);
             pad_table(storage.d_coefficients, max_legendre, num_levels);
             storage.num_legendre = max_legendre;
-            if constexpr (NSTOKES == 3) {
-                if (!storage.functions ||
-                    storage.functions->max_legendre() < storage.num_legendre) {
-                    storage.functions = std::make_unique<GeneralisedRecurrence>(
-                        storage.num_legendre);
-                }
-            }
+            prepare_functions(storage);
             storage.adjoint_work.build = -1;
             storage.ground.setZero();
             reflect(storage.surface.los, storage.solutions, storage.ground);
@@ -1980,6 +2005,7 @@ namespace sasktran2::curved_column {
             pad(storage.coefficients);
             pad(storage.sine);
             storage.num_legendre = max_legendre;
+            prepare_functions(storage);
             storage.adjoint_work.build = -1;
             storage.ground.setZero();
             reflect(storage.surface.los, zeroth, storage.ground);
@@ -2353,91 +2379,134 @@ namespace sasktran2::curved_column {
         // U has the wrong sign off the principal plane
         // (test_vector_matches_discrete_ordinates_in_the_plane_parallel_limit).
         template <int NSTOKES>
-        Eigen::Matrix<double, NSTOKES, 1>
-        CurvedColumnSource<NSTOKES>::source_value(
-            const ThreadStorage& storage, const Table& table,
-            const LayerSample& sample) const {
-            const int num_legendre = storage.num_legendre;
-            Eigen::Matrix<double, NSTOKES, 1> value;
-            value.setZero();
-            if constexpr (NSTOKES == 1) {
-                Eigen::VectorXd p(num_legendre);
-                for (int m = 0; m < num_legendre; ++m) {
-                    const int lm = num_legendre - m;
-                    pbar(num_legendre, m, sample.mu, p.head(lm));
-                    double mode = 0.0;
-                    for (int ks = 0; ks < sample.num_sza; ++ks) {
-                        const Eigen::MatrixXd& c =
-                            table[sample.sza_index[ks]][m];
-                        for (int ka = 0; ka < sample.num_alt; ++ka) {
-                            mode += sample.sza_weight[ks] *
-                                    sample.alt_weight[ka] *
-                                    c.row(sample.alt_index[ka]).dot(p.head(lm));
-                        }
-                    }
-                    value(0) += std::cos(m * sample.phi) * mode;
-                    if (storage.sine.empty()) {
-                        continue;
-                    }
-                    double sine = 0.0;
-                    for (int ks = 0; ks < sample.num_sza; ++ks) {
-                        const Eigen::MatrixXd& c =
-                            storage.sine[sample.sza_index[ks]][m];
-                        for (int ka = 0; ka < sample.num_alt; ++ka) {
-                            sine += sample.sza_weight[ks] *
-                                    sample.alt_weight[ka] *
-                                    c.row(sample.alt_index[ka]).dot(p.head(lm));
-                        }
-                    }
-                    // sin(m phi_true), phi_true = -phi
-                    value(0) -= std::sin(m * sample.phi) * sine;
+        void
+        CurvedColumnSource<NSTOKES>::prepare_functions(ThreadStorage& storage) {
+            if constexpr (NSTOKES == 3) {
+                if (!storage.functions ||
+                    storage.functions->max_legendre() < storage.num_legendre) {
+                    storage.functions = std::make_unique<GeneralisedRecurrence>(
+                        storage.num_legendre);
                 }
             } else {
-                std::vector<double> p(num_legendre);
-                std::vector<double> r(num_legendre);
-                std::vector<double> t(num_legendre);
-                for (int m = 0; m < num_legendre; ++m) {
-                    const int lm = num_legendre - m;
-                    const int components = storage.op->num_components(m);
-                    storage.functions->evaluate(num_legendre, m, sample.mu,
-                                                p.data(), r.data(), t.data());
-                    Eigen::Vector3d mode = Eigen::Vector3d::Zero();
-                    for (int ks = 0; ks < sample.num_sza; ++ks) {
-                        const Eigen::MatrixXd& c =
-                            table[sample.sza_index[ks]][m];
-                        for (int ka = 0; ka < sample.num_alt; ++ka) {
-                            const double weight =
-                                sample.sza_weight[ks] * sample.alt_weight[ka];
-                            const auto row = c.row(sample.alt_index[ka]);
-                            for (int li = 0; li < lm; ++li) {
-                                const int col = li * components;
-                                const double ci = row(col);
-                                const double cq = row(col + 1);
-                                const double cu =
-                                    components == 3 ? row(col + 2) : 0.0;
-                                mode(0) += weight * p[li] * ci;
-                                mode(1) += weight * (r[li] * cq - t[li] * cu);
-                                mode(2) += weight * (r[li] * cu - t[li] * cq);
-                            }
-                        }
-                    }
-                    const double cos_m = std::cos(m * sample.phi);
-                    value(0) += cos_m * mode(0);
-                    value(1) += cos_m * mode(1);
-                    value(2) -= std::sin(m * sample.phi) * mode(2);
+                if (!storage.recurrence ||
+                    storage.recurrence->max_legendre() < storage.num_legendre) {
+                    storage.recurrence =
+                        std::make_unique<PbarRecurrence>(storage.num_legendre);
                 }
             }
-            return value;
         }
 
         template <int NSTOKES>
-        void CurvedColumnSource<NSTOKES>::source_value_adjoint(
-            const ThreadStorage& storage, const LayerSample& sample,
-            const Eigen::Matrix<double, NSTOKES, 1>& weight, Table& table_bar,
-            int only_column) const {
+        template <typename Visit>
+        void
+        CurvedColumnSource<NSTOKES>::visit_modes(const ThreadStorage& storage,
+                                                 const LayerSample& sample,
+                                                 Visit&& visit) const {
             const int num_legendre = storage.num_legendre;
+            // p, r and t of one mode, on the stack for the usual orders
+            constexpr int kStack = 64;
+            const int size = std::max(num_legendre, kStack);
+            double stack[3 * kStack];
+            std::vector<double> heap;
+            double* p = stack;
+            if (num_legendre > kStack) {
+                heap.resize(3 * static_cast<size_t>(size));
+                p = heap.data();
+            }
+            double* r = p + size;
+            double* t = r + size;
+            // cos(m phi) and sin(m phi) by rotation
+            const double cos_1 = std::cos(sample.phi);
+            const double sin_1 = std::sin(sample.phi);
+            double cos_m = 1.0;
+            double sin_m = 0.0;
+            const double sine =
+                std::sqrt(std::max(0.0, 1.0 - sample.mu * sample.mu));
+            double power = 1.0; // sine^m
+            for (int m = 0; m < num_legendre; ++m) {
+                const int lm = num_legendre - m;
+                if constexpr (NSTOKES == 1) {
+                    storage.recurrence->evaluate_sectoral(num_legendre, m,
+                                                          sample.mu, power, p);
+                    visit(m, lm, 1, p, r, t, cos_m, sin_m);
+                } else {
+                    storage.functions->evaluate(num_legendre, m, sample.mu, p,
+                                                r, t);
+                    visit(m, lm, storage.op->num_components(m), p, r, t, cos_m,
+                          sin_m);
+                }
+                power *= sine;
+                const double next = cos_m * cos_1 - sin_m * sin_1;
+                sin_m = sin_m * cos_1 + cos_m * sin_1;
+                cos_m = next;
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::add_mode_value(
+            const Table& table, const Table* sine, const LayerSample& sample,
+            int m, int lm, int components, const double* p, const double* r,
+            const double* t, double cos_m, double sin_m,
+            Eigen::Matrix<double, NSTOKES, 1>& value) {
+            if constexpr (NSTOKES == 1) {
+                // sum over the sample's columns and levels of c(level, .) . p
+                auto mode_sum = [&](const Table& source) {
+                    double mode = 0.0;
+                    for (int ks = 0; ks < sample.num_sza; ++ks) {
+                        const Eigen::MatrixXd& c =
+                            source[sample.sza_index[ks]][m];
+                        const Eigen::Index rows = c.rows();
+                        for (int ka = 0; ka < sample.num_alt; ++ka) {
+                            const double* row = c.data() + sample.alt_index[ka];
+                            double dot = 0.0;
+                            for (int li = 0; li < lm; ++li) {
+                                dot += row[li * rows] * p[li];
+                            }
+                            mode += sample.sza_weight[ks] *
+                                    sample.alt_weight[ka] * dot;
+                        }
+                    }
+                    return mode;
+                };
+                value(0) += cos_m * mode_sum(table);
+                if (sine != nullptr) {
+                    // sin(m phi_true), phi_true = -phi
+                    value(0) -= sin_m * mode_sum(*sine);
+                }
+            } else {
+                Eigen::Vector3d mode = Eigen::Vector3d::Zero();
+                for (int ks = 0; ks < sample.num_sza; ++ks) {
+                    const Eigen::MatrixXd& c = table[sample.sza_index[ks]][m];
+                    for (int ka = 0; ka < sample.num_alt; ++ka) {
+                        const double weight =
+                            sample.sza_weight[ks] * sample.alt_weight[ka];
+                        const auto row = c.row(sample.alt_index[ka]);
+                        for (int li = 0; li < lm; ++li) {
+                            const int col = li * components;
+                            const double ci = row(col);
+                            const double cq = row(col + 1);
+                            const double cu =
+                                components == 3 ? row(col + 2) : 0.0;
+                            mode(0) += weight * p[li] * ci;
+                            mode(1) += weight * (r[li] * cq - t[li] * cu);
+                            mode(2) += weight * (r[li] * cu - t[li] * cq);
+                        }
+                    }
+                }
+                value(0) += cos_m * mode(0);
+                value(1) += cos_m * mode(1);
+                value(2) -= sin_m * mode(2);
+            }
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::add_mode_adjoint(
+            const LayerSample& sample, int m, int lm, int components,
+            const double* p, const double* r, const double* t, double cos_m,
+            double sin_m, const Eigen::Matrix<double, NSTOKES, 1>& weight,
+            Table& table_bar, int only_column) {
             // the table of column ks, or null to skip it
-            auto column_bar = [&](int ks, int m) -> Eigen::MatrixXd* {
+            auto column_bar = [&](int ks) -> Eigen::MatrixXd* {
                 const int k = sample.sza_index[ks];
                 if (only_column < 0) {
                     return &table_bar[k][m];
@@ -2445,64 +2514,113 @@ namespace sasktran2::curved_column {
                 return k == only_column ? &table_bar[0][m] : nullptr;
             };
             if constexpr (NSTOKES == 1) {
-                Eigen::VectorXd p(num_legendre);
-                for (int m = 0; m < num_legendre; ++m) {
-                    const int lm = num_legendre - m;
-                    pbar(num_legendre, m, sample.mu, p.head(lm));
-                    const double mode_bar =
-                        std::cos(m * sample.phi) * weight(0);
-                    for (int ks = 0; ks < sample.num_sza; ++ks) {
-                        Eigen::MatrixXd* bar = column_bar(ks, m);
-                        if (bar == nullptr) {
-                            continue;
-                        }
-                        Eigen::MatrixXd& c_bar = *bar;
-                        for (int ka = 0; ka < sample.num_alt; ++ka) {
-                            c_bar.row(sample.alt_index[ka]) +=
-                                (sample.sza_weight[ks] * sample.alt_weight[ka] *
-                                 mode_bar) *
-                                p.head(lm).transpose();
+                const double mode_bar = cos_m * weight(0);
+                for (int ks = 0; ks < sample.num_sza; ++ks) {
+                    Eigen::MatrixXd* bar = column_bar(ks);
+                    if (bar == nullptr) {
+                        continue;
+                    }
+                    const Eigen::Index rows = bar->rows();
+                    for (int ka = 0; ka < sample.num_alt; ++ka) {
+                        double* row = bar->data() + sample.alt_index[ka];
+                        const double w = sample.sza_weight[ks] *
+                                         sample.alt_weight[ka] * mode_bar;
+                        for (int li = 0; li < lm; ++li) {
+                            row[li * rows] += w * p[li];
                         }
                     }
                 }
             } else {
-                std::vector<double> p(num_legendre);
-                std::vector<double> r(num_legendre);
-                std::vector<double> t(num_legendre);
-                for (int m = 0; m < num_legendre; ++m) {
-                    const int lm = num_legendre - m;
-                    const int components = storage.op->num_components(m);
-                    storage.functions->evaluate(num_legendre, m, sample.mu,
-                                                p.data(), r.data(), t.data());
-                    // cotangents of the mode sums in source_value()
-                    const double cos_m = std::cos(m * sample.phi);
-                    const double bar_i = cos_m * weight(0);
-                    const double bar_q = cos_m * weight(1);
-                    const double bar_u = -std::sin(m * sample.phi) * weight(2);
-                    for (int ks = 0; ks < sample.num_sza; ++ks) {
-                        Eigen::MatrixXd* bar = column_bar(ks, m);
-                        if (bar == nullptr) {
-                            continue;
-                        }
-                        Eigen::MatrixXd& c_bar = *bar;
-                        for (int ka = 0; ka < sample.num_alt; ++ka) {
-                            const double w =
-                                sample.sza_weight[ks] * sample.alt_weight[ka];
-                            auto row = c_bar.row(sample.alt_index[ka]);
-                            for (int li = 0; li < lm; ++li) {
-                                const int col = li * components;
-                                row(col) += w * p[li] * bar_i;
-                                row(col + 1) +=
-                                    w * (r[li] * bar_q - t[li] * bar_u);
-                                if (components == 3) {
-                                    row(col + 2) +=
-                                        w * (r[li] * bar_u - t[li] * bar_q);
-                                }
+                // cotangents of the mode sums in add_mode_value()
+                const double bar_i = cos_m * weight(0);
+                const double bar_q = cos_m * weight(1);
+                const double bar_u = -sin_m * weight(2);
+                for (int ks = 0; ks < sample.num_sza; ++ks) {
+                    Eigen::MatrixXd* bar = column_bar(ks);
+                    if (bar == nullptr) {
+                        continue;
+                    }
+                    Eigen::MatrixXd& c_bar = *bar;
+                    for (int ka = 0; ka < sample.num_alt; ++ka) {
+                        const double w =
+                            sample.sza_weight[ks] * sample.alt_weight[ka];
+                        auto row = c_bar.row(sample.alt_index[ka]);
+                        for (int li = 0; li < lm; ++li) {
+                            const int col = li * components;
+                            row(col) += w * p[li] * bar_i;
+                            row(col + 1) += w * (r[li] * bar_q - t[li] * bar_u);
+                            if (components == 3) {
+                                row(col + 2) +=
+                                    w * (r[li] * bar_u - t[li] * bar_q);
                             }
                         }
                     }
                 }
             }
+        }
+
+        template <int NSTOKES>
+        Eigen::Matrix<double, NSTOKES, 1>
+        CurvedColumnSource<NSTOKES>::source_value(
+            const ThreadStorage& storage, const Table& table,
+            const LayerSample& sample) const {
+            Eigen::Matrix<double, NSTOKES, 1> value;
+            value.setZero();
+            const Table* sine = storage.sine.empty() ? nullptr : &storage.sine;
+            visit_modes(storage, sample,
+                        [&](int m, int lm, int components, const double* p,
+                            const double* r, const double* t, double cos_m,
+                            double sin_m) {
+                            add_mode_value(table, sine, sample, m, lm,
+                                           components, p, r, t, cos_m, sin_m,
+                                           value);
+                        });
+            return value;
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::source_values(
+            const ThreadStorage& storage, const Table& table,
+            const Table& d_table, const LayerSample& sample,
+            Eigen::Matrix<double, NSTOKES, 1>& value,
+            Eigen::Matrix<double, NSTOKES, 1>& d_value) const {
+            value.setZero();
+            d_value.setZero();
+            const Table* sine = storage.sine.empty() ? nullptr : &storage.sine;
+            visit_modes(
+                storage, sample,
+                [&](int m, int lm, int components, const double* p,
+                    const double* r, const double* t, double cos_m,
+                    double sin_m) {
+                    add_mode_value(table, sine, sample, m, lm, components, p, r,
+                                   t, cos_m, sin_m, value);
+                    add_mode_value(d_table, nullptr, sample, m, lm, components,
+                                   p, r, t, cos_m, sin_m, d_value);
+                });
+        }
+
+        template <int NSTOKES>
+        void CurvedColumnSource<NSTOKES>::source_value_adjoint(
+            const ThreadStorage& storage, const LayerSample& sample,
+            const Eigen::Matrix<double, NSTOKES, 1>& weight, Table& table_bar,
+            int only_column, Eigen::Matrix<double, NSTOKES, 1>* value) const {
+            if (value != nullptr) {
+                value->setZero();
+            }
+            const Table* sine = storage.sine.empty() ? nullptr : &storage.sine;
+            visit_modes(storage, sample,
+                        [&](int m, int lm, int components, const double* p,
+                            const double* r, const double* t, double cos_m,
+                            double sin_m) {
+                            if (value != nullptr) {
+                                add_mode_value(storage.coefficients, sine,
+                                               sample, m, lm, components, p, r,
+                                               t, cos_m, sin_m, *value);
+                            }
+                            add_mode_adjoint(sample, m, lm, components, p, r, t,
+                                             cos_m, sin_m, weight, table_bar,
+                                             only_column);
+                        });
         }
 
         template <int NSTOKES>
@@ -2987,6 +3105,7 @@ namespace sasktran2::curved_column {
                 zero_like(storage.coefficients, storage.d_coefficients);
                 storage.d_ground.setZero(storage.ground.rows(),
                                          storage.ground.cols());
+                storage.zero_tangent = true;
                 return;
             }
             if (m_geometry_2d != nullptr && m_ladder_orders == 0) {
@@ -2994,6 +3113,7 @@ namespace sasktran2::curved_column {
                 ThreadStorage& storage = claim_storage(threadidx, block.start);
                 stamp_tables(threadidx, -1);
                 storage.jacobian_ready = false;
+                storage.zero_tangent = false;
                 calculate_2d(storage, block.start, num_used_orders(),
                              &native_tangent);
                 stamp_tables(threadidx, block.start);
@@ -3001,6 +3121,7 @@ namespace sasktran2::curved_column {
             }
             calculate(block, threadidx);
             ThreadStorage& storage = m_thread_storage[threadidx];
+            storage.zero_tangent = false;
             ColumnOptics d_optics;
             Eigen::MatrixXd d_transmission;
             optics_tangent(storage, block.start, native_tangent, d_optics,
@@ -3280,10 +3401,16 @@ namespace sasktran2::curved_column {
             const ThreadStorage& storage = m_thread_storage[wavel_threadidx];
             check_wavelength(storage, wavelength);
             const LayerSample& sample = m_layer_samples[losidx][layeridx];
-            const Eigen::Matrix<double, NSTOKES, 1> value =
-                source_value(storage, storage.coefficients, sample);
-            const Eigen::Matrix<double, NSTOKES, 1> d_value =
-                source_value(storage, storage.d_coefficients, sample);
+            Eigen::Matrix<double, NSTOKES, 1> value;
+            Eigen::Matrix<double, NSTOKES, 1> d_value;
+            if (storage.zero_tangent) {
+                // a linearization's value: the tangent tables are zero
+                value = source_value(storage, storage.coefficients, sample);
+                d_value.setZero();
+            } else {
+                source_values(storage, storage.coefficients,
+                              storage.d_coefficients, sample, value, d_value);
+            }
             double od_jvp = 0.0;
             for (auto it = shell_od.derivative_iterator(); it; ++it) {
                 od_jvp += it.value() * native_tangent(it.index());
@@ -3331,17 +3458,16 @@ namespace sasktran2::curved_column {
             check_wavelength(storage, wavelength);
             const LayerSample& sample = m_layer_samples[losidx][layeridx];
             const double attenuation = shell_od.exp_minus_od(0);
+            // the tables; the source is additive, so cotangent is unchanged
+            Eigen::Matrix<double, NSTOKES, 1> value;
+            source_value_adjoint(
+                storage, sample, (1.0 - attenuation) * cotangent,
+                m_ray_storage.at(threadidx).coefficient_bar, -1, &value);
             // the layer's own optical depth: d(1 - exp(-od)) = exp(-od) d od
-            const double od_bar =
-                attenuation * cotangent.dot(source_value(
-                                  storage, storage.coefficients, sample));
+            const double od_bar = attenuation * cotangent.dot(value);
             for (auto it = shell_od.derivative_iterator(); it; ++it) {
                 native_gradient(it.index()) += it.value() * od_bar;
             }
-            // the tables; the source is additive, so cotangent is unchanged
-            source_value_adjoint(storage, sample,
-                                 (1.0 - attenuation) * cotangent,
-                                 m_ray_storage.at(threadidx).coefficient_bar);
         }
 
         template <int NSTOKES>

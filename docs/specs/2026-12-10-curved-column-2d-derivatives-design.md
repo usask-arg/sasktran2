@@ -240,3 +240,103 @@ GMRES solves, 16 % `table_adjoint_rows` and 15 % `prepare_adjoint` (a
 forward sweep that keeps its node radiance). Keeping each column's operator
 from the radiance pass would save the rebuild, at the memory of one operator
 per column: a slot (operator and tables) measured about 10 MB here.
+
+## 8. Overhead in an OMPS-sized evaluation
+
+After section 7, an OMPS evaluation (prepared linearization and VJP, 12
+threads) took 1.82 s. To separate computation from overhead, a synthetic
+orbit of the same size was measured: 25 time groups of six images with 33
+tangent altitudes each (4950 lines of sight), 66 levels, 191 horizontal
+positions, 16 streams, 7 columns per group, one wavelength and 12 threads.
+Its linearization and VJP took 0.55 s and 1.22 s (OMPS: VJP 1.14 s, and
+0.68 s for the rest of an evaluation). Per-thread CPU time came from
+`/proc/self/task/*/schedstat`. A sampling profiler with one CPU timer per
+thread showed where the time went (py-spy sees only Python threads, not the
+rayon workers).
+
+Three kinds of overhead:
+
+- **Load imbalance.** The orbital engine runs one task per group and
+  wavelength. 25 tasks on 12 workers give one worker three groups and the
+  rest two: 26 % of the workers' time is idle during the VJP and 28 % during
+  the linearization. With 24 groups every worker stays busy.
+- **Source evaluation along the lines of sight**, 23 % of the CPU.
+  `source_value` computed the associated Legendre functions with `pbar()`, a
+  square root and a division per order, at every layer of every line of
+  sight. A prepared linearization also evaluated the zero tangent tables,
+  and the VJP evaluated each layer's source twice: once for its optical depth
+  and again in the adjoint.
+- **Memory traffic in `build_tables`**, 12 % of the CPU. It zero-filled every
+  table before writing it. It also freed the derivative tables at every
+  build without them (each column of a radiance pass), so each column's VJP
+  rebuild allocated them again.
+
+Changes:
+
+- `visit_modes` computes a layer's angular functions once: `PbarRecurrence`
+  (NSTOKES = 1) or `GeneralisedRecurrence`, cos(m phi) and sin(m phi) by
+  rotation, and stack buffers for the usual orders. `source_value`,
+  `source_values` (value and tangent) and `source_value_adjoint` (with the
+  value if asked) run on it.
+- A zero tangent marks its slot (`zero_tangent`), and
+  `integrated_source_jvp` then evaluates the value alone.
+  `integrated_source_vjp` takes the value from the adjoint's pass.
+- `build_tables` writes each table entry once, the orders a segment lacks as
+  zero. The derivative tables keep their memory between builds, as `m_tables`
+  does. Peak memory is unchanged: each VJP had them allocated anyway.
+
+On the synthetic orbit, wall and CPU seconds per call (median of two
+prepared linearizations of a changing atmosphere, each followed by a VJP):
+
+| | Linearization | VJP |
+|---|---|---|
+| Before | 0.55 s (4.73 s CPU) | 1.22 s (10.81 s CPU) |
+| Angular functions once, zero tangent | 0.40 s (3.34 s) | 1.02 s (9.18 s) |
+| Table entries written once | 0.37 s (3.12 s) | 0.96 s (8.40 s) |
+| Derivative tables kept | 0.36 s (3.05 s) | 0.89 s (7.98 s) |
+
+Values and gradients agree with the previous build to 3e-16. The OMPS rerun
+(orbit 53608, prepared, 12 threads) took 11:35 against 14:00:
+
+| | Before | After |
+|---|---|---|
+| Stage 2 (unmasked), per evaluation | 1.84 s (VJP 1.15 s) | 1.42 s (VJP 0.89 s) |
+| Stage 3 (masked), per evaluation | 1.82 s (VJP 1.14 s) | 1.39 s (VJP 0.88 s) |
+| Stage 3, 260 evaluations | 473 s | 361 s |
+| Peak memory | 5.67 GB | 5.49 GB |
+
+The stage 2 products agree to about 1e-11. Stage 3 stops at its iteration
+limit (250) without converging. Its objective agrees to 1e-11 for 40
+iterations, then the difference grows about tenfold every 20 iterations,
+to 3e-4 by the end. This is L-BFGS-B amplifying rounding. The final
+objectives are 9.3423 (before) and 9.3397 (after).
+
+Where the VJP and linearization spend the workers' CPU now (synthetic
+orbit):
+
+- column operator builds, 28 %: the VJP's rebuild with derivative tables 22 %
+  and the radiance pass 6 %;
+- the GMRES sweeps (`sweep_project` and its transpose), 26 %;
+- the adjoint's table work (`table_forward`, `table_adjoint_rows`,
+  `prepare_adjoint`), 11 %;
+- the line-of-sight source evaluation, 13 %;
+- single scatter and the line-of-sight integration, 8 %.
+
+What remains:
+
+- **Load balance**, the largest remaining loss: 0.89 s against 0.68 s for the
+  VJP with 24 groups instead of 25 (0.36 s against 0.31 s for the
+  linearization). A caller can choose the number of groups as a multiple of
+  the number of threads. In the engine, the fix is to schedule (group,
+  column) tasks: a group's columns are independent in both the radiance pass
+  and `finalize_vjp`. That needs per-wavelength rather than per-thread
+  storage for a group's solutions, and source hooks for column tasks.
+- **The GMRES tolerance is not where the time is.** With the tolerance
+  loosened from 1e-10 to 1e-8, 1e-6 and 1e-4 (a temporary build), the
+  operator applications fell from 76.9 k to 64.6 k, 51.3 k and 40.0 k. CPU
+  for a linearization and its VJP fell only from 11.1 s to 10.9 s, 10.6 s
+  and 10.3 s, while values and gradients changed by up to 2e-9, 2e-7 and
+  2.5e-5. The default stays 1e-10.
+- **Keeping each column's operator** from the radiance pass with derivative
+  tables would save the VJP's rebuild (up to 22 % of the CPU), at one
+  operator per column (section 7).

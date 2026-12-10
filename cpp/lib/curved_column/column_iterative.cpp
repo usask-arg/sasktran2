@@ -235,15 +235,18 @@ namespace sasktran2::curved_column {
                 previous = b;
             }
         }
-        for (auto& tables : m_derivative_tables) {
-            tables.clear();
-        }
         if (!per_mode) {
             m_tables.clear();
             m_table_orders.clear();
             m_segment_orders.clear();
+            for (auto& tables : m_derivative_tables) {
+                tables.clear();
+            }
             return;
         }
+        // Without set_derivatives() the derivative tables are unused
+        // (has_derivative_tables()); they keep their memory for the next
+        // build that has them, as m_tables does.
 
         // masked coefficients of D, as build()'s active set
         m_source_coefficients.assign(static_cast<size_t>(n) * num_legendre,
@@ -290,13 +293,13 @@ namespace sasktran2::curved_column {
         for (int m = 0; m < num_legendre; ++m) {
             const int ns = num_source_orders(m);
             m_table_orders[m] = ns;
-            m_tables[m].assign(static_cast<size_t>(num_segments) * kinds * ns,
-                               0.0);
+            // run() writes every entry, the orders a segment lacks as zero
+            m_tables[m].resize(static_cast<size_t>(num_segments) * kinds * ns);
             if (m_derivatives) {
                 for (auto& tables : m_derivative_tables) {
                     tables.resize(num_legendre);
-                    tables[m].assign(
-                        static_cast<size_t>(num_segments) * kinds * ns, 0.0);
+                    tables[m].resize(static_cast<size_t>(num_segments) * kinds *
+                                     ns);
                 }
             }
             m_segment_orders[m].assign(num_segments, 0);
@@ -384,12 +387,26 @@ namespace sasktran2::curved_column {
         std::vector<double> plus_power(M + 3);
         auto run = [&](auto sets) {
             constexpr int NSETS = decltype(sets)::value;
+            // segment s's tables of the modes from first_mode on are zero
+            auto zero_modes = [&](int s, int first_mode) {
+                for (int set = 0; set < NSETS; ++set) {
+                    std::vector<std::vector<double>>& tables =
+                        set == 0 ? m_tables : m_derivative_tables[set - 1];
+                    for (int m = first_mode; m < num_legendre; ++m) {
+                        const size_t block =
+                            static_cast<size_t>(kinds) * m_table_orders[m];
+                        std::fill_n(tables[m].data() + s * block, block, 0.0);
+                    }
+                }
+            };
             for (int s = 0; s < num_segments; ++s) {
                 const int top = M > 0 ? m_segment_orders[0][s] : 0;
                 if (top == 0) {
+                    zero_modes(s, 0);
                     continue;
                 }
                 const int modes = std::min(top, M);
+                zero_modes(s, modes);
                 const size_t used = static_cast<size_t>(top) * M;
                 for (int set = 0; set < NSETS; ++set) {
                     for (int kind = 0; kind < kinds; ++kind) {
@@ -537,6 +554,7 @@ namespace sasktran2::curved_column {
                             for (int i = 0; i < orders; ++i) {
                                 to[i] = from[static_cast<size_t>(i) * M];
                             }
+                            std::fill(to + orders, to + ns, 0.0);
                         }
                     }
                 }
