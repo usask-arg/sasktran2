@@ -46,10 +46,10 @@ def _optics(h, front=0.8, width=0.05, g=0.7, ssa_aerosol=0.95):
     return k, (sca_rayleigh + sca_aerosol) / k, beta
 
 
-def _config(source="cc", num_columns=15, ladder=0, num_stokes=1):
+def _config(source="cc", num_columns=15, ladder=0, num_stokes=1, num_threads=2):
     config = sk.Config()
     config.num_stokes = num_stokes
-    config.num_threads = 2
+    config.num_threads = num_threads
     config.num_streams = NMOM
     config.num_singlescatter_moments = NMOM
     config.single_scatter_source = sk.SingleScatterSource.Exact
@@ -429,6 +429,52 @@ def test_orbital_engine_curved_column_derivatives():
     np.testing.assert_allclose(
         jvp.values, finite_difference, atol=1e-5 * np.abs(finite_difference).max()
     )
+
+
+def test_orbital_vjp_reuses_the_radiance_only_of_its_atmosphere():
+    # The groups' engines share one pool of workers, and a group's tables
+    # follow its wavelength to whichever worker runs it, so that its VJP
+    # reuses the radiance of its prepared linearization.  Over changing
+    # atmospheres, as in a retrieval, and repeated VJPs of one linearization,
+    # every value and VJP equals that of a fresh engine.
+    sun = _unit([np.sin(0.9), 0.0, np.cos(0.9)])
+    slices = (-0.3, 0.0, 0.3)
+    engine, geometry, config = _orbital_engine(
+        sun, slices, num_columns=5, num_threads=4
+    )
+    atmosphere = _orbital_atmosphere(geometry, config, front=0.5, derivatives=True)
+    base = atmosphere.storage.total_extinction.copy()
+    names = ("extinction", "ssa")
+    for scale in (1.0, 1.25, 0.8):
+        atmosphere.storage.total_extinction[:] = scale * base
+        atmosphere.mark_changed()
+        linearization = engine.linearize(atmosphere, prepare_parameters=names)
+
+        fresh_engine, fresh_geometry, _ = _orbital_engine(
+            sun, slices, num_columns=5, num_threads=4
+        )
+        fresh_atmosphere = _orbital_atmosphere(
+            fresh_geometry, config, front=0.5, derivatives=True
+        )
+        fresh_atmosphere.storage.total_extinction[:] = scale * base
+        reference = fresh_engine.linearize(fresh_atmosphere)
+        np.testing.assert_allclose(
+            linearization.value.values, reference.value.values, rtol=1e-12
+        )
+        for weight in (1.0, np.linspace(0.5, 1.2, linearization.value.size)):
+            cotangent = xr.ones_like(linearization.value)
+            cotangent.data[:] = np.reshape(weight, (1, -1, 1)) * np.ones(
+                cotangent.shape
+            )
+            gradient = linearization.vjp(cotangent, parameters=names)
+            expected = reference.vjp(cotangent, parameters=names)
+            for name in names:
+                np.testing.assert_allclose(
+                    gradient[name].values,
+                    expected[name].values,
+                    rtol=1e-12,
+                    atol=1e-12 * float(np.abs(expected[name]).max()),
+                )
 
 
 def test_orbital_engine_spatial_albedo_derivative():

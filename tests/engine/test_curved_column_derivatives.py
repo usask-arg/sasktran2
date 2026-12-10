@@ -223,6 +223,29 @@ def test_threaded_native_products_match_one_thread(threading_model, num_stokes):
         xr.testing.assert_allclose(actual[name], expected[name], rtol=1.0e-12, atol=0)
 
 
+@pytest.mark.parametrize("num_stokes", [1, 3])
+def test_prepared_linearization_matches_a_fresh_one(num_stokes):
+    # A prepared linearization computes its value from a zero tangent, and
+    # its VJP reuses that radiance (until the atmosphere changes; see
+    # test_curved_column_2d_derivatives for a change).
+    config, geometry, engine, reference = _linearization(num_stokes, True)
+    tangent, names = _tangent(reference, num_stokes)
+    atmosphere = _atmosphere(geometry, config, calculate_derivatives=True)
+    prepared = sk.Engine(config, geometry, _viewing_geometry()).linearize(
+        atmosphere, prepare_parameters=tuple(names)
+    )
+    xr.testing.assert_allclose(prepared.value, reference.value, rtol=1e-12, atol=0)
+    cotangent = xr.ones_like(reference.value)
+    cotangent.data[:] = np.linspace(-0.4, 1.3, cotangent.size).reshape(cotangent.shape)
+    expected = reference.vjp(cotangent, parameters=tuple(names))
+    actual = prepared.vjp(cotangent, parameters=tuple(names))
+    for name in names:
+        xr.testing.assert_allclose(actual[name], expected[name], rtol=1.0e-12, atol=0)
+    xr.testing.assert_allclose(
+        prepared.jvp(tangent), reference.jvp(tangent), rtol=1.0e-12, atol=0
+    )
+
+
 def _scalar_atmosphere_numeric(engine, atmosphere, values, wf_name, change):
     """Central differences of every element of values (one wavelength)."""
     result = numeric_wf(values, change, engine, atmosphere, wf_name)

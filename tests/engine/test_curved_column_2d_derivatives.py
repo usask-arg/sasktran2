@@ -205,6 +205,49 @@ def test_threaded_jacobian_matches_one_thread(threading_model):
         )
 
 
+@pytest.mark.parametrize("num_threads", [1, 2])
+def test_vjp_reuses_the_radiance_only_of_its_atmosphere(num_threads):
+    # A VJP reuses the tables its linearization's radiance left, and only
+    # those of the same atmosphere state: after an in-place change marked
+    # with mark_changed(), one engine's prepared linearizations and VJPs
+    # match those of fresh engines.  With two threads each wavelength keeps
+    # a slot and is reused; with one, the two wavelengths share it and are
+    # recomputed.
+    config = _config(num_threads=num_threads)
+    geometry = _geometry()
+    viewing = _viewing_geometry()
+    names = ("extinction", "ssa", "albedo")
+    engine = sk.Engine(config, geometry, viewing)
+    atmosphere = _atmosphere(geometry, config, calculate_derivatives=True)
+    base = atmosphere.storage.total_extinction.copy()
+    gradients = []
+    for scale in (1.0, 1.3):
+        atmosphere.storage.total_extinction[:] = scale * base
+        atmosphere.mark_changed()
+        linearization = engine.linearize(atmosphere, prepare_parameters=names)
+        # the prepared value comes from a JVP with a zero tangent
+        zero = linearization.jvp(linearization.tangent_template[list(names)])
+        assert float(np.abs(zero).max()) == 0.0
+        cotangent = xr.ones_like(linearization.value)
+        gradient = linearization.vjp(cotangent, parameters=names)
+
+        reference_atmosphere = _atmosphere(geometry, config, calculate_derivatives=True)
+        reference_atmosphere.storage.total_extinction[:] = scale * base
+        reference = sk.Engine(config, geometry, viewing).linearize(reference_atmosphere)
+        reference_gradient = reference.vjp(cotangent, parameters=names)
+        xr.testing.assert_allclose(
+            linearization.value, reference.value, rtol=1e-12, atol=0.0
+        )
+        for name in names:
+            scale_of = float(np.abs(reference_gradient[name]).max())
+            xr.testing.assert_allclose(
+                gradient[name], reference_gradient[name], atol=1e-12 * scale_of
+            )
+        gradients.append(gradient)
+    # the change matters
+    assert not np.allclose(gradients[0]["extinction"], gradients[1]["extinction"])
+
+
 def test_uniform_jacobian_sums_to_geometry1d():
     # A horizontally uniform 2D atmosphere: moving every horizontal position
     # together is moving the 1D level.  Measured: 0.03 % of the largest

@@ -51,10 +51,11 @@ it needs it, which keeps the memory of the radiance calculation.
 - **JVP.** One pass over the columns: build with derivative tables, solve,
   tangent of the optics (chain rule of section 2) and of the transmission,
   `solve_tangent`, tangent of the tables and of the ground radiance.
-- **VJP.** The forward pass is the radiance pass. `finalize_vjp` sums the ray
-  threads' table cotangents, then per column rebuilds the operator with
-  derivative tables, runs `solve_adjoint` on the stored solution and pulls the
-  optics cotangents back through section 2.
+- **VJP.** The forward pass is the radiance pass, or none if the tables of
+  the same atmosphere state are still there (section 7). `finalize_vjp` sums
+  the ray threads' table cotangents, then per column rebuilds the operator
+  with derivative tables, runs `solve_adjoint` on the stored solution and
+  pulls the optics cotangents back through section 2.
 - **Jacobian.** The engine asks for each line of sight's derivatives at its
   start (`start_of_ray_source`), but in 2D a per-ray adjoint would need every
   column's operator. Instead the first line of sight of a wavelength computes
@@ -147,3 +148,95 @@ horizontally uniform surface albedo (`LambertianSurface`, or a low-level
 `atmosphere.surface.albedo`) is zero for limb lines of sight with every
 multiple-scatter source, successive orders included, while its JVP and VJP are
 not. `LambertianSurface2D` goes another way and is correct.
+
+## 7. The VJP of a linearization
+
+A retrieval (skretrieval's matrix-free path) calls `linearize` and then `vjp`
+on the same atmosphere state, with `prepare_parameters` unless the caller
+turns it off. In an OMPS tomography run, CurvedColumn's VJP took 1.48 s and
+the linearization 0.59 s per evaluation. Three things made the pair cost more
+than it should:
+
+- The VJP repeated the radiance pass, although the linearization had just
+  computed it.
+- A prepared linearization computes its value as a JVP with a zero tangent,
+  and in 2D that ran the whole tangent pass: builds with derivative tables,
+  `solve_tangent` and the tangent tables, all of them zero.
+- `OrbitalPlaneEngine` runs every group's wavelength blocks on one shared pool
+  of workers and hands a block the slot of whichever worker takes it. A
+  group's tables and operator therefore ended up in up to `num_threads`
+  slots, and a later call found its own wavelength's tables in its slot
+  about once in `num_threads`.
+
+Changes:
+
+- **Tables follow their wavelength.** Before computing, a worker whose slot
+  does not hold the block's wavelength swaps slots with the one that does
+  (`claim_storage`). Swaps and the slots' wavelength stamps (`stamp_tables`:
+  -1 while computing) happen under one lock per slot. Within one
+  calculation, no other block needs the wavelength of a slot in use, so no
+  slot in use changes hands. A group now holds one slot per wavelength.
+- **The VJP reuses current tables.** A slot records the atmosphere its
+  tables are of: `instance_id()`, `revision()` and `num_deriv()`.
+  `calculate_vjp` skips the radiance pass if they and the wavelength match.
+  This is the successive-orders source's rule: users of the raw storage must
+  call `mark_changed()` after changing it. `finalize_vjp` changes only the
+  operator, so a second VJP of the same linearization reuses the tables too.
+- **A zero tangent is a radiance pass.** `calculate_jvp` with an all-zero
+  native tangent computes (or reuses) the tables and zeros the tangent
+  tables.
+- `finalize_vjp` frees the ray threads' cotangent tables once they are
+  summed; `calculate_vjp` sizes them again.
+
+Tables survive only while their wavelength has a slot of its own: with more
+wavelengths than threads, slots are reused within a calculation and the VJP
+computes the radiance again, as before. Without `prepare_parameters`, every
+VJP that follows an orbital linearization repeats the radiance pass: an unprepared linearization computes radiance
+only, which needs group atmospheres without derivative mappings (radiance on
+one with mappings is the whole Jacobian). `update_group_atmosphere` therefore
+replaces each group's atmosphere by one without mappings, and the VJP
+replaces it again by one with them. The new instance fails the check. A
+second VJP of the same linearization reuses the tables.
+
+The OMPS processor turns preparation off with `lbfgsb`
+(`prepare_linearization_parameters`), so its VJPs still repeat the radiance
+pass. Its rerun after these changes: VJP 1.45 s per evaluation (was 1.48 s),
+masked-stage evaluation 2.00 s (was 2.07 s), the same results bit for bit, and
+peak memory 5.8 GB (was 13.1 GB). On the test scene below, on a quiet
+machine, CPU per evaluation unprepared and prepared: linearization 0.84 s and
+0.86 s, VJP 3.21 s and 2.41 s.
+
+Results, on the orbital scene of section 6 with 7 columns, 10 groups (40
+lines of sight), 4 threads and one wavelength. CPU seconds per call, the
+median of four prepared linearizations of a changing atmosphere, each
+followed by a VJP:
+
+| | Linearization | VJP | Peak memory |
+|---|---|---|---|
+| Before | 3.2 s | 5.5 s | 1.3 GB |
+| After | 1.5 s | 4.0 s | 0.69 GB |
+
+The values and gradients are bit-identical. Counting operator builds with 12
+threads confirms the mechanism: a prepared linearization builds each column
+once without derivative tables, and each VJP adds one build with them. Peak
+memory of four groups after 16 evaluations, before the change: 410 MB with
+one thread, 888 MB with 12, against 262 MB and 271 MB without a
+multiple-scatter source.
+
+Tests: `test_vjp_reuses_the_radiance_only_of_its_atmosphere` in
+`tests/engine/test_curved_column_2d_derivatives.py` (one and two threads) and
+`test_orbital_vjp_reuses_the_radiance_only_of_its_atmosphere` in
+`tests/engine/test_curved_column_2d.py` (three groups, four threads). Both run
+linearizations of a changing atmosphere, the orbital one with two VJPs each,
+and compare every value and gradient with those of fresh engines. With the
+revision left out of the check, the orbital test and the two-thread case
+fail. `test_prepared_linearization_matches_a_fresh_one` in
+`tests/engine/test_curved_column_derivatives.py` covers Geometry1D.
+
+What remains of the VJP is the adjoint itself. Measured with per-thread
+timers, the rebuild with derivative tables takes about 37 % of it and
+`solve_adjoint` the rest. Of `solve_adjoint`, about 56 % is the transposed
+GMRES solves, 16 % `table_adjoint_rows` and 15 % `prepare_adjoint` (a
+forward sweep that keeps its node radiance). Keeping each column's operator
+from the radiance pass would save the rebuild, at the memory of one operator
+per column: a slot (operator and tables) measured about 10 MB here.

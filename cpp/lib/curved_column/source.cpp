@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -140,6 +141,11 @@ namespace sasktran2::curved_column {
             Eigen::MatrixXd project;
             int num_legendre = 0;
             int wavelength = -1; /**< of the current tables */
+            /** and the atmosphere they are of: its instance, revision and
+             *  number of derivatives (current_tables()) */
+            std::uint64_t atmosphere_id = 0;
+            std::uint64_t atmosphere_revision = 0;
+            int atmosphere_num_deriv = -1;
             /** P, R and T at the line-of-sight cosines (NSTOKES = 3) */
             std::unique_ptr<GeneralisedRecurrence> functions;
             /** Ladder correction: coefficients of the sine modes, shaped as
@@ -220,6 +226,12 @@ namespace sasktran2::curved_column {
                 m_config = &config;
                 m_thread_storage.resize(config.num_threads());
                 m_ray_storage.resize(config.num_threads());
+                m_slot_locks.resize(config.num_threads());
+                for (auto& lock : m_slot_locks) {
+                    if (!lock) {
+                        lock = std::make_unique<std::mutex>();
+                    }
+                }
             }
 
             void initialize_geometry(
@@ -430,6 +442,8 @@ namespace sasktran2::curved_column {
             void fill_optics(
                 ColumnOptics& optics, int wavelidx, int num_used,
                 const std::vector<std::pair<int, double>>* weights) const;
+            /** calculate() into storage, whichever geometry and method. */
+            void calculate_tables(ThreadStorage& storage, int wavelidx);
             /** calculate() for Geometry2D: one build per column.  With a
              *  native tangent also the tangents of the tables (JVP). */
             void calculate_2d(
@@ -502,6 +516,70 @@ namespace sasktran2::curved_column {
             void reflect(const std::vector<Eigen::MatrixXd>& los,
                          const std::vector<ColumnSolution>& solutions,
                          Eigen::MatrixXd& out) const;
+            /** The storage of thread threadidx for a calculation of
+             *  wavelidx.  A wavelength's tables follow it from thread to
+             *  thread: if another thread's slot holds them, the two slots
+             *  are swapped.  The engines that share one pool of workers
+             *  between their wavelengths (OrbitalPlaneEngine's groups) hand
+             *  a wavelength to any worker, and otherwise every worker would
+             *  keep a copy of the tables (and of the operator) and a later
+             *  calculation could rarely reuse them (current_tables()).
+             *
+             *  Slots change hands only under m_slot_locks, as do the
+             *  stamps (stamp_tables()).  A claimed slot is stamped with
+             *  its thread's wavelength, or -1 if it is to be computed, and
+             *  no other thread of the same calculation needs that
+             *  wavelength, so no claimed slot is taken. */
+            ThreadStorage& claim_storage(int threadidx, int wavelidx) {
+                ThreadStorage& own = m_thread_storage[threadidx];
+                {
+                    std::lock_guard<std::mutex> lock(*m_slot_locks[threadidx]);
+                    if (own.wavelength == wavelidx) {
+                        return own;
+                    }
+                }
+                const int num_slots = static_cast<int>(m_slot_locks.size());
+                for (int slot = 0; slot < num_slots; ++slot) {
+                    if (slot == threadidx) {
+                        continue;
+                    }
+                    std::scoped_lock both(*m_slot_locks[threadidx],
+                                          *m_slot_locks[slot]);
+                    if (own.wavelength == wavelidx) {
+                        return own; // swapped in by another thread
+                    }
+                    if (m_thread_storage[slot].wavelength == wavelidx) {
+                        std::swap(own, m_thread_storage[slot]);
+                        return own;
+                    }
+                }
+                // no slot has the tables: compute them in this one
+                stamp_tables(threadidx, -1);
+                return own;
+            }
+            /** Stamps the slot's tables as those of wavelidx and the
+             *  current atmosphere, or with -1 as of none. */
+            void stamp_tables(int threadidx, int wavelidx) {
+                std::lock_guard<std::mutex> own(*m_slot_locks[threadidx]);
+                ThreadStorage& storage = m_thread_storage[threadidx];
+                storage.wavelength = wavelidx;
+                storage.atmosphere_id = m_atmosphere->instance_id();
+                storage.atmosphere_revision = m_atmosphere->revision();
+                storage.atmosphere_num_deriv = m_atmosphere->num_deriv();
+            }
+            /** True if the storage's tables are those of wavelidx and the
+             *  current atmosphere: one whose native state is unchanged
+             *  (Atmosphere::revision(), which users of the raw storage
+             *  must advance with mark_changed()). */
+            bool current_tables(const ThreadStorage& storage,
+                                int wavelidx) const {
+                return storage.wavelength == wavelidx &&
+                       storage.atmosphere_id == m_atmosphere->instance_id() &&
+                       storage.atmosphere_revision ==
+                           m_atmosphere->revision() &&
+                       storage.atmosphere_num_deriv ==
+                           m_atmosphere->num_deriv();
+            }
             void check_wavelength(const ThreadStorage& storage,
                                   int wavelidx) const {
                 if (storage.wavelength != wavelidx) {
@@ -590,6 +668,7 @@ namespace sasktran2::curved_column {
             /** losidx of each row of ThreadStorage::ground */
             std::vector<int> m_ground_los;
             std::vector<ThreadStorage> m_thread_storage;
+            std::vector<std::unique_ptr<std::mutex>> m_slot_locks;
             mutable std::vector<RayStorage> m_ray_storage;
         };
 
@@ -976,14 +1055,23 @@ namespace sasktran2::curved_column {
                 storage.ground.setZero(
                     static_cast<Eigen::Index>(m_ground_los.size()),
                     num_columns);
+                storage.wavelength = -1; // the tables are of the old geometry
             }
         }
 
         template <int NSTOKES>
         void CurvedColumnSource<NSTOKES>::calculate(
             const sasktran2::WavelengthBlock<>& block, int threadidx) {
-            const int wavelidx = block.start;
-            ThreadStorage& storage = m_thread_storage[threadidx];
+            ThreadStorage& storage = claim_storage(threadidx, block.start);
+            stamp_tables(threadidx, -1);
+            calculate_tables(storage, block.start);
+            stamp_tables(threadidx, block.start);
+        }
+
+        template <int NSTOKES>
+        void
+        CurvedColumnSource<NSTOKES>::calculate_tables(ThreadStorage& storage,
+                                                      int wavelidx) {
             const auto& atmosphere = m_atmosphere->storage();
             const int num_levels = m_rays->num_levels();
             const int num_used = num_used_orders();
@@ -1058,7 +1146,6 @@ namespace sasktran2::curved_column {
             }
             storage.ground.setZero();
             reflect(storage.surface.los, storage.solutions, storage.ground);
-            storage.wavelength = wavelidx;
         }
 
         template <int NSTOKES>
@@ -1365,7 +1452,6 @@ namespace sasktran2::curved_column {
                     reflect(d_los, storage.solutions, storage.d_ground);
                 }
             }
-            storage.wavelength = wavelidx;
         }
 
         template <int NSTOKES>
@@ -1899,7 +1985,6 @@ namespace sasktran2::curved_column {
             reflect(storage.surface.los, zeroth, storage.ground);
             reflect(storage.surface.los, delta_cos, storage.ground);
             reflect_sine(storage.surface.los, delta_sin, storage.ground);
-            storage.wavelength = wavelidx;
         }
 
         namespace {
@@ -2892,12 +2977,26 @@ namespace sasktran2::curved_column {
         void CurvedColumnSource<NSTOKES>::calculate_jvp(
             const sasktran2::WavelengthBlock<>& block, int threadidx,
             Eigen::Ref<const Eigen::VectorXd> native_tangent) {
+            if (native_tangent.isZero(0.0)) {
+                // The tangent tables are zero: only the forward, reused if
+                // current.  A linearization prepares its value so.
+                ThreadStorage& storage = claim_storage(threadidx, block.start);
+                if (!current_tables(storage, block.start)) {
+                    calculate(block, threadidx);
+                }
+                zero_like(storage.coefficients, storage.d_coefficients);
+                storage.d_ground.setZero(storage.ground.rows(),
+                                         storage.ground.cols());
+                return;
+            }
             if (m_geometry_2d != nullptr && m_ladder_orders == 0) {
                 // one pass: each column's tangent needs its own build
-                ThreadStorage& storage = m_thread_storage[threadidx];
+                ThreadStorage& storage = claim_storage(threadidx, block.start);
+                stamp_tables(threadidx, -1);
                 storage.jacobian_ready = false;
                 calculate_2d(storage, block.start, num_used_orders(),
                              &native_tangent);
+                stamp_tables(threadidx, block.start);
                 return;
             }
             calculate(block, threadidx);
@@ -2951,8 +3050,15 @@ namespace sasktran2::curved_column {
         template <int NSTOKES>
         void CurvedColumnSource<NSTOKES>::calculate_vjp(
             const sasktran2::WavelengthBlock<>& block, int threadidx) {
-            calculate(block, threadidx);
-            const ThreadStorage& storage = m_thread_storage[threadidx];
+            // The forward tables are reused if a calculation of this
+            // wavelength and atmosphere state left them (a VJP after the
+            // radiance of its linearization).  The adjoint does not change
+            // them: finalize_vjp() rebuilds only the operator.
+            const ThreadStorage& storage =
+                claim_storage(threadidx, block.start);
+            if (!current_tables(storage, block.start)) {
+                calculate(block, threadidx);
+            }
             const int last =
                 std::min<int>(threadidx + m_config->num_source_threads(),
                               static_cast<int>(m_ray_storage.size()));
@@ -2973,16 +3079,22 @@ namespace sasktran2::curved_column {
             const int last =
                 std::min<int>(threadidx + m_config->num_source_threads(),
                               static_cast<int>(m_ray_storage.size()));
-            Table coefficient_bar = m_ray_storage[threadidx].coefficient_bar;
-            Eigen::MatrixXd ground_bar = m_ray_storage[threadidx].ground_bar;
+            // the ray threads' cotangents, freed as they are summed:
+            // calculate_vjp() sizes them again
+            Table coefficient_bar =
+                std::move(m_ray_storage[threadidx].coefficient_bar);
+            Eigen::MatrixXd ground_bar =
+                std::move(m_ray_storage[threadidx].ground_bar);
             for (int thread = threadidx + 1; thread < last; ++thread) {
-                const RayStorage& ray = m_ray_storage[thread];
+                RayStorage& ray = m_ray_storage[thread];
                 for (size_t k = 0; k < coefficient_bar.size(); ++k) {
                     for (size_t m = 0; m < coefficient_bar[k].size(); ++m) {
                         coefficient_bar[k][m] += ray.coefficient_bar[k][m];
                     }
                 }
                 ground_bar += ray.ground_bar;
+                ray.coefficient_bar = Table();
+                ray.ground_bar.resize(0, 0);
             }
             if (m_geometry_2d == nullptr) {
                 table_adjoint(storage, block.start, {coefficient_bar},
