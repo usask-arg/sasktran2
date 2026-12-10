@@ -762,6 +762,36 @@ impl Config {
         }
     }
 
+    pub fn curved_column_ladder_orders(&self) -> Result<usize> {
+        let mut orders = 0i32;
+        let error_code =
+            unsafe { ffi::sk_config_get_curved_column_ladder_orders(self.config, &mut orders) };
+
+        if error_code != 0 {
+            Err(anyhow!(
+                "Error getting curved-column ladder orders: error code {}",
+                error_code
+            ))
+        } else {
+            Ok(orders as usize)
+        }
+    }
+
+    pub fn with_curved_column_ladder_orders(&mut self, orders: usize) -> Result<&mut Self> {
+        if orders > i32::MAX as usize {
+            return Err(anyhow!("Curved-column ladder orders is too large"));
+        }
+        let error_code = unsafe {
+            ffi::sk_config_set_curved_column_ladder_orders(self.config, orders as i32)
+        };
+
+        if error_code != 0 {
+            Err(anyhow!("Curved-column ladder orders must be non-negative"))
+        } else {
+            Ok(self)
+        }
+    }
+
     pub fn with_successive_orders_anderson_depth(&mut self, depth: usize) -> Result<&mut Self> {
         if depth > i32::MAX as usize {
             return Err(anyhow!("Successive-orders Anderson depth is too large"));

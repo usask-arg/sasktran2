@@ -388,6 +388,22 @@ int sk_config_set_successive_orders_anderson_depth(Config* config, int depth) {
     return 0;
 }
 
+int sk_config_get_curved_column_ladder_orders(Config* config, int* orders) {
+    if (config == nullptr || orders == nullptr) {
+        return -1;
+    }
+    *orders = config->impl.curved_column_ladder_orders();
+    return 0;
+}
+
+int sk_config_set_curved_column_ladder_orders(Config* config, int orders) {
+    if (config == nullptr || orders < 0) {
+        return -1;
+    }
+    config->impl.set_curved_column_ladder_orders(orders);
+    return 0;
+}
+
 int sk_config_get_successive_orders_damping(Config* config, double* damping) {
     if (config == nullptr || damping == nullptr) {
         return -1;

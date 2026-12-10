@@ -168,6 +168,7 @@ def run_engine(
     num_stokes=1,
     albedo=ALBEDO,
     modis=None,
+    ladder_orders=0,
 ):
     """Radiance [wavelength, ray] (num_stokes = 1) or [wavelength, ray, stokes] (num_stokes = 3)
     for optical properties written straight into the storage.
@@ -182,7 +183,8 @@ def run_engine(
     num_streams).  earth_radius_m sets the planet radius (1e9 m approximates plane-parallel
     geometry for "cc").  With num_stokes = 3 the optics' greek moments (zero if absent)
     are written too; albedo is the Lambertian surface albedo, unless modis = (isotropic,
-    volumetric, geometric) makes the surface a MODIS BRDF.
+    volumetric, geometric) makes the surface a MODIS BRDF.  ladder_orders sets
+    Config.curved_column_ladder_orders for "cc".
     Returns (radiance, wall seconds including engine construction).
     """
     config = sk.Config()
@@ -207,6 +209,7 @@ def run_engine(
         config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
     elif source == "cc":
         config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
+        config.curved_column_ladder_orders = ladder_orders
     elif source == "none":
         config.multiple_scatter_source = sk.MultipleScatterSource.NoSource
     else:

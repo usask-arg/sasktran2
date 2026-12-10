@@ -523,6 +523,18 @@ namespace sasktran2 {
             m_successive_orders_anderson_depth = depth;
         }
 
+        /** Ladder orders of the curved-column source: 0 (the default)
+         *  solves independent columns with exact-angle forcing; n > 0 uses
+         *  column forcing plus n orders of the horizontal-transport
+         *  correction (docs/specs/2026-12-09-curved-column-2d-ladder-
+         *  design.md, section 4).  Scalar only, without derivatives. */
+        int curved_column_ladder_orders() const {
+            return m_curved_column_ladder_orders;
+        }
+        void set_curved_column_ladder_orders(int orders) {
+            m_curved_column_ladder_orders = orders;
+        }
+
         /** Fixed-point damping in the interval (0, 1]. */
         double successive_orders_damping() const {
             return m_successive_orders_damping;
@@ -867,6 +879,7 @@ namespace sasktran2 {
         double m_successive_orders_relative_tolerance = 1.0e-6;
         double m_successive_orders_absolute_tolerance = 1.0e-12;
         int m_successive_orders_anderson_depth = 3;
+        int m_curved_column_ladder_orders = 0;
         double m_successive_orders_damping = 1.0;
         bool m_successive_orders_reduced_horizon_quadrature = true;
         bool m_successive_orders_legacy_interpolation = false;

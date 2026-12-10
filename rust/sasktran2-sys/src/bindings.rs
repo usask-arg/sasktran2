@@ -865,6 +865,18 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sk_config_get_curved_column_ladder_orders(
+        config: *mut Config,
+        orders: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sk_config_set_curved_column_ladder_orders(
+        config: *mut Config,
+        orders: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sk_config_get_successive_orders_damping(
         config: *mut Config,
         damping: *mut f64,

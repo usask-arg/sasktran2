@@ -271,6 +271,37 @@ namespace sasktran2::curved_column {
         /** Increases with every build(). */
         long build_count() const { return m_build_count; }
 
+        // Ladder correction (column_ladder.cpp; num_stokes = 1 only, else
+        // std::logic_error).  See docs/specs/2026-12-09-curved-column-2d-
+        // ladder-design.md, section 4.
+
+        /** solve() with column forcing: the singly scattered radiance is the
+         *  sweep of the moment source s_l^m = c_l^m(cos_sza) ssa beta_l T
+         *  (forcing_coefficients()) instead of its exact-angle path integral
+         *  (main spec 3.6), the zeroth-order problem of the ladder series.
+         *  If node_radiance is not null, (*node_radiance)[m](slot, k) is the
+         *  whole diffuse radiance of mode m and column k at every node. */
+        void solve_column_forcing(
+            const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+            const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+            std::vector<ColumnSolution>& solutions,
+            std::vector<RowMatrix>* node_radiance) const;
+
+        /** The diffuse field driven by a streaming source E given at the
+         *  nodes, linear in path length between them and not multiplied by
+         *  the extinction (dI/dt = -k (I - J) + E): source[m](slot, c) for
+         *  the modes m < min(source.size(), num_legendre()).  Sets
+         *  solutions[c] for those modes (psi and, for the modes with a
+         *  surface, ground) and, if node_radiance is not null, the whole
+         *  radiance of the field at the nodes as in solve_column_forcing(). */
+        void solve_node_source(const std::vector<RowMatrix>& source,
+                               std::vector<ColumnSolution>& solutions,
+                               std::vector<RowMatrix>* node_radiance) const;
+
+        /** sqrt(1 - mu^2) / r of the node in every slot, the row index of
+         *  node radiances. */
+        Eigen::VectorXd slot_streaming() const;
+
         /** Modes with surface unknowns: min(brdf.size(), num_legendre()). */
         int num_surface_modes() const { return m_surface_modes; }
         /** R_m(c, c') = pi (1 + delta_m0) w_c' mu_c' rho_m(mu_c', mu_c):
@@ -512,6 +543,13 @@ namespace sasktran2::curved_column {
                                 std::vector<double>& beta) const;
         /** Number of orders of mode m that are sources (below the cap). */
         int num_source_orders(int m) const;
+        /** The node radiance of the field with moments u (rows of the
+         *  solution space of mode m, surface rows last) plus the extra
+         *  moment sources first (empty: none, else [N * (L - m), cols]) and
+         *  the surface boundary extra (empty: none). */
+        void field_radiance(int m, const Eigen::MatrixXd& u,
+                            const Eigen::MatrixXd& first,
+                            const RowMatrix& extra, RowMatrix& radiance) const;
 
         const RaySet& m_rays;
         int m_num_stokes;

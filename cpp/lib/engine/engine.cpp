@@ -32,7 +32,9 @@ template <int NSTOKES> void Sasktran2<NSTOKES>::initialize() {
             (m_config.multiple_scatter_source() !=
                  sasktran2::Config::MultipleScatterSource::none &&
              m_config.multiple_scatter_source() !=
-                 sasktran2::Config::MultipleScatterSource::successive_orders) ||
+                 sasktran2::Config::MultipleScatterSource::successive_orders &&
+             m_config.multiple_scatter_source() !=
+                 sasktran2::Config::MultipleScatterSource::curved_column) ||
             (m_config.emission_source() !=
                  sasktran2::Config::EmissionSource::none &&
              m_config.emission_source() !=
@@ -42,8 +44,9 @@ template <int NSTOKES> void Sasktran2<NSTOKES>::initialize() {
             throw std::invalid_argument(
                 "Geometry2D currently supports exact and table single "
                 "scattering, "
-                "successive-orders multiple scattering, occultation, "
-                "standard emission, and volume emission rate sources");
+                "successive-orders and curved-column multiple scattering, "
+                "occultation, standard emission, and volume emission rate "
+                "sources");
         }
         if (!m_viewing_geometry.flux_observers().empty()) {
             throw std::invalid_argument(
@@ -196,6 +199,18 @@ template <int NSTOKES> void Sasktran2<NSTOKES>::construct_source_terms() {
 #else
             throw std::invalid_argument(
                 "Geometry2D successive orders requires Rust support");
+#endif
+        }
+        if (m_config.multiple_scatter_source() ==
+            sasktran2::Config::MultipleScatterSource::curved_column) {
+#ifdef SKTRAN_RUST_SUPPORT
+            m_source_terms.emplace_back(
+                sasktran2::curved_column::make_curved_column_source_2d<NSTOKES>(
+                    *m_raytracer_2d, *m_geometry_2d));
+            m_los_source_terms.push_back(m_source_terms.back().get());
+#else
+            throw std::invalid_argument(
+                "Geometry2D curved column requires Rust support");
 #endif
         }
         for (auto& source : m_source_terms) {

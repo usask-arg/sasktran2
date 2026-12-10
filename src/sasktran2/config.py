@@ -575,6 +575,22 @@ class Config:
         self._config.successive_orders_anderson_depth = value
 
     @property
+    def curved_column_ladder_orders(self) -> int:
+        """Horizontal-transport correction orders for ``CurvedColumn``.
+
+        0 (the default) solves independent columns with the singly scattered
+        radiance at its exact scattering angle. ``n > 0`` starts from column
+        forcing and adds ``n`` orders of the ladder correction, which couples
+        neighbouring solar zenith angles (1D) or horizontal positions
+        (``Geometry2D``). Scalar calculations without derivatives only.
+        """
+        return self._config.curved_column_ladder_orders
+
+    @curved_column_ladder_orders.setter
+    def curved_column_ladder_orders(self, value: int):
+        self._config.curved_column_ladder_orders = value
+
+    @property
     def successive_orders_damping(self) -> float:
         """Fixed-point damping for ``SuccessiveOrders`` in ``(0, 1]``."""
         return self._config.successive_orders_damping

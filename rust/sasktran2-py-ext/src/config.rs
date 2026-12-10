@@ -540,6 +540,19 @@ impl PyConfig {
     }
 
     #[getter]
+    fn curved_column_ladder_orders(&self) -> PyResult<usize> {
+        self.config.curved_column_ladder_orders().into_pyresult()
+    }
+
+    #[setter]
+    fn set_curved_column_ladder_orders(&mut self, orders: usize) -> PyResult<()> {
+        self.config
+            .with_curved_column_ladder_orders(orders)
+            .into_pyresult()?;
+        Ok(())
+    }
+
+    #[getter]
     fn successive_orders_damping(&self) -> PyResult<f64> {
         self.config.successive_orders_damping().into_pyresult()
     }

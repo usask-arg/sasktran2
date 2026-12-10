@@ -125,6 +125,7 @@ class Engine:
                 not in (
                     sk.MultipleScatterSource.NoSource,
                     sk.MultipleScatterSource.SuccessiveOrders,
+                    sk.MultipleScatterSource.CurvedColumn,
                 )
                 or config.emission_source
                 not in (
@@ -135,9 +136,9 @@ class Engine:
             ):
                 msg = (
                     "Geometry2D Engine currently supports exact and table single "
-                    "scattering, successive-orders multiple scattering, "
-                    "occultation, standard emission, and volume emission rate "
-                    "sources"
+                    "scattering, successive-orders and curved-column multiple "
+                    "scattering, occultation, standard emission, and volume "
+                    "emission rate sources"
                 )
                 raise NotImplementedError(msg)
             if viewing_geometry.flux_observers:
