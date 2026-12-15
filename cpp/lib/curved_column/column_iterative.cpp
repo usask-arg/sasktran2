@@ -419,8 +419,10 @@ namespace sasktran2::curved_column {
         std::vector<double> minus_power(M + 3);
         std::vector<double> plus_power(M + 3);
         auto run = [&](auto derivatives) {
-            constexpr bool DERIV = decltype(derivatives)::value;
-            const int nsets = DERIV ? num_sets : 1;
+            // a type, not a constexpr local: MSVC rejects the latter in
+            // if constexpr within a generic lambda (C2131)
+            using Deriv = decltype(derivatives);
+            const int nsets = Deriv::value ? num_sets : 1;
             // segment s's tables of the modes from first_mode on are zero
             auto zero_modes = [&](int s, int first_mode) {
                 for (int set = 0; set < nsets; ++set) {
@@ -462,7 +464,7 @@ namespace sasktran2::curved_column {
                     double g0 = 0.0;
                     double g1 = 0.0;
                     size_t first_set = 0;
-                    if constexpr (DERIV) {
+                    if constexpr (Deriv::value) {
                         const double f = m_sub_frac[q];
                         const double e = m_sub_efrac[q];
                         dc_lo = m_sub_dc[q] * (1.0 - f);
@@ -475,7 +477,7 @@ namespace sasktran2::curved_column {
                     // derivatives, of the two sets of this sub-step
                     auto deposit = [&](int kind, size_t index, double value) {
                         double* base = acc.data() + kind * stride + index;
-                        if constexpr (DERIV) {
+                        if constexpr (Deriv::value) {
                             const double lo = dc_lo * value - base[0];
                             const double hi = dc_hi * value - base[stride];
                             double* d0 = base + first_set;
@@ -512,7 +514,7 @@ namespace sasktran2::curved_column {
                         double* out_lo =
                             acc.data() + static_cast<size_t>(i) * M;
                         double* out_hi = out_lo + stride;
-                        if constexpr (DERIV) {
+                        if constexpr (Deriv::value) {
                             double* d0_lo = out_lo + first_set;
                             double* d0_hi = d0_lo + stride;
                             double* d1_lo = d0_lo + set_stride;

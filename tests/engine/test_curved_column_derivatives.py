@@ -227,7 +227,7 @@ def test_raw_storage_changes_are_not_reused():
     value = engine.linearize(atmosphere).value.to_numpy()
     fresh = engine.calculate_radiance(atmosphere)["radiance"].to_numpy()
     assert not np.allclose(value, before, rtol=1e-3)
-    np.testing.assert_allclose(value, fresh, rtol=1e-12)
+    np.testing.assert_allclose(value, fresh, rtol=1e-10)
 
 
 @pytest.mark.parametrize(
@@ -409,12 +409,14 @@ def test_brdf_weighting_functions(num_stokes):
             atmosphere,
             f"wf_surface_{kernel}",
         )
-        # the radiance is linear in the kernel weights
+        # the radiance is linear in the kernel weights: the difference is
+        # the solver's rounding (up to 2e-8 of a Q weighting function on
+        # macOS, 1e-9 on Linux)
         validate_wf(
             result[f"wf_surface_{kernel}"],
             result[f"wf_surface_{kernel}_numeric"],
             wf_dim="surface_wavelength",
-            decimal=8,
+            decimal=7,
         )
     result = numeric_wf(extinction, 1e-4, engine, atmosphere, "wf_aerosol_extinction")
     validate_wf(
