@@ -975,10 +975,14 @@ namespace sasktran2::curved_column {
             std::array<double, (FW > 0 ? FW : 1)> fixed_path{};
             double* path = FW > 0 ? fixed_path.data() : heap.data();
             const int w = FW > 0 ? FW : width;
+            // types, not the constexpr locals: MSVC rejects those as
+            // template arguments in a nested lambda (C2672)
+            using Fs = decltype(fs);
+            using Fc = decltype(fc);
             auto deposit = [&](int node) {
                 const int slot = m_node_slot[node];
                 const int level = m_slot_level[slot];
-                deposit_moments<FS, FC>(
+                deposit_moments<Fs::value, Fc::value>(
                     components, cols, num_orders, m_slot_half_weight(slot),
                     node_p.row(slot).data(),
                     vector ? m_node_r[m].row(slot).data() : nullptr,
@@ -1061,10 +1065,14 @@ namespace sasktran2::curved_column {
             std::array<double, (FW > 0 ? FW : 1)> fixed_bar{};
             double* path_bar = FW > 0 ? fixed_bar.data() : heap.data();
             const int w = FW > 0 ? FW : width;
+            // types, not the constexpr locals: MSVC rejects those as
+            // template arguments in a nested lambda (C2672)
+            using Fs = decltype(fs);
+            using Fc = decltype(fc);
             auto gather = [&](int node) {
                 const int slot = m_node_slot[node];
                 const int level = m_slot_level[slot];
-                gather_moments<FS, FC>(
+                gather_moments<Fs::value, Fc::value>(
                     components, cols, num_orders, m_slot_half_weight(slot),
                     node_p.row(slot).data(),
                     vector ? m_node_r[m].row(slot).data() : nullptr,
