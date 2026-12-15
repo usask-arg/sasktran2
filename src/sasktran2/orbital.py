@@ -865,6 +865,8 @@ class OrbitalPlaneEngine(Engine):
     """
 
     _engine: PyOrbitalPlaneEngine
+    # Radiance-only calculations use group atmospheres without derivatives.
+    _radiance_only_computes_derivatives = False
 
     def __init__(
         self,

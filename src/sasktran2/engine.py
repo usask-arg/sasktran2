@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -86,6 +87,10 @@ class _LinearizationRegistry:
 
 class Engine:
     _engine: PyEngine
+    # A radiance-only calculation (calculate_radiance(..., derivatives=False))
+    # on a derivative-enabled atmosphere still carries the atmosphere's
+    # derivatives through every source; only the output is skipped.
+    _radiance_only_computes_derivatives = True
 
     def __init__(
         self,
@@ -221,7 +226,11 @@ class Engine:
             The default follows ``atmosphere.calculate_derivatives``. Set this
             to ``False`` for a radiance-only calculation without derivative
             output allocations while retaining a derivative-enabled atmosphere
-            for later JVP or VJP calls.
+            for later JVP or VJP calls. The sources still carry that
+            atmosphere's derivatives internally, so this costs about as much
+            as a calculation with derivatives (a warning is logged once per
+            engine); repeated radiance-only calculations are faster with an
+            atmosphere constructed with ``calculate_derivatives=False``.
 
         Returns
         -------
@@ -233,6 +242,21 @@ class Engine:
         elif not isinstance(derivatives, bool | np.bool_):
             msg = "derivatives must be a boolean or None"
             raise TypeError(msg)
+        if (
+            not derivatives
+            and atmosphere.calculate_derivatives
+            and self._radiance_only_computes_derivatives
+            and not getattr(self, "_warned_radiance_only_derivatives", False)
+        ):
+            self._warned_radiance_only_derivatives = True
+            logging.warning(
+                "calculate_radiance(..., derivatives=False) with an atmosphere "
+                "constructed with calculate_derivatives=True still computes the "
+                "derivatives internally and costs about as much as a calculation "
+                "with them; for radiance-only calculations, construct the "
+                "atmosphere with calculate_derivatives=False (logged once per "
+                "engine)"
+            )
         result, _ = self._calculate_radiance(
             atmosphere, include_derivatives=bool(derivatives)
         )
