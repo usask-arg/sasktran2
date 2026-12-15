@@ -275,7 +275,7 @@ class Config:
             Solves the diffuse field of every solar zenith angle column on
             straight rays of constant impact parameter with one shared operator
             per wavelength: spherical shells, independent solar-zenith-angle
-            columns (the coupling between columns is neglected).
+            columns (coupled only by ``curved_column_ladder_orders``).
 
             ``num_sza`` sets the number of columns. With the default of 1, limb
             rays are off by several percent of the multiple-scatter signal; use
@@ -304,15 +304,25 @@ class Config:
             coefficients (a1, a2, a3, b1), at several times the cost of
             ``num_stokes`` = 1.
 
+            Geometry: spherical ``Geometry1D``; ``Geometry2D`` and
+            ``OrbitalPlaneEngine``, where the columns lie along the plane at
+            the horizontal positions the lines of sight cross, each with the
+            optics, surface and solar zenith angle of its own place. Surfaces:
+            any BRDF, and a spatially varying Lambertian albedo in 2D.
+            ``curved_column_ladder_orders`` adds horizontal transport between
+            the columns and ``curved_column_altitude_grid_m`` solves on
+            coarser levels than the atmosphere's.
+
             Derivatives: weighting functions (``derivatives=True``) and the
             native JVP and VJP of ``Engine.linearize`` are exact for the
             model as computed (the number of quadrature steps per ray segment
-            and the SZA grid are held fixed). The weighting functions take
-            one adjoint solve per line of sight and Stokes component, so with
-            many lines of sight ``Engine.linearize`` is much cheaper.
+            and the column grid are held fixed), in 1D and 2D. The weighting
+            functions take an adjoint solve per line of sight and Stokes
+            component, so with many lines of sight ``Engine.linearize`` is
+            much cheaper. With ``curved_column_ladder_orders`` > 0 there are
+            no derivatives.
 
-            Rejected: non-spherical geometry, ``Geometry2D``,
-            a non-Lambertian or spatially varying surface and flux observers.
+            Rejected: non-spherical geometry and flux observers.
             Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
             diffuse rays and the solar paths of this source are straight (the
             single-scatter source still applies ``solar_refraction``).
@@ -339,7 +349,7 @@ class Config:
             Solves the diffuse field of every solar zenith angle column on
             straight rays of constant impact parameter with one shared operator
             per wavelength: spherical shells, independent solar-zenith-angle
-            columns (the coupling between columns is neglected).
+            columns (coupled only by ``curved_column_ladder_orders``).
 
             ``num_sza`` sets the number of columns. With the default of 1, limb
             rays are off by several percent of the multiple-scatter signal; use
@@ -368,15 +378,25 @@ class Config:
             coefficients (a1, a2, a3, b1), at several times the cost of
             ``num_stokes`` = 1.
 
+            Geometry: spherical ``Geometry1D``; ``Geometry2D`` and
+            ``OrbitalPlaneEngine``, where the columns lie along the plane at
+            the horizontal positions the lines of sight cross, each with the
+            optics, surface and solar zenith angle of its own place. Surfaces:
+            any BRDF, and a spatially varying Lambertian albedo in 2D.
+            ``curved_column_ladder_orders`` adds horizontal transport between
+            the columns and ``curved_column_altitude_grid_m`` solves on
+            coarser levels than the atmosphere's.
+
             Derivatives: weighting functions (``derivatives=True``) and the
             native JVP and VJP of ``Engine.linearize`` are exact for the
             model as computed (the number of quadrature steps per ray segment
-            and the SZA grid are held fixed). The weighting functions take
-            one adjoint solve per line of sight and Stokes component, so with
-            many lines of sight ``Engine.linearize`` is much cheaper.
+            and the column grid are held fixed), in 1D and 2D. The weighting
+            functions take an adjoint solve per line of sight and Stokes
+            component, so with many lines of sight ``Engine.linearize`` is
+            much cheaper. With ``curved_column_ladder_orders`` > 0 there are
+            no derivatives.
 
-            Rejected: non-spherical geometry, ``Geometry2D``,
-            a non-Lambertian or spatially varying surface and flux observers.
+            Rejected: non-spherical geometry and flux observers.
             Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
             diffuse rays and the solar paths of this source are straight (the
             single-scatter source still applies ``solar_refraction``).
