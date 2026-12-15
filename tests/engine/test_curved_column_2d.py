@@ -201,8 +201,10 @@ def test_ladder_rejects_derivatives():
     atmosphere.storage.ssa[:, 0] = optics[0]["ssa"]
     atmosphere.leg_coeff.a1[:3, :, 0] = optics[0]["beta"].T
     engine = sk.Engine(config, geometry, viewing)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(NotImplementedError, match="radiance only"):
         engine.calculate_radiance(atmosphere)
+    with pytest.raises(NotImplementedError, match="linearization"):
+        engine.linearize(atmosphere)
 
 
 def test_ladder_rejects_polarisation():

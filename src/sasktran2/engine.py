@@ -197,6 +197,11 @@ class Engine:
         self._config = config
         self._geometry = geometry
         self._viewing_geometry = viewing_geometry
+        # recorded now: the native engine has its own copy of the config
+        self._curved_column_ladder = (
+            config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
+            and config.curved_column_ladder_orders > 0
+        )
 
     def calculate_radiance(
         self,
@@ -651,6 +656,18 @@ class Engine:
         include_derivatives: bool = True,
     ) -> tuple[xr.Dataset, dict[str, _ParameterSpec]]:
         self._validate_atmosphere_geometry(atmosphere)
+        # The native source rejects any derivative-enabled atmosphere, even
+        # for a radiance-only call, and its reason only reaches the log.
+        if (
+            getattr(self, "_curved_column_ladder", False)
+            and atmosphere.calculate_derivatives
+        ):
+            msg = (
+                "curved_column_ladder_orders computes radiance only: construct "
+                "the atmosphere with calculate_derivatives=False or set "
+                "curved_column_ladder_orders = 0"
+            )
+            raise NotImplementedError(msg)
 
         if internal_atmosphere is None:
             internal_atmosphere = atmosphere.internal_object()

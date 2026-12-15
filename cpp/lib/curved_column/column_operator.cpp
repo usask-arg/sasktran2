@@ -299,6 +299,16 @@ namespace sasktran2::curved_column {
         }
     }
 
+    void ColumnOperator::release_tables() {
+        m_built = false;
+        std::vector<std::vector<double>>().swap(m_tables);
+        std::vector<int>().swap(m_table_orders);
+        std::vector<std::vector<std::vector<double>>>().swap(
+            m_derivative_tables);
+        std::vector<double>().swap(m_iso_derivative);
+        std::vector<double>().swap(m_seg_g);
+    }
+
     void ColumnOperator::build(const ColumnOptics& optics) {
         const int n = m_rays.num_levels();
         const bool vector = m_num_stokes == 3;

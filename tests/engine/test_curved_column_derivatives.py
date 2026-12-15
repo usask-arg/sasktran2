@@ -213,6 +213,23 @@ def test_native_products_match_jacobian_and_finite_differences(
     np.testing.assert_allclose(jvp.values, finite_difference, atol=2.0e-6 * scale)
 
 
+def test_raw_storage_changes_are_not_reused():
+    """Raw storage changed in place leaves the revision at 0: the source
+    must recompute rather than reuse the tables of the last calculation."""
+    config = _config(num_threads=2)
+    config.threading_model = sk.ThreadingModel.Wavelength
+    geometry = _geometry()
+    atmosphere = _atmosphere(geometry, config, calculate_derivatives=True)
+    engine = sk.Engine(config, geometry, _viewing_geometry())
+    before = engine.calculate_radiance(atmosphere)["radiance"].to_numpy()
+    assert atmosphere.revision == 0
+    atmosphere.storage.ssa[:] *= 0.5
+    value = engine.linearize(atmosphere).value.to_numpy()
+    fresh = engine.calculate_radiance(atmosphere)["radiance"].to_numpy()
+    assert not np.allclose(value, before, rtol=1e-3)
+    np.testing.assert_allclose(value, fresh, rtol=1e-12)
+
+
 @pytest.mark.parametrize(
     "threading_model",
     [sk.ThreadingModel.Wavelength, sk.ThreadingModel.Source],

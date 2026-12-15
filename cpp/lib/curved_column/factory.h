@@ -15,7 +15,7 @@ namespace sasktran2 {
 
 namespace sasktran2::curved_column {
     /** Constructs the curved-column multiple-scatter source.  Throws
-     *  std::invalid_argument for NSTOKES != 1 or non-spherical geometry. */
+     *  std::invalid_argument for non-spherical geometry. */
     template <int NSTOKES>
     std::unique_ptr<SourceTermInterface<NSTOKES>> make_curved_column_source(
         const sasktran2::raytracing::RayTracerBase& raytracer,

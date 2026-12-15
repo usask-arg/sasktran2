@@ -41,6 +41,17 @@ across a coarse level interval, a bias of +0.05 to 0.1 % over 5 to 27 km in
 that scene. A cubic interpolation of the source along the lines of sight took
 only 0.03 to 0.04 percentage points off it and was not kept.
 
+Nor were sub-steps cut at the extinction altitudes a segment crosses (so
+that no sub-step straddles a kink of the extinction profile when a level
+interval holds several atmosphere layers). Against 1 km levels they moved
+the coarse levels further away (aerosol, max / rms: 0.196 / 0.070 % to
+0.221 / 0.084 % at 27 levels, 0.73 / 0.30 % to 0.82 / 0.35 % at 14; Rayleigh
+within 0.01 percentage points), left thin aerosol layers as they were (σ =
+700 and 500 m on 23 levels: 0.73 and 2.6 % of I before, 0.79 and 2.4 %
+after) and cost 5 to 7 % of
+the CPU of a `linearize` at 27 levels. The quadrature across a kink is not
+what limits coarse levels; the source's linear interpolation is.
+
 ## 3. The operator with an extinction grid
 
 `ColumnOperator::set_extinction_altitudes(x)` sets the extinction altitudes
@@ -163,6 +174,12 @@ one VJP for extinction, ssa and moments, median of 3 (a shared machine, about
 | 66 (1 km) | 0.49 s / 3.10 s | 1.27 s / 8.48 s | 1.93 GB |
 | 27 (2.5 km) | 0.25 s / 1.44 s | 0.58 s / 4.02 s | 1.39 GB |
 | 23 (2.95 km) | 0.23 s / 1.35 s | 0.54 s / 3.61 s | 1.36 GB |
+
+Since then the 2D source frees each operator's tables after every pass
+(`ColumnOperator::release_tables()`; section 8 of the 2D derivatives spec).
+Measured back to back on the same build: peak memory 1.93 to 1.47 GB at 66
+levels, at 3 % more CPU for a `linearize` and within 1 % for a VJP; 1.17 GB
+at 27 levels.
 
 The 1D radiance runs of the accuracy table (48 lines of sight) take 70 ms at
 66 levels, 24 ms at 27 and 21 ms at 23. Single scatter and the integration

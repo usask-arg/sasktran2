@@ -93,13 +93,7 @@ def _calculate(cos_sza, saa, rays, basis, multiple_scatter):
     for ray in rays:
         viewing_geo.add_ray(ray)
 
-    # The curved column computes no derivatives
-    atmosphere = sk.Atmosphere(
-        geometry,
-        config,
-        wavelengths_nm=np.array([600.0]),
-        calculate_derivatives=not curved_column,
-    )
+    atmosphere = sk.Atmosphere(geometry, config, wavelengths_nm=np.array([600.0]))
     sk.climatology.us76.add_us76_standard_atmosphere(atmosphere)
     atmosphere["rayleigh"] = sk.constituent.Rayleigh()
     atmosphere["surface"] = sk.constituent.LambertianSurface(0.3)

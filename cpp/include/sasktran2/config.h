@@ -66,8 +66,10 @@ namespace sasktran2 {
          *  'curved_column' solves the diffuse field of each solar zenith angle
          * column on straight rays of constant impact parameter, sharing one
          * operator between all columns: spherical shells, independent
-         * solar-zenith-angle columns (the coupling between columns is
-         * neglected).  num_do_sza sets the number of columns; with 1, limb
+         * solar-zenith-angle columns (coupled only by
+         * curved_column_ladder_orders).  In Geometry2D the columns lie along
+         * the plane, each with the optics, surface and solar zenith angle of
+         * its place.  num_do_sza sets the number of columns; with 1, limb
          * rays are off by several percent of the multiple-scatter signal, so
          * use 5 or more.  num_do_streams caps the Legendre orders that
          * scatter the diffuse field again (higher orders still enter the
@@ -78,11 +80,10 @@ namespace sasktran2 {
          * field uses the scaled optics and only the orders below it.
          * NSTOKES = 3 solves for (I, Q, U) with the full Greek
          * coefficients, at several times the cost of NSTOKES = 1.
-         * Supports weighting functions and the native JVP and VJP; the
-         * weighting functions take one adjoint per line of sight and Stokes
-         * component.  Rejects non-spherical geometry, Geometry2D, a
-         * non-Lambertian or spatially varying surface and flux observers.
-         * Ignores
+         * Supports any BRDF, weighting functions and the native JVP and VJP
+         * (not with the ladder); the weighting functions take one adjoint per
+         * line of sight and Stokes component.  Rejects non-spherical geometry
+         * and flux observers.  Ignores
          * solar_refraction and multiple_scatter_refraction: its diffuse rays
          * and solar paths are straight (the single-scatter source still applies
          * solar_refraction).

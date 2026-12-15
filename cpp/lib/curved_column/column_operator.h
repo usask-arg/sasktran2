@@ -58,7 +58,8 @@ namespace sasktran2::curved_column {
         /** psi[m](level, (l - m) * S_m + s): moments of the diffuse radiance,
          *  S_m = ColumnOperator::num_components(m) Stokes components s (I, Q,
          *  U) per order.  psi_l^m = 1/2 int Pi_l^m(mu) (I, Q, U)^m(mu) dmu,
-         *  with I and Q of mode m on cos(m phi) and U on sin(m phi). */
+         *  with I and Q of mode m on cos(m phi) and U on -sin(m phi), phi
+         *  the propagation azimuth (pi: the solar forward direction). */
         std::vector<Eigen::MatrixXd> psi;
         /** ground[m](c): diffuse I of mode m reaching the surface along core
          *  ray c (its ground_in node), for the modes with a surface
@@ -155,6 +156,12 @@ namespace sasktran2::curved_column {
          *  that (e.g. out of memory), solve() throws until a build succeeds.
          */
         void build(const ColumnOptics& optics);
+
+        /** Frees the radiance and derivative tables, most of a built
+         *  operator's memory, and leaves it unbuilt: solves throw until the
+         *  next build(), which allocates them again.  For callers that build
+         *  before every use (Geometry2D builds each column itself). */
+        void release_tables();
 
         int num_stokes() const { return m_num_stokes; }
 

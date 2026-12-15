@@ -420,10 +420,13 @@ int sk_config_get_curved_column_altitude_grid_m(Config* config,
         return -1;
     }
     const auto& configured_grid = config->impl.curved_column_altitude_grid_m();
-    if (!configured_grid.empty() && altitude_grid_m == nullptr) {
-        return -1;
+    if (!configured_grid.empty()) {
+        if (altitude_grid_m == nullptr) {
+            return -1;
+        }
+        std::copy(configured_grid.begin(), configured_grid.end(),
+                  altitude_grid_m);
     }
-    std::copy(configured_grid.begin(), configured_grid.end(), altitude_grid_m);
     return 0;
 }
 

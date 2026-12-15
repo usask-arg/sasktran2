@@ -326,9 +326,10 @@ namespace sasktran2::curved_column {
                                      sasktran2::WavelengthBlockDual<NSTOKES>&
                                          block_source) const override;
 
+            /** Every mode, except with the ladder (no derivatives). */
             bool supports_linearization(
                 sasktran2::LinearizationMode) const override {
-                return true;
+                return m_ladder_orders == 0;
             }
 
             void calculate_jvp(
@@ -627,10 +628,13 @@ namespace sasktran2::curved_column {
             /** True if the storage's tables are those of wavelidx and the
              *  current atmosphere: one whose native state is unchanged
              *  (Atmosphere::revision(), which users of the raw storage
-             *  must advance with mark_changed()). */
+             *  must advance with mark_changed()).  Revision 0 is never
+             *  current: an atmosphere that is not tracked (raw storage
+             *  changed in place) is recomputed, as for successive orders. */
             bool current_tables(const ThreadStorage& storage,
                                 int wavelidx) const {
-                return storage.wavelength == wavelidx &&
+                return m_atmosphere->revision() != 0 &&
+                       storage.wavelength == wavelidx &&
                        storage.atmosphere_id == m_atmosphere->instance_id() &&
                        storage.atmosphere_revision ==
                            m_atmosphere->revision() &&
@@ -1593,6 +1597,9 @@ namespace sasktran2::curved_column {
             storage.num_legendre = max_legendre;
             prepare_functions(storage);
             storage.adjoint_work.build = -1;
+            // every pass builds each column again: the last column's
+            // tables would only hold memory until then
+            storage.op->release_tables();
             storage.ground.setZero();
             reflect(storage.surface.los, storage.solutions, storage.ground);
             if (tangent != nullptr) {
@@ -3337,6 +3344,7 @@ namespace sasktran2::curved_column {
                                Eigen::MatrixXd(ground_bar.col(k)),
                                native_gradient.leftCols(1));
             }
+            storage.op->release_tables();
         }
 
         template <int NSTOKES>
@@ -3463,6 +3471,7 @@ namespace sasktran2::curved_column {
                     }
                 }
             }
+            storage.op->release_tables();
         }
 
         template <int NSTOKES>

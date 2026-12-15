@@ -340,3 +340,14 @@ What remains:
 - **Keeping each column's operator** from the radiance pass with derivative
   tables would save the VJP's rebuild (up to 22 % of the CPU), at one
   operator per column (section 7).
+
+**Memory, later.** The derivative tables kept between builds (above) stayed
+allocated between passes too: every group engine of an orbit held its
+operators' tables, 25 groups of about 33 MB at 66 levels. The 2D source now
+frees an operator's tables after each pass (`calculate_2d`, the 2D
+`finalize_vjp` and `jacobian_2d` call `ColumnOperator::release_tables()`);
+within a pass the columns still share them. On the synthetic orbit with 8
+threads, measured back to back on the same build: peak memory 1.93 GB to
+1.47 GB, `linearize` CPU 4.07 s to 4.22 s (+3 %), VJP CPU 10.9 s to 11.0 s,
+wall times unchanged within the noise. 1D keeps its tables: a JVP or VJP
+of the same atmosphere reuses them (`current_tables()`).

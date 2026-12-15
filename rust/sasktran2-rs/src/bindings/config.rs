@@ -1707,6 +1707,9 @@ mod tests {
         assert!(config.with_curved_column_altitude_grid_m(&[0.0]).is_err());
         config.with_curved_column_altitude_grid_m(&[]).unwrap();
         assert!(config.curved_column_altitude_grid_m().unwrap().is_empty());
+        assert_eq!(config.curved_column_ladder_orders().unwrap(), 0);
+        config.with_curved_column_ladder_orders(2).unwrap();
+        assert_eq!(config.curved_column_ladder_orders().unwrap(), 2);
         assert_eq!(
             config
                 .successive_orders_horizontal_angle_grid_radians()

@@ -19,9 +19,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
+
+#include <spdlog/spdlog.h>
 
 namespace sasktran2::curved_column {
     namespace {
@@ -33,11 +37,15 @@ namespace sasktran2::curved_column {
          *  own Krylov space.  x holds the initial guess (zero costs no
          *  application) and receives the solution; stops when every column's
          *  residual, as GMRES tracks it, is at most tolerance times its
-         *  right-hand side.  Returns the number of operator applications. */
+         *  right-hand side, or after max_applications (converged is then
+         *  false).  A column whose residual is not finite (a NaN or infinite
+         *  right-hand side) gets NaN rather than passing as converged.
+         *  Returns the number of operator applications. */
         template <class Apply>
         int block_gmres(const Apply& apply, const Eigen::MatrixXd& b,
                         Eigen::MatrixXd& x, double tolerance, int restart,
-                        int max_applications) {
+                        int max_applications, bool& converged) {
+            converged = true;
             const int rows = static_cast<int>(b.rows());
             const int cols = static_cast<int>(b.cols());
             Eigen::VectorXd target = tolerance * b.colwise().norm().transpose();
@@ -92,7 +100,11 @@ namespace sasktran2::curved_column {
                 bool any = false;
                 for (int k = 0; k < cols; ++k) {
                     const double beta = r.col(k).norm();
-                    active[k] = beta > target(k);
+                    if (!std::isfinite(beta)) {
+                        x.col(k).setConstant(
+                            std::numeric_limits<double>::quiet_NaN());
+                    }
+                    active[k] = std::isfinite(beta) && beta > target(k);
                     any = any || active[k];
                     g.col(k).setZero();
                     g(0, k) = beta;
@@ -101,6 +113,7 @@ namespace sasktran2::curved_column {
                                           : Eigen::VectorXd::Zero(rows);
                 }
                 if (!any || applications >= max_applications) {
+                    converged = !any;
                     return applications;
                 }
                 std::vector<int> used(cols, 0);
@@ -1289,6 +1302,19 @@ namespace sasktran2::curved_column {
 
         constexpr int kRestart = 40;
         constexpr int kMaxApplications = 400;
+
+        /** Logs, once per process, a solve that stopped at
+         *  kMaxApplications short of the tolerance. */
+        void warn_not_converged(bool converged) {
+            static std::atomic<bool> warned{false};
+            if (!converged && !warned.exchange(true)) {
+                spdlog::warn("curved_column: GMRES stopped after {} operator "
+                             "applications short of its tolerance; the "
+                             "multiple scatter may be inaccurate (reported "
+                             "once)",
+                             kMaxApplications);
+            }
+        }
     } // namespace
 
     Eigen::MatrixXd
@@ -1308,13 +1334,15 @@ namespace sasktran2::curved_column {
             b.row(i) = rhs.row(index[i]);
         }
         Eigen::MatrixXd x = Eigen::MatrixXd::Zero(b.rows(), cols);
+        bool converged = true;
         const int applications = block_gmres(
             [&](const Eigen::MatrixXd& v, Eigen::MatrixXd& w) {
                 apply_kernel(m, v, ns, w);
                 w = v - w;
             },
-            b, x, m_tolerance, kRestart, kMaxApplications);
+            b, x, m_tolerance, kRestart, kMaxApplications, converged);
         m_applications += applications;
+        warn_not_converged(converged);
         if (ns == lm) {
             return x; // the source space is every unknown
         }
@@ -1356,13 +1384,15 @@ namespace sasktran2::curved_column {
             ++m_applications;
         }
         Eigen::MatrixXd x = Eigen::MatrixXd::Zero(b.rows(), cols);
+        bool converged = true;
         const int applications = block_gmres(
             [&](const Eigen::MatrixXd& v, Eigen::MatrixXd& w) {
                 apply_kernel_transpose(m, v, ns, w);
                 w = v - w;
             },
-            b, x, m_tolerance, kRestart, kMaxApplications);
+            b, x, m_tolerance, kRestart, kMaxApplications, converged);
         m_applications += applications;
+        warn_not_converged(converged);
         Eigen::MatrixXd lambda = rhs;
         for (size_t i = 0; i < index.size(); ++i) {
             lambda.row(index[i]) = x.row(i);
