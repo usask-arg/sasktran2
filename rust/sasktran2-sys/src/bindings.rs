@@ -414,6 +414,15 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    #[doc = " @brief Takes the delta-M state of master at the given locations.\n\n For a storage gathered location by location (extinction, single scatter\n albedo, phase moments and derivative mappings) from master after master's\n delta-M scaling: copies the scaling fraction f, its derivatives, the scaled\n phase moment derivatives and the applied order, which that gather does not\n carry.  Call it after sk_atmosphere_storage_finalize_scattering_derivatives.\n\n @param storage the gathered storage\n @param master the storage it was gathered from (same Stokes count)\n @param locations master's location of each of storage's locations\n @param num_locations the number of storage's locations\n @return 0 on success, -1 for a null pointer, -2 for storages of different\n kinds, -3 for mismatched dimensions or derivative mappings"]
+    pub fn sk_atmosphere_storage_gather_delta_m(
+        storage: *mut AtmosphereStorage,
+        master: *mut AtmosphereStorage,
+        locations: *const ::std::os::raw::c_int,
+        num_locations: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sk_atmosphere_storage_set_zero(storage: *mut AtmosphereStorage)
         -> ::std::os::raw::c_int;
 }

@@ -632,6 +632,37 @@ int sk_atmosphere_storage_finalize_scattering_derivatives(
     return 0;
 }
 
+int sk_atmosphere_storage_gather_delta_m(AtmosphereStorage* storage,
+                                         AtmosphereStorage* master,
+                                         const int* locations,
+                                         int num_locations) {
+    if (storage == nullptr || master == nullptr || storage->impl == nullptr ||
+        master->impl == nullptr || num_locations < 0 ||
+        (locations == nullptr && num_locations > 0)) {
+        return -1;
+    }
+    const std::vector<int> gathered(locations, locations + num_locations);
+    try {
+        using Storage1 = sasktran2::atmosphere::AtmosphereGridStorageFull<1>;
+        using Storage3 = sasktran2::atmosphere::AtmosphereGridStorageFull<3>;
+        auto* local1 = dynamic_cast<Storage1*>(storage->impl.get());
+        auto* master1 = dynamic_cast<Storage1*>(master->impl.get());
+        auto* local3 = dynamic_cast<Storage3*>(storage->impl.get());
+        auto* master3 = dynamic_cast<Storage3*>(master->impl.get());
+        if (local1 && master1) {
+            local1->gather_delta_m(*master1, gathered);
+        } else if (local3 && master3) {
+            local3->gather_delta_m(*master3, gathered);
+        } else {
+            return -2;
+        }
+    } catch (const std::invalid_argument& e) {
+        spdlog::error("{}", e.what());
+        return -3;
+    }
+    return 0;
+}
+
 int sk_surface_set_zero(Surface* storage) {
     if (storage == nullptr) {
         return -1; // Error: storage is null

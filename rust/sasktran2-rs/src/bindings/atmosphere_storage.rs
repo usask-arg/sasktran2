@@ -160,6 +160,37 @@ impl AtmosphereStorage {
         }
     }
 
+    /// Takes the delta-M state of `master` at `locations` (master's location of each of
+    /// this storage's locations), for a storage gathered location by location from a
+    /// delta-M scaled `master`: the scaling fraction, its derivatives, the scaled phase
+    /// moment derivatives and the applied order.  Call after
+    /// `finalize_scattering_derivatives`.
+    pub fn gather_delta_m(&mut self, master: &AtmosphereStorage, locations: &[usize]) -> Result<()> {
+        let locations = locations
+            .iter()
+            .map(|&location| i32::try_from(location))
+            .collect::<std::result::Result<Vec<i32>, _>>()
+            .map_err(|_| anyhow!("location index does not fit in an int"))?;
+        let num_locations = i32::try_from(locations.len())
+            .map_err(|_| anyhow!("too many locations"))?;
+        let result = unsafe {
+            ffi::sk_atmosphere_storage_gather_delta_m(
+                self.storage,
+                master.storage,
+                locations.as_ptr(),
+                num_locations,
+            )
+        };
+        match result {
+            0 => Ok(()),
+            -2 => Err(anyhow!("delta-M gather between storages of different Stokes counts")),
+            -3 => Err(anyhow!(
+                "delta-M gather with mismatched dimensions or derivative mappings"
+            )),
+            code => Err(anyhow!("delta-M gather failed (error code {code})")),
+        }
+    }
+
     /// Sets the storage to zero, done on the c++ side
     pub fn set_zero(&mut self) {
         unsafe {

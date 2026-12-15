@@ -2133,6 +2133,14 @@ fn update_group_atmosphere(
         // after every volume gather so both group membership and copied phase
         // coefficients follow the current atmospheric state.
         local.storage.finalize_scattering_derivatives();
+        // Delta-M scales the master in place, so the rows gathered above are
+        // already scaled; the scaling fraction, its derivatives, the scaled
+        // phase-moment derivatives (just rebuilt unscaled from the mappings)
+        // and the applied order are not, and the sources need them.
+        local
+            .storage
+            .gather_delta_m(&master.storage, local_indices)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     }
     for name in &signature.surface_mappings {
         if lambertian_surface.and_then(|surface| surface.derivative_name.as_ref()) == Some(name) {

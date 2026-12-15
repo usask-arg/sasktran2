@@ -120,6 +120,27 @@ int sk_atmosphere_storage_get_derivative_mapping_name(
 int sk_atmosphere_storage_finalize_scattering_derivatives(
     AtmosphereStorage* storage);
 
+/**
+ * @brief Takes the delta-M state of master at the given locations.
+ *
+ * For a storage gathered location by location (extinction, single scatter
+ * albedo, phase moments and derivative mappings) from master after master's
+ * delta-M scaling: copies the scaling fraction f, its derivatives, the scaled
+ * phase moment derivatives and the applied order, which that gather does not
+ * carry.  Call it after sk_atmosphere_storage_finalize_scattering_derivatives.
+ *
+ * @param storage the gathered storage
+ * @param master the storage it was gathered from (same Stokes count)
+ * @param locations master's location of each of storage's locations
+ * @param num_locations the number of storage's locations
+ * @return 0 on success, -1 for a null pointer, -2 for storages of different
+ * kinds, -3 for mismatched dimensions or derivative mappings
+ */
+int sk_atmosphere_storage_gather_delta_m(AtmosphereStorage* storage,
+                                         AtmosphereStorage* master,
+                                         const int* locations,
+                                         int num_locations);
+
 int sk_atmosphere_storage_set_zero(AtmosphereStorage* storage);
 
 // ---------------------

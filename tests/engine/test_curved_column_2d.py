@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "curved_c
 import scenes
 
 NMOM = 16
+# streams with delta-M: the moments from DELTA_M_STREAMS on are truncated
+DELTA_M_STREAMS = 8
 HORIZONTAL = np.arange(-0.35, 0.35 + 1e-9, np.radians(0.5))
 TANGENTS = (10e3, 20e3, 30e3, 40e3)
 
@@ -46,14 +48,16 @@ def _optics(h, front=0.8, width=0.05, g=0.7, ssa_aerosol=0.95):
     return k, (sca_rayleigh + sca_aerosol) / k, beta
 
 
-def _config(source="cc", num_columns=15, ladder=0, num_stokes=1, num_threads=2):
+def _config(
+    source="cc", num_columns=15, ladder=0, num_stokes=1, num_threads=2, delta_m=False
+):
     config = sk.Config()
     config.num_stokes = num_stokes
     config.num_threads = num_threads
-    config.num_streams = NMOM
+    config.num_streams = DELTA_M_STREAMS if delta_m else NMOM
     config.num_singlescatter_moments = NMOM
     config.single_scatter_source = sk.SingleScatterSource.Exact
-    config.delta_m_scaling = False
+    config.delta_m_scaling = delta_m
     if source == "cc":
         config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
         config.curved_column_ladder_orders = ladder
@@ -322,6 +326,22 @@ def test_orbital_engine_matches_geometry1d_in_a_uniform_atmosphere(sun, ladder):
         np.testing.assert_allclose(orbital[4 * index : 4 * index + 4], one_d, rtol=1e-3)
 
 
+def test_orbital_engine_delta_m_matches_geometry1d():
+    # Each group's atmosphere is gathered from the delta-M scaled orbital
+    # one: with the scaling fraction it reproduces the 1D source as without
+    # delta-M (it was 0.6 % off at 20 km, the MS phase untruncated).
+    sun = _unit([np.sin(0.3), 0.0, np.cos(0.3)])
+    orbital = _orbital_radiance(sun, (0.0,), delta_m=True)
+    horizontal = _unit(sun - sun[2] * np.array([0.0, 0.0, 1.0]))
+    relative_azimuth = np.arccos(np.clip(horizontal[0], -1.0, 1.0))
+    rays = [
+        sk.TangentAltitudeSolar(t, relative_azimuth, OBSERVER_ALTITUDE, sun[2])
+        for t in TANGENTS
+    ]
+    one_d = _radiance_1d(sun[2], 0.0, rays, delta_m=True)
+    np.testing.assert_allclose(orbital, one_d, rtol=1e-3)
+
+
 def test_ladder_is_small_with_the_sun_near_overhead():
     # Sub-columns past the subsolar point are mirrored into their column's
     # frame; the field is nearly azimuthally symmetric there, so horizontal
@@ -368,11 +388,14 @@ def test_orbital_engine_spatial_albedo_matches_lambertian():
     assert np.all((dark < step) & (step < bright))
 
 
-def _orbital_tangent(linearization, atmosphere):
+def _orbital_tangent(linearization, atmosphere, delta_m=False):
     """A tangent on extinction, ssa and one moment, localised near the
-    tangent points (track angle 0).  ssa moves by a part of 1 - ssa, so that
-    it stays below 1 (Rayleigh's is 1)."""
+    tangent points (track angle 0), and with delta-M the moment that sets
+    the scaling fraction.  ssa moves by a part of 1 - ssa, so that it stays
+    below 1 (Rayleigh's is 1)."""
     names = ["extinction", "ssa", "leg_coeff_2"]
+    if delta_m:
+        names.append(f"leg_coeff_{DELTA_M_STREAMS}")
     tangent = linearization.tangent_template[names]
     track = ORBIT_TRACK[:, np.newaxis]
     altitude = scenes.ALT[np.newaxis, :]
@@ -381,17 +404,28 @@ def _orbital_tangent(linearization, atmosphere):
     room = 1.0 - atmosphere.storage.ssa[:, 0].reshape(len(ORBIT_TRACK), -1)
     tangent["ssa"].data[:] = 0.5 * room * near
     tangent["leg_coeff_2"].data[:] = 0.05 * np.exp(-(((track + 0.03) / 0.05) ** 2))
+    if delta_m:
+        tangent[names[-1]].data[:] = 0.2 * np.exp(-(((track - 0.01) / 0.05) ** 2))
     return tangent, names
 
 
-def test_orbital_engine_curved_column_derivatives():
+@pytest.mark.parametrize("delta_m", [False, True])
+def test_orbital_engine_curved_column_derivatives(delta_m):
     # Eager Jacobian, linearize() products and central differences agree.
+    # With delta-M the groups also need the scaling fraction's derivatives
+    # and the scaled moment derivatives of the orbital atmosphere.
     sun = _unit([np.sin(0.9), 0.0, np.cos(0.9)])
-    engine, geometry, config = _orbital_engine(sun, (0.0,), num_columns=5)
+    engine, geometry, config = _orbital_engine(
+        sun, (0.0,), num_columns=5, delta_m=delta_m
+    )
+    # each calculation gets its own atmosphere: raw storage is delta-M
+    # scaled in place every time it is used
+    eager = engine.calculate_radiance(
+        _orbital_atmosphere(geometry, config, front=0.5, derivatives=True)
+    )
     atmosphere = _orbital_atmosphere(geometry, config, front=0.5, derivatives=True)
-    eager = engine.calculate_radiance(atmosphere)
     linearization = engine.linearize(atmosphere)
-    tangent, names = _orbital_tangent(linearization, atmosphere)
+    tangent, names = _orbital_tangent(linearization, atmosphere, delta_m)
     jvp = linearization.jvp(tangent)
     assert np.all(np.abs(jvp.values) > 0)
 
@@ -424,6 +458,10 @@ def test_orbital_engine_curved_column_derivatives():
         shifted.leg_coeff.a1[2, :, 0] += (
             sign * epsilon * tangent["leg_coeff_2"].values.ravel()
         )
+        if delta_m:
+            shifted.leg_coeff.a1[DELTA_M_STREAMS, :, 0] += (
+                sign * epsilon * tangent[names[-1]].values.ravel()
+            )
         perturbed.append(
             engine.calculate_radiance(shifted)["radiance"].transpose(*jvp.dims).values
         )
@@ -532,3 +570,14 @@ def test_orbital_engine_rejects_ladder_derivatives():
         engine.linearize(atmosphere)
     radiance = engine.calculate_radiance(atmosphere, derivatives=False)
     assert np.all(np.isfinite(radiance["radiance"].to_numpy()))
+
+
+def test_orbital_radiance_only_does_not_warn(caplog):
+    # Unlike Engine, the orbital engine's radiance-only groups carry no
+    # derivatives, so a derivative-enabled atmosphere costs nothing extra.
+    sun = _unit([np.sin(0.9), 0.0, np.cos(0.9)])
+    engine, geometry, config = _orbital_engine(sun, (0.0,), num_columns=5)
+    atmosphere = _orbital_atmosphere(geometry, config, derivatives=True)
+    with caplog.at_level("WARNING"):
+        engine.calculate_radiance(atmosphere, derivatives=False)
+    assert "calculate_derivatives=False" not in caplog.text
