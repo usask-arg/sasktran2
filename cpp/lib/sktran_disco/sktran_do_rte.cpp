@@ -22,7 +22,12 @@ sasktran_disco::RTESolver<NSTOKES, CNSTR>::RTESolver(
 
 template <int NSTOKES, int CNSTR>
 void sasktran_disco::RTESolver<NSTOKES, CNSTR>::configureCache() {
-    if (m_cache.has_been_configured_by_rte_solver) {
+    // The cache is per-thread memory that the engine reuses, so configure it
+    // again when the input derivatives have been rebuilt for a different
+    // atmosphere derivative layout
+    if (m_cache.has_been_configured_by_rte_solver &&
+        m_cache.input_derivative_generation ==
+            m_layers.inputDerivatives().generation()) {
         return;
     }
 
@@ -77,15 +82,14 @@ void sasktran_disco::RTESolver<NSTOKES, CNSTR>::configureCache() {
     m_cache.p_Cplus.resize(numDeriv, false);
     m_cache.p_Cminus.resize(numDeriv, false);
 
-    if (m_cache.d_mat.size() == 0) {
-        m_cache.d_mat.reserve(numDeriv);
-        for (uint i = 0; i < numDeriv; ++i) {
-            m_cache.d_mat.emplace_back(BVPMatrixDenseBlock<NSTOKES>(
-                m_layers.inputDerivatives().layerDerivatives()[i].layer_index,
-                this->M_NSTR, this->M_NLYR));
-        }
-        m_cache.d_b.resize(this->M_NSTR * NSTOKES * this->M_NLYR, numDeriv);
+    m_cache.d_mat.clear();
+    m_cache.d_mat.reserve(numDeriv);
+    for (uint i = 0; i < numDeriv; ++i) {
+        m_cache.d_mat.emplace_back(BVPMatrixDenseBlock<NSTOKES>(
+            m_layers.inputDerivatives().layerDerivatives()[i].layer_index,
+            this->M_NSTR, this->M_NLYR));
     }
+    m_cache.d_b.resize(this->M_NSTR * NSTOKES * this->M_NLYR, numDeriv);
 
     m_cache.bvp_b.resize(this->M_NSTR * NSTOKES * this->M_NLYR);
     m_cache.bvp_mat =
@@ -103,6 +107,8 @@ void sasktran_disco::RTESolver<NSTOKES, CNSTR>::configureCache() {
     m_cache.bvp_pd_mu.resize(m_cache.bvp_mat->N());
 
     m_cache.has_been_configured_by_rte_solver = true;
+    m_cache.input_derivative_generation =
+        m_layers.inputDerivatives().generation();
 
     int Nd = m_cache.bvp_b.size();
 

@@ -666,8 +666,13 @@ namespace sasktran2 {
         const sasktran2::atmosphere::Atmosphere<NSTOKES>& atmosphere) {
         m_atmosphere = &atmosphere;
 
-        m_component.resize(m_thread_storage.size(), m_atmosphere->num_deriv());
-        m_radiances.resize(
+        // assign rather than resize: the engine is reused across atmospheres,
+        // and resize keeps existing elements sized for the previous
+        // atmosphere's derivatives
+        m_component.assign(
+            m_thread_storage.size(),
+            sasktran_disco::Radiance<NSTOKES>(m_atmosphere->num_deriv()));
+        m_radiances.assign(
             m_thread_storage.size(),
             std::vector<sasktran2::Dual<double, sasktran2::dualstorage::dense,
                                         NSTOKES>>(
@@ -675,7 +680,7 @@ namespace sasktran2 {
                 sasktran2::Dual<double, sasktran2::dualstorage::dense, NSTOKES>(
                     NSTOKES, m_atmosphere->num_deriv())));
 
-        m_flux.resize(
+        m_flux.assign(
             m_thread_storage.size(),
             std::vector<
                 sasktran2::Dual<double, sasktran2::dualstorage::dense, -1>>(
@@ -684,7 +689,9 @@ namespace sasktran2 {
                     m_config->get_flux_types().size(),
                     m_atmosphere->num_deriv())));
 
-        m_integral.resize(m_thread_storage.size(), m_atmosphere->num_deriv());
+        m_integral.assign(
+            m_thread_storage.size(),
+            sasktran_disco::Radiance<NSTOKES>(m_atmosphere->num_deriv()));
     }
 
     template <int NSTOKES, int CNSTR>
