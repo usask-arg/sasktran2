@@ -1,6 +1,8 @@
 #pragma once
 #include "sktran_disco/sktran_do.h"
 #include "sktran_disco/sktran_do_linearization_types.h"
+#include <array>
+#include <cstdint>
 
 #ifdef _WIN32
 const double M_PI = 3.14159265358979323846264338327950288419716939937510582;
@@ -132,10 +134,53 @@ namespace sasktran_disco {
     template <int NSTOKES, int CNSTR> class InputDerivatives {
       public:
         /**
+         * @brief The atmosphere derivative layout the derivatives are built
+         * for
+         *
+         * The derivatives live in per-thread memory that an engine reuses
+         * across calculations, so they are rebuilt when an atmosphere with a
+         * different layout arrives.  All zeros means no derivatives.
+         */
+        using Layout = std::array<int, 5>;
+
+        /**
          * @brief Construct a new Input Derivatives object
          *
          */
-        InputDerivatives() { m_geometry_configured = false; };
+        InputDerivatives() {
+            m_geometry_configured = false;
+            m_layout.fill(0);
+            m_generation = 0;
+        };
+
+        /**
+         * @brief The layout the derivatives were built for
+         *
+         * @return const Layout&
+         */
+        const Layout& layout() const { return m_layout; }
+
+        /**
+         * @brief Counts the rebuilds, so caches sized by these derivatives
+         * can tell when they are stale
+         *
+         * @return std::uint64_t
+         */
+        std::uint64_t generation() const { return m_generation; }
+
+        /**
+         * @brief Removes all derivatives so they are rebuilt for a new layout
+         *
+         * @param layout
+         */
+        void reset(const Layout& layout) {
+            m_layerderivs.clear();
+            m_layerstartindex.clear();
+            m_numderivlayer.clear();
+            m_geometry_configured = false;
+            m_layout = layout;
+            ++m_generation;
+        }
 
         /**
          * @brief The full storage container of all derivatives
@@ -312,6 +357,8 @@ namespace sasktran_disco {
 
         bool m_geometry_configured; /** True if the geometry has been configured
                                      */
+        Layout m_layout; /** Atmosphere derivative layout of the derivatives */
+        std::uint64_t m_generation; /** Number of rebuilds */
     };
 
     /**

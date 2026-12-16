@@ -44,6 +44,14 @@ sasktran_disco::OpticalLayer<NSTOKES, CNSTR>::OpticalLayer(
 
 template <int NSTOKES, int CNSTR>
 void sasktran_disco::OpticalLayer<NSTOKES, CNSTR>::configureDerivative() {
+    // The layer cache is reused across atmospheres, and the transmission
+    // configuration only sets the average secant derivatives when there are
+    // derivatives, so size them for this atmosphere here
+    if (m_average_secant.deriv.size() !=
+        static_cast<Eigen::Index>(m_input_derivs.numDerivative())) {
+        m_average_secant.resize(m_input_derivs.numDerivative());
+    }
+
     m_dual_thickness.resize(m_input_derivs.numDerivativeLayer(M_INDEX));
     m_dual_thickness.layer_index = M_INDEX;
     m_dual_thickness.layer_start =

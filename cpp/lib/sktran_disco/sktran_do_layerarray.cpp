@@ -310,6 +310,27 @@ sasktran_disco::OpticalLayerArray<NSTOKES, CNSTR>::OpticalLayerArray(
         sk_config.emission_source() ==
         sasktran2::Config::EmissionSource::discrete_ordinates;
 
+    // The input derivatives are kept in per-thread memory that the engine
+    // reuses across calculations, so rebuild them when this atmosphere's
+    // derivative layout differs from the one they were built for (for example
+    // a derivative-free atmosphere after one with derivatives)
+    typename InputDerivatives<NSTOKES>::Layout derivative_layout{};
+    if (atmosphere.num_deriv() > 0 &&
+        sk_config.wf_precision() ==
+            sasktran2::Config::WeightingFunctionPrecision::full) {
+        derivative_layout = {1,
+                             (int)atmosphere.storage().total_extinction.rows(),
+                             atmosphere.num_scattering_deriv_groups(),
+                             int(atmosphere.include_emission_derivatives()),
+                             atmosphere.surface().num_deriv()};
+    }
+    if (m_input_derivatives.layout() != derivative_layout) {
+        m_input_derivatives.reset(derivative_layout);
+        for (Dual<double>& trans : m_transmission) {
+            trans.deriv.resize(0);
+        }
+    }
+
     m_wavel_index = wavelidx;
     m_direct_toa = atmosphere.storage().solar_irradiance(wavelidx);
     // Allocations

@@ -2,6 +2,7 @@
 #include <sasktran2/math/real_eigensolver.h>
 #include "sktran_disco/sktran_do.h"
 #include "sktran_disco/sktran_do_surface.h"
+#include <cstdint>
 
 #ifdef SKTRAN_OPENMP_SUPPORT
 #include "omp.h"
@@ -33,12 +34,19 @@ namespace sasktran_disco {
 
         LayerIndex
             cached_layer; /** Index of the layer this cache corresponds to */
+        uint cached_num_layer_deriv = 0; /** Derivative sizes of the cache */
+        uint cached_layer_start = 0;
+        uint cached_num_total_deriv = 0;
 
         PostProcessingCache() { cached_layer = -1; }
 
         void resize(uint NSTR, LayerIndex p, uint numlayerderiv,
                     uint layerstart, uint numtotalderiv) {
-            if (p == cached_layer) {
+            // The engine reuses the cache across atmospheres, whose
+            // derivatives can differ for the same layer
+            if (p == cached_layer && numlayerderiv == cached_num_layer_deriv &&
+                layerstart == cached_layer_start &&
+                numtotalderiv == cached_num_total_deriv) {
                 // Already cached
                 return;
             }
@@ -78,6 +86,9 @@ namespace sasktran_disco {
             }
 
             cached_layer = p;
+            cached_num_layer_deriv = numlayerderiv;
+            cached_layer_start = layerstart;
+            cached_num_total_deriv = numtotalderiv;
         }
     };
 
@@ -200,6 +211,9 @@ namespace sasktran_disco {
 #endif
 
         bool has_been_configured_by_rte_solver;
+        std::uint64_t input_derivative_generation =
+            0; /** InputDerivatives::generation() the cache was configured for
+                */
     };
 
     /**
