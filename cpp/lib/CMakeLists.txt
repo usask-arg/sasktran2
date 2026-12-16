@@ -61,6 +61,12 @@ add_library(
   successive_orders/scattering.cpp
   successive_orders/scattering_assembler.cpp
   successive_orders/source.cpp
+  curved_column/ray_set.cpp
+  curved_column/column_operator.cpp
+  curved_column/column_derivatives.cpp
+  curved_column/column_iterative.cpp
+  curved_column/column_ladder.cpp
+  curved_column/source.cpp
   derivative_mapping/derivative_mapping.cpp
   sktran_disco/sktran_do.cpp
   sktran_disco/sktran_do_geometrylayerarray.cpp

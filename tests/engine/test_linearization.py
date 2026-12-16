@@ -344,6 +344,19 @@ def test_calculate_radiance_can_skip_derivatives_without_rebuilding_atmosphere()
         engine.calculate_radiance(atmosphere, derivatives="no")  # type: ignore[arg-type]
 
 
+def test_radiance_only_with_derivative_atmosphere_warns_once(caplog):
+    # The sources still carry the atmosphere's derivatives: tell the user once.
+    engine, atmosphere = _raw_engine_scenario()
+    with caplog.at_level("WARNING"):
+        engine.calculate_radiance(atmosphere)
+        assert "calculate_derivatives=False" not in caplog.text
+        engine.calculate_radiance(atmosphere, derivatives=False)
+        engine.calculate_radiance(atmosphere, derivatives=False)
+    warnings = [r for r in caplog.records if "calculate_derivatives=False" in r.message]
+    assert len(warnings) == 1
+    assert warnings[0].levelname == "WARNING"
+
+
 @pytest.mark.parametrize(
     "surface",
     [

@@ -63,13 +63,39 @@ namespace sasktran2 {
          *  'successive_orders' uses the successive orders of scattering
          * implementation.
          *
+         *  'curved_column' solves the diffuse field of each solar zenith angle
+         * column on straight rays of constant impact parameter, sharing one
+         * operator between all columns: spherical shells, independent
+         * solar-zenith-angle columns (coupled only by
+         * curved_column_ladder_orders).  In Geometry2D the columns lie along
+         * the plane, each with the optics, surface and solar zenith angle of
+         * its place.  num_do_sza sets the number of columns; with 1, limb
+         * rays are off by several percent of the multiple-scatter signal, so
+         * use 5 or more.  num_do_streams caps the Legendre orders that
+         * scatter the diffuse field again (higher orders still enter the
+         * first scattering and the last scattering towards the observer);
+         * cost grows about as the fourth power of the orders that do.  With
+         * delta-M scaling (applied when more moments are stored than
+         * num_do_streams) it is the truncation order instead: the diffuse
+         * field uses the scaled optics and only the orders below it.
+         * NSTOKES = 3 solves for (I, Q, U) with the full Greek
+         * coefficients, at several times the cost of NSTOKES = 1.
+         * Supports any BRDF, weighting functions and the native JVP and VJP
+         * (not with the ladder); the weighting functions take one adjoint per
+         * line of sight and Stokes component.  Rejects non-spherical geometry
+         * and flux observers.  Ignores
+         * solar_refraction and multiple_scatter_refraction: its diffuse rays
+         * and solar paths are straight (the single-scatter source still applies
+         * solar_refraction).
+         *
          */
         enum class MultipleScatterSource {
             discrete_ordinates = 0,
             successive_orders_legacy = 1,
             twostream = 2,
             none = 3,
-            successive_orders = 4
+            successive_orders = 4,
+            curved_column = 5
         };
 
         /** Enum that determines the accuracy of the weighting function solution
@@ -498,6 +524,32 @@ namespace sasktran2 {
             m_successive_orders_anderson_depth = depth;
         }
 
+        /** Ladder orders of the curved-column source: 0 (the default)
+         *  solves independent columns with exact-angle forcing; n > 0 uses
+         *  column forcing plus n orders of the horizontal-transport
+         *  correction (docs/specs/2026-12-09-curved-column-2d-ladder-
+         *  design.md, section 4).  Scalar only, without derivatives. */
+        int curved_column_ladder_orders() const {
+            return m_curved_column_ladder_orders;
+        }
+        void set_curved_column_ladder_orders(int orders) {
+            m_curved_column_ladder_orders = orders;
+        }
+
+        /** Levels of the curved-column source in metres: the altitudes its
+         *  diffuse field is solved at and interpolated from.  Empty (the
+         *  default) uses the atmosphere's altitude grid.  Otherwise strictly
+         *  increasing from the atmosphere's lowest altitude to its highest;
+         *  the optical depth between the levels still comes from the
+         *  extinction on the atmosphere's grid. */
+        const std::vector<double>& curved_column_altitude_grid_m() const {
+            return m_curved_column_altitude_grid_m;
+        }
+        void
+        set_curved_column_altitude_grid_m(std::vector<double> altitude_grid_m) {
+            m_curved_column_altitude_grid_m = std::move(altitude_grid_m);
+        }
+
         /** Fixed-point damping in the interval (0, 1]. */
         double successive_orders_damping() const {
             return m_successive_orders_damping;
@@ -842,6 +894,8 @@ namespace sasktran2 {
         double m_successive_orders_relative_tolerance = 1.0e-6;
         double m_successive_orders_absolute_tolerance = 1.0e-12;
         int m_successive_orders_anderson_depth = 3;
+        int m_curved_column_ladder_orders = 0;
+        std::vector<double> m_curved_column_altitude_grid_m;
         double m_successive_orders_damping = 1.0;
         bool m_successive_orders_reduced_horizon_quadrature = true;
         bool m_successive_orders_legacy_interpolation = false;

@@ -910,10 +910,11 @@ class Atmosphere:
         # Apply delta scaling if required
         if self._config.delta_m_scaling:
             # Find the order of the scaling
-            if self._config.num_streams == self._leg_coeff.a1.shape[0]:
-                # Can't apply scaling
+            if self._config.num_streams >= self._leg_coeff.a1.shape[0]:
+                # Nothing to truncate (CurvedColumn allows fewer moments than
+                # streams)
                 logging.info(
-                    "Delta-m Scaling NOT applied since the number of MS streams is equal to the number of user input legendre coefficients"
+                    "Delta-m Scaling NOT applied since the number of MS streams is not less than the number of user input legendre coefficients"
                 )
             else:
                 self._atmosphere.apply_delta_m_scaling(self._config.num_streams)

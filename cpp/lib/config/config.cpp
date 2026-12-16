@@ -106,8 +106,13 @@ namespace sasktran2 {
             sasktran2::validation::throw_configuration_error();
         }
 
+        // curved_column uses num_streams only to cap the orders that scatter
+        // more than once, so fewer stored moments than streams loses nothing.
+        // Delta-M scaling needs more stored moments than streams; the
+        // atmosphere skips it (and logs that) otherwise.
         if (m_nsinglescatter_moments < m_ndostreams &&
             m_multiple_scatter_source != MultipleScatterSource::none &&
+            m_multiple_scatter_source != MultipleScatterSource::curved_column &&
             (m_single_scatter_source !=
              SingleScatterSource::discrete_ordinates)) {
             spdlog::critical("Invalid number of single scatter moments: {}, "
@@ -155,6 +160,13 @@ namespace sasktran2 {
     void Config::validate_config_geometry(int geotype) const {
         if (input_validation_mode() == InputValidationMode::disabled) {
             return;
+        }
+
+        if (m_multiple_scatter_source == MultipleScatterSource::curved_column &&
+            geotype != 2) {
+            spdlog::critical("multiple_scatter_source=curved_column requires "
+                             "spherical geometry");
+            sasktran2::validation::throw_configuration_error();
         }
 
         // emission_source=discrete_ordinates only works with plane parallel or

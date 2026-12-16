@@ -262,11 +262,23 @@ fully two dimensional. Optical calculations broadcast the first two forms at
 the native boundary; VJPs sum the local contributions back to the supplied
 parameter grid.
 
-The orbital engine supports exact single scattering, successive-orders
-multiple scattering, occultation/transmission, standard emission,
+The orbital engine supports exact single scattering, successive-orders and
+curved-column multiple scattering, occultation/transmission, standard emission,
 volume-emission-rate calculations, limb rays, and surface-intersecting ECEF
 rays. Flux observers, diffuse-ray refraction, and solar-path refraction are not
-supported. `LambertianSurface2D` accepts scalar,
+supported. The curved-column source's columns (``Config.num_sza`` per group)
+lie along each group's plane over the horizontal angles the lines of sight
+cross, and ``Config.curved_column_ladder_orders`` adds horizontal transport
+between them. ``Config.curved_column_altitude_grid_m`` solves the source on
+coarser levels than the atmosphere's (the optical depth between them still
+comes from the atmosphere's grid), as ``successive_orders_altitude_grid_m``
+does for successive orders. Without the ladder it has derivatives: the eager Jacobian,
+``linearize`` JVPs and VJPs. A limb line of sight sees the surface only through
+the columns, so a ``LambertianSurface2D`` weighting function is non-zero only
+at the albedo nodes next to a column. With the ladder it computes radiance
+only: derivative-enabled ``calculate_radiance`` calls and ``linearize`` raise
+``NotImplementedError``, while ``calculate_radiance(..., derivatives=False)``
+works. `LambertianSurface2D` accepts scalar,
 gray along-track, and along-track/spectral albedo fields. Rust gathers the
 actual group rows without averaging, and the native ground source linearly
 interpolates albedo at each traced surface intersection. Its eager Jacobian,

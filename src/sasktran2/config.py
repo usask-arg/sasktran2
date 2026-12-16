@@ -271,6 +271,62 @@ class Config:
             The successive orders of scattering method is used to estimate the multiple scatter
             signal
 
+        `sasktran2.MultipleScatterSource.CurvedColumn`
+            Solves the diffuse field of every solar zenith angle column on
+            straight rays of constant impact parameter with one shared operator
+            per wavelength: spherical shells, independent solar-zenith-angle
+            columns (coupled only by ``curved_column_ladder_orders``).
+
+            ``num_sza`` sets the number of columns. With the default of 1, limb
+            rays are off by several percent of the multiple-scatter signal; use
+            ``num_sza`` >= 5.
+
+            ``num_streams`` caps the Legendre orders that scatter the diffuse
+            field again; higher orders still enter the first scattering and
+            the last scattering towards the observer. The cost grows about as
+            the fourth power of the number of orders that scatter again
+            (moments whose coefficient is zero at a level, for example where
+            there is no aerosol, cost nothing). Measured for a forward-peaked
+            aerosol on limb rays: ``num_streams`` = 8 is within 0.03 % of the
+            multiple-scatter signal of using all 16 or 32 moments, at about a
+            quarter (16) or a fourteenth (32) of the cost; 16 matches 32
+            moments. The default of 16 therefore caps runs with more than 16
+            moments; set ``num_streams`` to the number of moments for no cap
+            (it must still be even, and at most 40 in builds without Rust).
+            With ``delta_m_scaling`` (applied when more moments are stored
+            than ``num_streams``), ``num_streams`` is instead the delta-M
+            truncation order: the diffuse field uses the scaled extinction and
+            single-scatter albedo and only the moments below ``num_streams``,
+            as discrete ordinates does, while the single-scatter source keeps
+            the full phase function (TMS).
+
+            With ``num_stokes`` = 3 it solves for I, Q and U with all four Greek
+            coefficients (a1, a2, a3, b1), at several times the cost of
+            ``num_stokes`` = 1.
+
+            Geometry: spherical ``Geometry1D``; ``Geometry2D`` and
+            ``OrbitalPlaneEngine``, where the columns lie along the plane at
+            the horizontal positions the lines of sight cross, each with the
+            optics, surface and solar zenith angle of its own place. Surfaces:
+            any BRDF, and a spatially varying Lambertian albedo in 2D.
+            ``curved_column_ladder_orders`` adds horizontal transport between
+            the columns and ``curved_column_altitude_grid_m`` solves on
+            coarser levels than the atmosphere's.
+
+            Derivatives: weighting functions (``derivatives=True``) and the
+            native JVP and VJP of ``Engine.linearize`` are exact for the
+            model as computed (the number of quadrature steps per ray segment
+            and the column grid are held fixed), in 1D and 2D. The weighting
+            functions take an adjoint solve per line of sight and Stokes
+            component, so with many lines of sight ``Engine.linearize`` is
+            much cheaper. With ``curved_column_ladder_orders`` > 0 there are
+            no derivatives.
+
+            Rejected: non-spherical geometry and flux observers.
+            Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
+            diffuse rays and the solar paths of this source are straight (the
+            single-scatter source still applies ``solar_refraction``).
+
         """
         return self._config.multiple_scatter_source
 
@@ -289,6 +345,62 @@ class Config:
             The successive orders of scattering method is used to estimate the multiple scatter
             signal
 
+        `sasktran2.MultipleScatterSource.CurvedColumn`
+            Solves the diffuse field of every solar zenith angle column on
+            straight rays of constant impact parameter with one shared operator
+            per wavelength: spherical shells, independent solar-zenith-angle
+            columns (coupled only by ``curved_column_ladder_orders``).
+
+            ``num_sza`` sets the number of columns. With the default of 1, limb
+            rays are off by several percent of the multiple-scatter signal; use
+            ``num_sza`` >= 5.
+
+            ``num_streams`` caps the Legendre orders that scatter the diffuse
+            field again; higher orders still enter the first scattering and
+            the last scattering towards the observer. The cost grows about as
+            the fourth power of the number of orders that scatter again
+            (moments whose coefficient is zero at a level, for example where
+            there is no aerosol, cost nothing). Measured for a forward-peaked
+            aerosol on limb rays: ``num_streams`` = 8 is within 0.03 % of the
+            multiple-scatter signal of using all 16 or 32 moments, at about a
+            quarter (16) or a fourteenth (32) of the cost; 16 matches 32
+            moments. The default of 16 therefore caps runs with more than 16
+            moments; set ``num_streams`` to the number of moments for no cap
+            (it must still be even, and at most 40 in builds without Rust).
+            With ``delta_m_scaling`` (applied when more moments are stored
+            than ``num_streams``), ``num_streams`` is instead the delta-M
+            truncation order: the diffuse field uses the scaled extinction and
+            single-scatter albedo and only the moments below ``num_streams``,
+            as discrete ordinates does, while the single-scatter source keeps
+            the full phase function (TMS).
+
+            With ``num_stokes`` = 3 it solves for I, Q and U with all four Greek
+            coefficients (a1, a2, a3, b1), at several times the cost of
+            ``num_stokes`` = 1.
+
+            Geometry: spherical ``Geometry1D``; ``Geometry2D`` and
+            ``OrbitalPlaneEngine``, where the columns lie along the plane at
+            the horizontal positions the lines of sight cross, each with the
+            optics, surface and solar zenith angle of its own place. Surfaces:
+            any BRDF, and a spatially varying Lambertian albedo in 2D.
+            ``curved_column_ladder_orders`` adds horizontal transport between
+            the columns and ``curved_column_altitude_grid_m`` solves on
+            coarser levels than the atmosphere's.
+
+            Derivatives: weighting functions (``derivatives=True``) and the
+            native JVP and VJP of ``Engine.linearize`` are exact for the
+            model as computed (the number of quadrature steps per ray segment
+            and the column grid are held fixed), in 1D and 2D. The weighting
+            functions take an adjoint solve per line of sight and Stokes
+            component, so with many lines of sight ``Engine.linearize`` is
+            much cheaper. With ``curved_column_ladder_orders`` > 0 there are
+            no derivatives.
+
+            Rejected: non-spherical geometry and flux observers.
+            Ignored: ``solar_refraction`` and ``multiple_scatter_refraction``; the
+            diffuse rays and the solar paths of this source are straight (the
+            single-scatter source still applies ``solar_refraction``).
+
         """
         self._config.multiple_scatter_source = value
 
@@ -306,6 +418,9 @@ class Config:
     def delta_m_scaling(self) -> bool:
         """
         Controls whether the delta-M scaling is applied to the calculation.  Defaults to False.
+
+        The scaling order is ``num_streams``; it is applied only when more Legendre moments are
+        stored than ``num_streams``.
         """
         return self._config.delta_m_scaling
 
@@ -313,6 +428,9 @@ class Config:
     def delta_m_scaling(self, value: bool):
         """
         Controls whether the delta-M scaling is applied to the calculation.  Defaults to False.
+
+        The scaling order is ``num_streams``; it is applied only when more Legendre moments are
+        stored than ``num_streams``.
         """
         self._config.delta_m_scaling = value
 
@@ -407,6 +525,9 @@ class Config:
         For the successive-orders source with Geometry1D, this is the number of solar-zenith-angle discretizations.
         With Geometry2D, it is the number of evenly spaced horizontal source columns spanning the atmosphere grid unless
         ``successive_orders_horizontal_angle_grid_radians`` is supplied.
+        For the curved-column source it is the number of columns, evenly spaced in cos(SZA) (Geometry1D) or in
+        horizontal angle (Geometry2D and each group of ``OrbitalPlaneEngine``) over what the lines of sight cross;
+        the 2D ladder correction uses at least 3.
         Defaults to 1, indicating that the multiple scatter source is estimated only at the reference point.
         """
         return self._config.num_sza
@@ -419,6 +540,9 @@ class Config:
         For the successive-orders source with Geometry1D, this is the number of solar-zenith-angle discretizations.
         With Geometry2D, it is the number of evenly spaced horizontal source columns spanning the atmosphere grid unless
         ``successive_orders_horizontal_angle_grid_radians`` is supplied.
+        For the curved-column source it is the number of columns, evenly spaced in cos(SZA) (Geometry1D) or in
+        horizontal angle (Geometry2D and each group of ``OrbitalPlaneEngine``) over what the lines of sight cross;
+        the 2D ladder correction uses at least 3.
         Defaults to 1, indicating that the multiple scatter source is estimated only at the reference point.
         """
         self._config.num_sza = value
@@ -475,6 +599,67 @@ class Config:
     @successive_orders_anderson_depth.setter
     def successive_orders_anderson_depth(self, value: int):
         self._config.successive_orders_anderson_depth = value
+
+    @property
+    def curved_column_ladder_orders(self) -> int:
+        """Horizontal-transport correction orders for ``CurvedColumn``.
+
+        0 (the default) solves independent columns with the singly scattered
+        radiance at its exact scattering angle. ``n > 0`` starts from column
+        forcing and adds ``n`` orders of the ladder correction, which couples
+        neighbouring solar zenith angles (1D) or horizontal positions
+        (``Geometry2D``). Scalar calculations without derivatives only.
+        """
+        return self._config.curved_column_ladder_orders
+
+    @curved_column_ladder_orders.setter
+    def curved_column_ladder_orders(self, value: int):
+        self._config.curved_column_ladder_orders = value
+
+    @property
+    def curved_column_altitude_grid_m(self) -> np.ndarray | None:
+        """Levels of the ``CurvedColumn`` source, in metres.
+
+        The diffuse field is solved at these altitudes and interpolated
+        linearly between them along each line of sight, while the optical
+        depth between them still comes from the atmosphere's extinction on its
+        own altitude grid. ``None`` (the default) uses the atmosphere's
+        altitude grid. A coarser grid is cheaper: about 2.5 km spacing instead
+        of 1 km halves the time of an OMPS-sized calculation with derivatives,
+        for about 0.2 % of the limb radiance in an aerosol scene.
+
+        Explicit values must be finite, one-dimensional and strictly
+        increasing, and run from the atmosphere's lowest altitude to its
+        highest.
+        """
+        altitude_grid_m = self._config.curved_column_altitude_grid_m
+        if altitude_grid_m is None:
+            return None
+        return np.asarray(altitude_grid_m, dtype=np.float64)
+
+    @curved_column_altitude_grid_m.setter
+    def curved_column_altitude_grid_m(self, value: np.ndarray | None):
+        if value is None:
+            self._config.curved_column_altitude_grid_m = None
+            return
+
+        altitude_grid_m = np.asarray(value, dtype=np.float64)
+        if altitude_grid_m.ndim != 1:
+            msg = "curved_column_altitude_grid_m must be one-dimensional"
+            raise ValueError(msg)
+        if altitude_grid_m.size == 0:
+            self._config.curved_column_altitude_grid_m = None
+            return
+        if altitude_grid_m.size < 2:
+            msg = "curved_column_altitude_grid_m needs at least two altitudes"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(altitude_grid_m)):
+            msg = "curved_column_altitude_grid_m must contain only finite values"
+            raise ValueError(msg)
+        if np.any(np.diff(altitude_grid_m) <= 0):
+            msg = "curved_column_altitude_grid_m must be strictly increasing"
+            raise ValueError(msg)
+        self._config.curved_column_altitude_grid_m = altitude_grid_m.tolist()
 
     @property
     def successive_orders_damping(self) -> float:
@@ -629,6 +814,10 @@ class Config:
         The number of streams to use in the discrete ordinates method. This is the number of streams
         in full space, i.e. each hemisphere has num_streams / 2 angular discretizations.  Must
         be an even number. Default to 16.
+
+        For ``MultipleScatterSource.CurvedColumn`` it is instead the number of Legendre orders
+        that scatter the diffuse field more than once, so the default caps runs with more than 16
+        moments; see ``multiple_scatter_source``.
         """
         return self._config.num_streams
 

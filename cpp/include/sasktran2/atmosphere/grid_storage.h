@@ -1,6 +1,8 @@
 #pragma once
 
 #include <map>
+#include <stdexcept>
+#include <vector>
 #include <sasktran2/internal_common.h>
 #include <sasktran2/dual.h>
 #include <sasktran2/derivative_mapping.h>
@@ -212,6 +214,81 @@ namespace sasktran2::atmosphere {
             }
         }
 
+        /**
+         * @brief Takes the delta-M state of master at the given locations
+         *
+         * For a storage gathered location by location from master after
+         * master's delta-M scaling (Atmosphere::apply_delta_m_scaling): the
+         * gathered extinction, single scatter albedo, phase moments and
+         * derivative mappings are already scaled, but f, d_f, the scaled
+         * d_leg_coeff and the applied order are not part of that gather.
+         * Delta-M acts on each location separately, so taking them from
+         * master's locations gives this storage the state its own scaling
+         * would have.  d_f and d_leg_coeff follow the scattering derivative
+         * mappings by name.  Call it after finalize_scattering_derivatives(),
+         * which overwrites d_leg_coeff with the unscaled mapping values.
+         *
+         * @param master the storage this one was gathered from
+         * @param locations master's location of each of this storage's
+         * locations
+         * @throws std::invalid_argument if the dimensions or the scattering
+         * derivative mappings do not match
+         */
+        void gather_delta_m(const AtmosphereGridStorageFull& master,
+                            const std::vector<int>& locations) {
+            const int nlocation = static_cast<int>(f.rows());
+            const int nwavel = static_cast<int>(f.cols());
+            if (static_cast<int>(locations.size()) != nlocation ||
+                master.f.cols() != nwavel ||
+                master.leg_coeff.dimension(0) != leg_coeff.dimension(0)) {
+                throw std::invalid_argument(
+                    "gather_delta_m: dimensions do not match");
+            }
+            for (int location : locations) {
+                if (location < 0 || location >= master.f.rows()) {
+                    throw std::invalid_argument(
+                        "gather_delta_m: location out of range");
+                }
+            }
+            applied_f_order = master.applied_f_order;
+            applied_f_location = master.applied_f_location;
+            if (applied_f_order <= 0) {
+                f.setZero();
+                d_f.setZero();
+                return;
+            }
+            for (int i = 0; i < nlocation; ++i) {
+                f.row(i) = master.f.row(locations[i]);
+            }
+            const int nleg = static_cast<int>(leg_coeff.dimension(0));
+            for (const auto& [name, mapping] : m_derivative_mappings) {
+                if (!mapping.is_scattering_derivative()) {
+                    continue;
+                }
+                const auto it = master.m_derivative_mappings.find(name);
+                if (it == master.m_derivative_mappings.end() ||
+                    !it->second.is_scattering_derivative()) {
+                    throw std::invalid_argument(
+                        "gather_delta_m: master has no scattering "
+                        "derivative mapping " +
+                        name);
+                }
+                const int local_index = mapping.get_scattering_index();
+                const int master_index = it->second.get_scattering_index();
+                for (int w = 0; w < nwavel; ++w) {
+                    for (int i = 0; i < nlocation; ++i) {
+                        d_f(i, w, local_index) =
+                            master.d_f(locations[i], w, master_index);
+                        for (int j = 0; j < nleg; ++j) {
+                            d_leg_coeff(j, i, w, local_index) =
+                                master.d_leg_coeff(j, locations[i], w,
+                                                   master_index);
+                        }
+                    }
+                }
+            }
+        }
+
         /*
          *  Determines the maximum stored legendre coefficient index.
          */
@@ -322,6 +399,10 @@ namespace sasktran2::atmosphere {
             emission_source.setZero();
             leg_coeff.setZero();
             f.setZero();
+            // Zeroed storage is unscaled; apply_delta_m_scaling sets these
+            // again if the rebuilt storage is scaled.
+            applied_f_location = -1;
+            applied_f_order = -1;
 
             for (auto& [name, mapping] : m_derivative_mappings) {
                 mapping.set_zero();

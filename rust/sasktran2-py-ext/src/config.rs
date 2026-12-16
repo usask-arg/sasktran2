@@ -10,6 +10,7 @@ pub enum MultipleScatterSource {
     TwoStream = 2,
     NoSource = 3,
     SuccessiveOrders = 4,
+    CurvedColumn = 5,
 }
 
 #[pyclass(eq, eq_int)]
@@ -124,6 +125,9 @@ impl PyConfig {
             config::MultipleScatterSource::SuccessiveOrders => {
                 MultipleScatterSource::SuccessiveOrders
             }
+            config::MultipleScatterSource::CurvedColumn => {
+                MultipleScatterSource::CurvedColumn
+            }
         }
     }
 
@@ -143,6 +147,9 @@ impl PyConfig {
             MultipleScatterSource::NoSource => config::MultipleScatterSource::None,
             MultipleScatterSource::SuccessiveOrders => {
                 config::MultipleScatterSource::SuccessiveOrders
+            }
+            MultipleScatterSource::CurvedColumn => {
+                config::MultipleScatterSource::CurvedColumn
             }
         };
         self.config
@@ -528,6 +535,39 @@ impl PyConfig {
     fn set_successive_orders_anderson_depth(&mut self, depth: usize) -> PyResult<()> {
         self.config
             .with_successive_orders_anderson_depth(depth)
+            .into_pyresult()?;
+        Ok(())
+    }
+
+    #[getter]
+    fn curved_column_ladder_orders(&self) -> PyResult<usize> {
+        self.config.curved_column_ladder_orders().into_pyresult()
+    }
+
+    #[setter]
+    fn set_curved_column_ladder_orders(&mut self, orders: usize) -> PyResult<()> {
+        self.config
+            .with_curved_column_ladder_orders(orders)
+            .into_pyresult()?;
+        Ok(())
+    }
+
+    #[getter]
+    fn curved_column_altitude_grid_m(&self) -> PyResult<Option<Vec<f64>>> {
+        let altitude_grid_m = self
+            .config
+            .curved_column_altitude_grid_m()
+            .into_pyresult()?;
+        Ok((!altitude_grid_m.is_empty()).then_some(altitude_grid_m))
+    }
+
+    #[setter]
+    fn set_curved_column_altitude_grid_m(
+        &mut self,
+        altitude_grid_m: Option<Vec<f64>>,
+    ) -> PyResult<()> {
+        self.config
+            .with_curved_column_altitude_grid_m(altitude_grid_m.as_deref().unwrap_or_default())
             .into_pyresult()?;
         Ok(())
     }

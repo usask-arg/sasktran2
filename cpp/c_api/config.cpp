@@ -388,6 +388,76 @@ int sk_config_set_successive_orders_anderson_depth(Config* config, int depth) {
     return 0;
 }
 
+int sk_config_get_curved_column_ladder_orders(Config* config, int* orders) {
+    if (config == nullptr || orders == nullptr) {
+        return -1;
+    }
+    *orders = config->impl.curved_column_ladder_orders();
+    return 0;
+}
+
+int sk_config_set_curved_column_ladder_orders(Config* config, int orders) {
+    if (config == nullptr || orders < 0) {
+        return -1;
+    }
+    config->impl.set_curved_column_ladder_orders(orders);
+    return 0;
+}
+
+int sk_config_get_num_curved_column_altitudes(Config* config,
+                                              int* num_altitudes) {
+    if (config == nullptr || num_altitudes == nullptr) {
+        return -1;
+    }
+    *num_altitudes =
+        static_cast<int>(config->impl.curved_column_altitude_grid_m().size());
+    return 0;
+}
+
+int sk_config_get_curved_column_altitude_grid_m(Config* config,
+                                                double* altitude_grid_m) {
+    if (config == nullptr) {
+        return -1;
+    }
+    const auto& configured_grid = config->impl.curved_column_altitude_grid_m();
+    if (!configured_grid.empty()) {
+        if (altitude_grid_m == nullptr) {
+            return -1;
+        }
+        std::copy(configured_grid.begin(), configured_grid.end(),
+                  altitude_grid_m);
+    }
+    return 0;
+}
+
+int sk_config_set_curved_column_altitude_grid_m(Config* config,
+                                                const double* altitude_grid_m,
+                                                int num_altitudes) {
+    if (config == nullptr || num_altitudes < 0 ||
+        (num_altitudes > 0 && altitude_grid_m == nullptr)) {
+        return -1;
+    }
+    // a grid needs at least the bottom and top of the atmosphere
+    if (num_altitudes == 1) {
+        return -2;
+    }
+    for (int altitude_index = 0; altitude_index < num_altitudes;
+         ++altitude_index) {
+        if (!std::isfinite(altitude_grid_m[altitude_index]) ||
+            (altitude_index > 0 && altitude_grid_m[altitude_index] <=
+                                       altitude_grid_m[altitude_index - 1])) {
+            return -2;
+        }
+    }
+    std::vector<double> configured_grid;
+    if (num_altitudes > 0) {
+        configured_grid.assign(altitude_grid_m,
+                               altitude_grid_m + num_altitudes);
+    }
+    config->impl.set_curved_column_altitude_grid_m(std::move(configured_grid));
+    return 0;
+}
+
 int sk_config_get_successive_orders_damping(Config* config, double* damping) {
     if (config == nullptr || damping == nullptr) {
         return -1;

@@ -41,6 +41,11 @@ add_executable(
   successive_orders/test_source.cpp
   successive_orders/test_source_weight_codec.cpp
   successive_orders/test_transport.cpp
+  curved_column/test_ray_set.cpp
+  curved_column/test_column_operator.cpp
+  curved_column/test_column_derivatives.cpp
+  curved_column/test_legendre.cpp
+  curved_column/test_source_2d.cpp
   sktran_disco/test_util.cpp
   sktran_disco/test_band_factorization.cpp
   sktran_disco/tests_lowlevel.cpp

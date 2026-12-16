@@ -144,6 +144,8 @@ def _structural_config_signature(config: sk.Config) -> tuple:
         "successive_orders_legacy_interpolation",
         "successive_orders_altitude_grid_m",
         "successive_orders_horizontal_angle_grid_radians",
+        "curved_column_ladder_orders",
+        "curved_column_altitude_grid_m",
         "init_successive_orders_with_discrete_ordinates",
         "num_successive_order_points",
         "num_successive_orders_incoming",
@@ -863,6 +865,8 @@ class OrbitalPlaneEngine(Engine):
     """
 
     _engine: PyOrbitalPlaneEngine
+    # Radiance-only calculations use group atmospheres without derivatives.
+    _radiance_only_computes_derivatives = False
 
     def __init__(
         self,
@@ -994,6 +998,7 @@ class OrbitalPlaneEngine(Engine):
             not in (
                 sk.MultipleScatterSource.NoSource,
                 sk.MultipleScatterSource.SuccessiveOrders,
+                sk.MultipleScatterSource.CurvedColumn,
             )
             or config.emission_source
             not in (
@@ -1004,8 +1009,8 @@ class OrbitalPlaneEngine(Engine):
         ):
             msg = (
                 "OrbitalPlaneEngine supports exact single scattering, "
-                "successive-orders multiple scattering, occultation, standard "
-                "emission, and volume emission rate sources"
+                "successive-orders and curved-column multiple scattering, "
+                "occultation, standard emission, and volume emission rate sources"
             )
             raise NotImplementedError(msg)
         if (
@@ -1167,6 +1172,22 @@ class OrbitalPlaneEngine(Engine):
             )
             raise ValueError(msg)
 
+    def _reject_curved_column_ladder_derivatives(self) -> None:
+        # The group engines would reject this too, but their message does not
+        # reach Python.
+        if (
+            self._config.multiple_scatter_source
+            == sk.MultipleScatterSource.CurvedColumn
+            and self._config.curved_column_ladder_orders > 0
+        ):
+            msg = (
+                "OrbitalPlaneEngine with curved_column_ladder_orders computes "
+                "radiance only; call calculate_radiance(..., derivatives=False), "
+                "construct the atmosphere with calculate_derivatives=False, or "
+                "set curved_column_ladder_orders = 0"
+            )
+            raise NotImplementedError(msg)
+
     def _validate_orbital_atmosphere(self, atmosphere: sk.Atmosphere) -> None:
         if not isinstance(atmosphere, sk.Atmosphere):
             msg = "atmosphere must be a sasktran2.Atmosphere object"
@@ -1289,6 +1310,8 @@ class OrbitalPlaneEngine(Engine):
         include_derivatives: bool = True,
     ):
         self._validate_orbital_atmosphere(atmosphere)
+        if include_derivatives and atmosphere.calculate_derivatives:
+            self._reject_curved_column_ladder_derivatives()
         if internal_atmosphere is None:
             internal_atmosphere = atmosphere.internal_object()
             if include_derivatives:
@@ -1318,6 +1341,7 @@ class OrbitalPlaneEngine(Engine):
         validates but does not retain the preparation hint.
         """
         self._validate_orbital_atmosphere(atmosphere)
+        self._reject_curved_column_ladder_derivatives()
         internal_atmosphere = atmosphere.internal_object()
         self._prepare_refraction(atmosphere)
         self._prepare_surface(atmosphere)

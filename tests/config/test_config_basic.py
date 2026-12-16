@@ -81,6 +81,7 @@ def test_multiple_scatter_source_preserves_public_integer_values():
     assert sk.MultipleScatterSource.TwoStream == 2
     assert sk.MultipleScatterSource.NoSource == 3
     assert sk.MultipleScatterSource.SuccessiveOrders == 4
+    assert sk.MultipleScatterSource.CurvedColumn == 5
     assert not hasattr(sk.MultipleScatterSource, "SuccessiveOrdersCpp")
 
     config = sk.Config()

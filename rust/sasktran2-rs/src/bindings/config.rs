@@ -10,6 +10,7 @@ pub enum MultipleScatterSource {
     TwoStream = 2,
     None = 3,
     SuccessiveOrders = 4,
+    CurvedColumn = 5,
 }
 
 #[repr(i32)]
@@ -761,6 +762,36 @@ impl Config {
         }
     }
 
+    pub fn curved_column_ladder_orders(&self) -> Result<usize> {
+        let mut orders = 0i32;
+        let error_code =
+            unsafe { ffi::sk_config_get_curved_column_ladder_orders(self.config, &mut orders) };
+
+        if error_code != 0 {
+            Err(anyhow!(
+                "Error getting curved-column ladder orders: error code {}",
+                error_code
+            ))
+        } else {
+            Ok(orders as usize)
+        }
+    }
+
+    pub fn with_curved_column_ladder_orders(&mut self, orders: usize) -> Result<&mut Self> {
+        if orders > i32::MAX as usize {
+            return Err(anyhow!("Curved-column ladder orders is too large"));
+        }
+        let error_code = unsafe {
+            ffi::sk_config_set_curved_column_ladder_orders(self.config, orders as i32)
+        };
+
+        if error_code != 0 {
+            Err(anyhow!("Curved-column ladder orders must be non-negative"))
+        } else {
+            Ok(self)
+        }
+    }
+
     pub fn with_successive_orders_anderson_depth(&mut self, depth: usize) -> Result<&mut Self> {
         if depth > i32::MAX as usize {
             return Err(anyhow!("Successive-orders Anderson depth is too large"));
@@ -873,6 +904,67 @@ impl Config {
             Err(anyhow!(
                 "Error setting successive-orders legacy interpolation: error code {}",
                 error_code
+            ))
+        } else {
+            Ok(self)
+        }
+    }
+
+    pub fn curved_column_altitude_grid_m(&self) -> Result<Vec<f64>> {
+        let mut num_altitudes = 0i32;
+        let error_code = unsafe {
+            ffi::sk_config_get_num_curved_column_altitudes(self.config, &mut num_altitudes)
+        };
+        if error_code != 0 || num_altitudes < 0 {
+            return Err(anyhow!(
+                "Error getting curved-column altitude-grid size: error code {}",
+                error_code
+            ));
+        }
+
+        let mut altitude_grid_m = vec![0.0; num_altitudes as usize];
+        let destination = if altitude_grid_m.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            altitude_grid_m.as_mut_ptr()
+        };
+        let error_code =
+            unsafe { ffi::sk_config_get_curved_column_altitude_grid_m(self.config, destination) };
+        if error_code != 0 {
+            Err(anyhow!(
+                "Error getting curved-column altitude grid: error code {}",
+                error_code
+            ))
+        } else {
+            Ok(altitude_grid_m)
+        }
+    }
+
+    pub fn with_curved_column_altitude_grid_m(
+        &mut self,
+        altitude_grid_m: &[f64],
+    ) -> Result<&mut Self> {
+        if altitude_grid_m.len() > i32::MAX as usize {
+            return Err(anyhow!(
+                "Curved-column altitude grid contains too many points"
+            ));
+        }
+        let source = if altitude_grid_m.is_empty() {
+            std::ptr::null()
+        } else {
+            altitude_grid_m.as_ptr()
+        };
+        let error_code = unsafe {
+            ffi::sk_config_set_curved_column_altitude_grid_m(
+                self.config,
+                source,
+                altitude_grid_m.len() as i32,
+            )
+        };
+
+        if error_code != 0 {
+            Err(anyhow!(
+                "Curved-column altitude grid must have at least two finite, strictly increasing values"
             ))
         } else {
             Ok(self)
@@ -1585,6 +1677,8 @@ mod tests {
             .unwrap()
             .with_successive_orders_altitude_grid_m(&[500.0, 2_500.0, 10_000.0])
             .unwrap()
+            .with_curved_column_altitude_grid_m(&[0.0, 2_500.0, 10_000.0])
+            .unwrap()
             .with_successive_orders_horizontal_angle_grid_radians(&[-0.3, -0.05, 0.2])
             .unwrap();
         assert_eq!(
@@ -1601,6 +1695,21 @@ mod tests {
             config.successive_orders_altitude_grid_m().unwrap(),
             [500.0, 2_500.0, 10_000.0]
         );
+        assert_eq!(
+            config.curved_column_altitude_grid_m().unwrap(),
+            [0.0, 2_500.0, 10_000.0]
+        );
+        assert!(
+            config
+                .with_curved_column_altitude_grid_m(&[2_000.0, 1_000.0])
+                .is_err()
+        );
+        assert!(config.with_curved_column_altitude_grid_m(&[0.0]).is_err());
+        config.with_curved_column_altitude_grid_m(&[]).unwrap();
+        assert!(config.curved_column_altitude_grid_m().unwrap().is_empty());
+        assert_eq!(config.curved_column_ladder_orders().unwrap(), 0);
+        config.with_curved_column_ladder_orders(2).unwrap();
+        assert_eq!(config.curved_column_ladder_orders().unwrap(), 2);
         assert_eq!(
             config
                 .successive_orders_horizontal_angle_grid_radians()
