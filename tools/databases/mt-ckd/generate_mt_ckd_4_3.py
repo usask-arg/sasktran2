@@ -14,6 +14,7 @@ import math
 import os
 import struct
 import subprocess
+import tempfile
 from collections.abc import Iterable, Iterator
 from itertools import zip_longest
 from pathlib import Path
@@ -443,12 +444,21 @@ def main() -> None:
     verify_checkout(checkout)
 
     probe = Probe(args.probe_library, checkout / "data")
-    coefficient_path = output_directory / "mt_ckd_4_3.bin"
-    reference_path = output_directory / "mt_ckd_4_3_reference.bin"
-    write_coefficients(coefficient_path, coefficient_fields(probe))
-    write_reference(reference_path, probe)
-    require_hash(coefficient_path, COEFFICIENT_SHA256)
-    require_hash(reference_path, REFERENCE_SHA256)
+    # Generate into a private staging directory and only move the artifacts
+    # into the (possibly live) output directory once both reproduce their
+    # published hashes, so a mismatched toolchain never replaces served data.
+    with tempfile.TemporaryDirectory(
+        dir=output_directory, prefix=".mt-ckd-staging-"
+    ) as staging:
+        staging_directory = Path(staging)
+        coefficient_path = staging_directory / "mt_ckd_4_3.bin"
+        reference_path = staging_directory / "mt_ckd_4_3_reference.bin"
+        write_coefficients(coefficient_path, coefficient_fields(probe))
+        write_reference(reference_path, probe)
+        require_hash(coefficient_path, COEFFICIENT_SHA256)
+        require_hash(reference_path, REFERENCE_SHA256)
+        for path in (coefficient_path, reference_path):
+            path.replace(output_directory / path.name)
 
 
 if __name__ == "__main__":

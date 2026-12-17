@@ -7,19 +7,28 @@ use sasktran2_rs::continuum::mt_ckd::{
     AtmosphericState, LinearizedSpectrum, MtCkd, OUTPUT_POINTS, calculate, calculate_absorption,
     calculate_absorption_linearized, calculate_linearized,
 };
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
-fn model(data_file: &str) -> PyResult<&'static MtCkd> {
-    static MODEL: OnceLock<MtCkd> = OnceLock::new();
+/// Coefficient tables loaded so far, keyed by the file they came from.
+fn model(data_file: &str) -> PyResult<Arc<MtCkd>> {
+    static MODELS: OnceLock<Mutex<HashMap<PathBuf, Arc<MtCkd>>>> = OnceLock::new();
 
-    if MODEL.get().is_none() {
-        let loaded = MtCkd::from_file(data_file).map_err(|error| {
-            PyValueError::new_err(format!("failed to load MT_CKD coefficient data: {error}"))
-        })?;
-        let _ = MODEL.set(loaded);
+    let path = PathBuf::from(data_file);
+    let mut models = MODELS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(model) = models.get(&path) {
+        return Ok(Arc::clone(model));
     }
 
-    Ok(MODEL.get().expect("MT_CKD model must be initialized"))
+    let loaded = Arc::new(MtCkd::from_file(&path).map_err(|error| {
+        PyValueError::new_err(format!("failed to load MT_CKD coefficient data: {error}"))
+    })?);
+    models.insert(path, Arc::clone(&loaded));
+    Ok(loaded)
 }
 
 fn states(
@@ -47,6 +56,31 @@ fn states(
         return Err(PyValueError::new_err(
             "pressure_pa, temperature_k, vmr_h2o, vmr_co2, and vmr_o3 must have the same length",
         ));
+    }
+
+    for (index, (&pressure, &temperature)) in pressure_pa.iter().zip(&temperature_k).enumerate() {
+        if !(pressure.is_finite() && pressure >= 0.0) {
+            return Err(PyValueError::new_err(format!(
+                "pressure_pa must be finite and non-negative; found {pressure} at index {index}"
+            )));
+        }
+        if !(temperature.is_finite() && temperature > 0.0) {
+            return Err(PyValueError::new_err(format!(
+                "temperature_k must be finite and positive; found {temperature} at index {index}"
+            )));
+        }
+    }
+    for (name, values) in [
+        ("vmr_h2o", &vmr_h2o),
+        ("vmr_co2", &vmr_co2),
+        ("vmr_o3", &vmr_o3),
+    ] {
+        if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be finite; found {} at index {index}",
+                values[index]
+            )));
+        }
     }
 
     Ok((0..length)
@@ -82,6 +116,7 @@ pub fn mt_ckd_py<'py>(
     include_rayleigh: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let model = model(data_file)?;
+    let model = model.as_ref();
     let states = states(pressure_pa, temperature_k, vmr_h2o, vmr_co2, vmr_o3)?;
     let row_count = states.len();
     let spectra: Vec<_> = py.detach(|| {
@@ -122,6 +157,7 @@ pub fn mt_ckd_linearized_py<'py>(
     include_rayleigh: bool,
 ) -> PyResult<LinearizedArrays<'py>> {
     let model = model(data_file)?;
+    let model = model.as_ref();
     let states = states(pressure_pa, temperature_k, vmr_h2o, vmr_co2, vmr_o3)?;
     let row_count = states.len();
     let spectra: Vec<LinearizedSpectrum> = py.detach(|| {

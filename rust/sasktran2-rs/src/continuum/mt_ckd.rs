@@ -464,23 +464,34 @@ fn evaluate<S: Scalar, const INCLUDE_RAYLEIGH: bool>(
     let initial_total = pressure_mb / 1013.0
         * (S::constant(273.0) / temperature)
         * (ALOSMT * REFERENCE_PATH_LENGTH_CM);
-    let dry_amount = initial_total * (S::constant(1.0) - h2o_vmr);
+    // Column amounts are formed as (pressure-independent fraction) times the
+    // initial column. The mixing ratios therefore stay finite at zero
+    // pressure, where every amount vanishes, and their pressure derivatives
+    // are exactly zero.
+    let dry_fraction = S::constant(1.0) - h2o_vmr;
     // Preserve MT_CKD's special pure-water convention. The selected branch is
     // differentiated analytically; as in the upstream piecewise model, the
     // derivative is undefined exactly at either threshold.
-    let h2o_amount = if (h2o_vmr.value() - 1.0).abs() < 1.0e-5 {
-        initial_total
+    let h2o_fraction = if (h2o_vmr.value() - 1.0).abs() < 1.0e-5 {
+        S::constant(1.0)
     } else {
-        h2o_vmr * dry_amount
+        h2o_vmr * dry_fraction
     };
-    let co2_amount = co2_vmr * dry_amount;
-    let o3_amount = o3_vmr * dry_amount;
-    let o2_amount = dry_amount * 0.21;
-    let broadening_amount = dry_amount * (0.78 + 0.009);
-    let total_amount = broadening_amount + h2o_amount + co2_amount + o3_amount + o2_amount;
-    let x_h2o = h2o_amount / total_amount;
-    let x_o2 = o2_amount / total_amount;
+    let co2_fraction = co2_vmr * dry_fraction;
+    let o3_fraction = o3_vmr * dry_fraction;
+    let o2_fraction = dry_fraction * 0.21;
+    let broadening_fraction = dry_fraction * (0.78 + 0.009);
+    let total_fraction =
+        broadening_fraction + h2o_fraction + co2_fraction + o3_fraction + o2_fraction;
+    let x_h2o = h2o_fraction / total_fraction;
+    let x_o2 = o2_fraction / total_fraction;
     let x_n2 = S::constant(1.0) - x_h2o - x_o2;
+
+    let h2o_amount = initial_total * h2o_fraction;
+    let co2_amount = initial_total * co2_fraction;
+    let o3_amount = initial_total * o3_fraction;
+    let o2_amount = initial_total * o2_fraction;
+    let total_amount = initial_total * total_fraction;
     let n2_amount = x_n2 * total_amount;
     let rho = pressure_mb / 1013.0 * (S::constant(296.0) / temperature);
     let amagat = pressure_mb / 1013.0 * (S::constant(273.0) / temperature);
@@ -527,7 +538,7 @@ fn evaluate<S: Scalar, const INCLUDE_RAYLEIGH: bool>(
             * amagat
             * (x_o2 / 0.446 + x_n2 * (0.3 / 0.446) + x_h2o)
             * model.coefficient(Field::O2Infrared1, spectral_index);
-        let o2_infrared2 = o2_amount / total_amount
+        let o2_infrared2 = x_o2
             * (1.0 / 0.209)
             * o2_amount
             * 1.0e-20
@@ -535,7 +546,7 @@ fn evaluate<S: Scalar, const INCLUDE_RAYLEIGH: bool>(
             * model.coefficient(Field::O2Infrared2, spectral_index);
         let o2_infrared3 =
             o2_amount / XLOSMT * amagat * model.coefficient(Field::O2Infrared3, spectral_index);
-        let o2_visible = o2_amount / total_amount
+        let o2_visible = x_o2
             * o2_amount
             * 1.0e-20
             * amagat
@@ -680,6 +691,56 @@ pub fn calculate_absorption(model: &MtCkd, state: AtmosphericState) -> Vec<f64> 
 mod tests {
     use super::*;
 
+    const ALL_FIELDS: [Field; N_FIELDS] = [
+        Field::H2OSelf,
+        Field::H2OSelfTemperatureExponent,
+        Field::H2OForeign,
+        Field::CO2,
+        Field::CO2TemperatureExponent,
+        Field::O3Constant,
+        Field::O3Linear,
+        Field::O3Quadratic,
+        Field::O2Fundamental,
+        Field::O2FundamentalEnergy,
+        Field::O2Infrared1,
+        Field::O2Infrared2,
+        Field::O2Infrared3,
+        Field::O2Visible,
+        Field::N2Rotation296,
+        Field::N2RotationScale296,
+        Field::N2Rotation220,
+        Field::N2RotationScale220,
+        Field::N2Fundamental272,
+        Field::N2Fundamental228,
+        Field::N2H2OEfficiency,
+        Field::N2Overtone,
+    ];
+
+    /// Fields grouped by the absorption term that consumes them.
+    const TERM_GROUPS: [&[Field]; 12] = [
+        &[Field::H2OSelf, Field::H2OSelfTemperatureExponent],
+        &[Field::H2OForeign],
+        &[Field::CO2, Field::CO2TemperatureExponent],
+        &[Field::O3Constant, Field::O3Linear, Field::O3Quadratic],
+        &[Field::O2Fundamental, Field::O2FundamentalEnergy],
+        &[Field::O2Infrared1],
+        &[Field::O2Infrared2],
+        &[Field::O2Infrared3],
+        &[Field::O2Visible],
+        &[
+            Field::N2Rotation296,
+            Field::N2RotationScale296,
+            Field::N2Rotation220,
+            Field::N2RotationScale220,
+        ],
+        &[
+            Field::N2Fundamental272,
+            Field::N2Fundamental228,
+            Field::N2H2OEfficiency,
+        ],
+        &[Field::N2Overtone],
+    ];
+
     fn state() -> AtmosphericState {
         AtmosphericState {
             pressure_pa: 101_325.0,
@@ -690,17 +751,126 @@ mod tests {
         }
     }
 
-    fn zero_coefficient_model() -> MtCkd {
+    fn model_from(values: impl Fn(usize, usize) -> f64) -> MtCkd {
         let mut bytes =
             Vec::with_capacity(HEADER_BYTES + SPECTRAL_POINTS * N_FIELDS * size_of::<f64>());
         bytes.extend_from_slice(TABLE_MAGIC);
         bytes.extend_from_slice(&(SPECTRAL_POINTS as u32).to_le_bytes());
         bytes.extend_from_slice(&(N_FIELDS as u32).to_le_bytes());
-        bytes.resize(
-            HEADER_BYTES + SPECTRAL_POINTS * N_FIELDS * size_of::<f64>(),
-            0,
-        );
+        for field in 0..N_FIELDS {
+            for spectral_index in 0..SPECTRAL_POINTS {
+                bytes.extend_from_slice(&values(field, spectral_index).to_le_bytes());
+            }
+        }
         MtCkd::from_bytes(&bytes).unwrap()
+    }
+
+    fn zero_coefficient_model() -> MtCkd {
+        model_from(|_, _| 0.0)
+    }
+
+    /// A smooth, roughly realistic synthetic coefficient. A few zeros select
+    /// the linear temperature-interpolation fallbacks.
+    fn synthetic_coefficient(field: Field, spectral_index: usize) -> f64 {
+        let phase = 0.37 * spectral_index as f64 + field as usize as f64;
+        let shape = 1.0 + 0.5 * phase.sin();
+        match field {
+            Field::H2OSelf => 1.0e-22 * shape,
+            Field::H2OSelfTemperatureExponent => 3.0 * shape,
+            Field::H2OForeign => 1.0e-23 * shape,
+            Field::CO2 | Field::O2Fundamental | Field::O2Infrared2 | Field::O2Visible => {
+                1.0e-6 * shape
+            }
+            Field::CO2TemperatureExponent => 1.5 * shape,
+            Field::O3Constant => 1.0e-2 * shape,
+            Field::O3Linear => 1.0e-4 * phase.cos(),
+            Field::O3Quadratic => 1.0e-6 * shape,
+            Field::O2FundamentalEnergy => 200.0 * shape,
+            Field::O2Infrared1
+            | Field::O2Infrared3
+            | Field::N2Rotation296
+            | Field::N2Fundamental272
+            | Field::N2Overtone => 1.0e-3 * shape,
+            Field::N2Rotation220 if spectral_index.is_multiple_of(7) => 0.0,
+            Field::N2Rotation220 => 1.2e-3 * shape,
+            Field::N2RotationScale296 => 1.2 + 0.1 * shape,
+            Field::N2RotationScale220 => 1.25 + 0.1 * shape,
+            Field::N2Fundamental228 if spectral_index.is_multiple_of(5) => 0.0,
+            Field::N2Fundamental228 => 1.3e-3 * shape,
+            Field::N2H2OEfficiency => 0.9 * shape,
+        }
+    }
+
+    fn model_with(fields: &[Field]) -> MtCkd {
+        model_from(|field, spectral_index| {
+            fields
+                .iter()
+                .find(|candidate| **candidate as usize == field)
+                .map_or(0.0, |candidate| {
+                    synthetic_coefficient(*candidate, spectral_index)
+                })
+        })
+    }
+
+    fn perturbed(state: AtmosphericState, input: usize, delta: f64) -> AtmosphericState {
+        let mut state = state;
+        match input {
+            0 => state.pressure_pa += delta,
+            1 => state.temperature_k += delta,
+            2 => state.h2o_vmr += delta,
+            3 => state.co2_vmr += delta,
+            4 => state.o3_vmr += delta,
+            _ => unreachable!(),
+        }
+        state
+    }
+
+    fn assert_matches_central_differences(
+        model: &MtCkd,
+        state: AtmosphericState,
+        include_rayleigh: bool,
+        label: &str,
+    ) {
+        let (reference, value): (_, fn(&MtCkd, AtmosphericState) -> Vec<f64>) = if include_rayleigh
+        {
+            (calculate_linearized(model, state), calculate)
+        } else {
+            (
+                calculate_absorption_linearized(model, state),
+                calculate_absorption,
+            )
+        };
+        let analytic = [
+            &reference.d_pressure_pa,
+            &reference.d_temperature_k,
+            &reference.d_h2o_vmr,
+            &reference.d_co2_vmr,
+            &reference.d_o3_vmr,
+        ];
+        let perturbations = [1.0, 1.0e-3, 1.0e-7, 1.0e-8, 1.0e-8];
+
+        for input in 0..N_INPUTS {
+            let delta = perturbations[input];
+            let above = value(model, perturbed(state, input, delta));
+            let below = value(model, perturbed(state, input, -delta));
+            let largest = analytic[input]
+                .iter()
+                .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+            for spectral_index in 0..SPECTRAL_POINTS {
+                let numeric = (above[spectral_index] - below[spectral_index]) / (2.0 * delta);
+                let exact = analytic[input][spectral_index];
+                // Allow for rounding in the difference quotient and for terms
+                // whose derivative is negligible compared with the spectrum.
+                let rounding =
+                    64.0 * f64::EPSILON * reference.extinction[spectral_index].abs() / delta;
+                let tolerance =
+                    2.0e-5 * numeric.abs().max(exact.abs()) + rounding + 1.0e-10 * largest;
+                assert!(
+                    (numeric - exact).abs() <= tolerance,
+                    "{label}: input={input}, index={spectral_index}, numeric={numeric:e}, analytic={exact:e}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -716,64 +886,39 @@ mod tests {
     }
 
     #[test]
-    fn analytic_derivatives_match_central_differences() {
-        let model = zero_coefficient_model();
-        let reference = calculate_linearized(&model, state());
-        let perturbations = [1.0, 1.0e-3, 1.0e-7, 1.0e-8, 1.0e-8];
-        let analytic = [
-            &reference.d_pressure_pa,
-            &reference.d_temperature_k,
-            &reference.d_h2o_vmr,
-            &reference.d_co2_vmr,
-            &reference.d_o3_vmr,
-        ];
-
-        for input in 0..N_INPUTS {
-            let mut above = state();
-            let mut below = state();
-            let delta = perturbations[input];
-            match input {
-                0 => {
-                    above.pressure_pa += delta;
-                    below.pressure_pa -= delta;
-                }
-                1 => {
-                    above.temperature_k += delta;
-                    below.temperature_k -= delta;
-                }
-                2 => {
-                    above.h2o_vmr += delta;
-                    below.h2o_vmr -= delta;
-                }
-                3 => {
-                    above.co2_vmr += delta;
-                    below.co2_vmr -= delta;
-                }
-                4 => {
-                    above.o3_vmr += delta;
-                    below.o3_vmr -= delta;
-                }
-                _ => unreachable!(),
-            }
-            let above = calculate(&model, above);
-            let below = calculate(&model, below);
-            for spectral_index in 1..SPECTRAL_POINTS {
-                let numeric = (above[spectral_index] - below[spectral_index]) / (2.0 * delta);
-                let scale = numeric.abs().max(analytic[input][spectral_index].abs());
-                if scale > 1.0e-18 {
-                    assert!(
-                        (numeric - analytic[input][spectral_index]).abs() <= 2.0e-5 * scale,
-                        "input={input}, index={spectral_index}, numeric={numeric:e}, analytic={:e}",
-                        analytic[input][spectral_index]
-                    );
-                }
-            }
+    fn every_absorption_term_has_correct_analytic_derivatives() {
+        for (group_index, fields) in TERM_GROUPS.iter().enumerate() {
+            let model = model_with(fields);
+            let absorption = calculate_absorption(&model, state());
+            assert!(
+                absorption.iter().any(|value| *value > 0.0),
+                "term group {group_index} contributes no absorption"
+            );
+            assert_matches_central_differences(
+                &model,
+                state(),
+                false,
+                &format!("term group {group_index}"),
+            );
         }
     }
 
     #[test]
+    fn complete_spectrum_has_correct_analytic_derivatives() {
+        let model = model_with(&ALL_FIELDS);
+        assert_matches_central_differences(&model, state(), false, "absorption");
+        assert_matches_central_differences(&model, state(), true, "with Rayleigh");
+        assert_matches_central_differences(
+            &zero_coefficient_model(),
+            state(),
+            true,
+            "Rayleigh only",
+        );
+    }
+
+    #[test]
     fn value_only_evaluation_matches_linearized_values() {
-        let model = zero_coefficient_model();
+        let model = model_with(&ALL_FIELDS);
         assert_eq!(
             calculate(&model, state()),
             calculate_linearized(&model, state()).extinction
@@ -785,32 +930,50 @@ mod tests {
     }
 
     #[test]
+    fn zero_pressure_is_finite_with_the_limiting_pressure_derivative() {
+        let model = model_with(&ALL_FIELDS);
+        let mut vacuum = state();
+        vacuum.pressure_pa = 0.0;
+        let reference = calculate_absorption_linearized(&model, vacuum);
+        for derivative in [
+            &reference.extinction,
+            &reference.d_pressure_pa,
+            &reference.d_temperature_k,
+            &reference.d_h2o_vmr,
+            &reference.d_co2_vmr,
+            &reference.d_o3_vmr,
+        ] {
+            assert!(derivative.iter().all(|value| value.is_finite()));
+        }
+        assert!(reference.extinction.iter().all(|value| *value == 0.0));
+
+        // Ozone is the only absorption term linear in pressure; every other
+        // term is quadratic and has zero slope at zero pressure.
+        let ozone = model_with(TERM_GROUPS[3]);
+        let ozone_slope: Vec<f64> = calculate_absorption(&ozone, state())
+            .into_iter()
+            .map(|value| value / state().pressure_pa)
+            .collect();
+        assert!(ozone_slope.iter().any(|value| *value != 0.0));
+        for (spectral_index, (analytic, expected)) in
+            reference.d_pressure_pa.iter().zip(&ozone_slope).enumerate()
+        {
+            assert!(
+                (analytic - expected).abs() <= 1.0e-12 * expected.abs(),
+                "index={spectral_index}, analytic={analytic:e}, expected={expected:e}"
+            );
+        }
+    }
+
+    #[test]
     fn pure_water_branch_is_finite_and_linearized() {
-        let model = zero_coefficient_model();
+        let model = model_with(&ALL_FIELDS);
         let mut pure_water = state();
         pure_water.h2o_vmr = 1.0;
 
         let reference = calculate_linearized(&model, pure_water);
         assert!(reference.extinction.iter().all(|value| value.is_finite()));
         assert!(reference.d_h2o_vmr.iter().all(|value| value.is_finite()));
-
-        let delta = 1.0e-7;
-        let mut above = pure_water;
-        let mut below = pure_water;
-        above.h2o_vmr += delta;
-        below.h2o_vmr -= delta;
-        let above = calculate(&model, above);
-        let below = calculate(&model, below);
-        for spectral_index in 1..SPECTRAL_POINTS {
-            let numeric = (above[spectral_index] - below[spectral_index]) / (2.0 * delta);
-            let analytic = reference.d_h2o_vmr[spectral_index];
-            let scale = numeric.abs().max(analytic.abs());
-            if scale > 1.0e-18 {
-                assert!(
-                    (numeric - analytic).abs() <= 2.0e-7 * scale,
-                    "index={spectral_index}, numeric={numeric:e}, analytic={analytic:e}"
-                );
-            }
-        }
+        assert_matches_central_differences(&model, pure_water, true, "pure water");
     }
 }

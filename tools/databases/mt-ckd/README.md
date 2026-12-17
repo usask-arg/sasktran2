@@ -34,7 +34,9 @@ python tools/databases/mt-ckd/generate_mt_ckd_4_3.py \
 ```
 
 The script verifies the source revisions and refuses modified MT_CKD source,
-MT_CKD data, or LBLRTM source. Through the external probe, it enables each
+MT_CKD data, or LBLRTM source. Both artifacts are generated in a staging
+directory and moved into `--output-directory` only after both reproduce the
+hashes below, so a failed or mismatched run leaves existing files untouched. Through the external probe, it enables each
 continuum component separately and reconstructs the 22 fields in the exact
 order consumed by `rust/sasktran2-rs/src/continuum/mt_ckd.rs`. It then runs all
 components, including the standalone model's historical Rayleigh term, for the
