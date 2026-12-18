@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 import sasktran2 as sk
 
 
@@ -388,7 +387,6 @@ def test_extinction_cloud_width_wf_interpolated_grid():
         )
 
 
-@pytest.mark.skip()
 def test_extinction_cloud_radius_wf_interpolated_grid():
     scens = _test_scenarios()
     new_altitudes = np.array([0, 10000, 30000, 70000])
@@ -434,5 +432,5 @@ def test_extinction_cloud_radius_wf_interpolated_grid():
             radiance["wf_cloud_lognormal_median_radius"],
             radiance["wf_cloud_lognormal_median_radius_numeric"],
             wf_dim="cloud_altitude",
-            decimal=2,
+            decimal=4,
         )

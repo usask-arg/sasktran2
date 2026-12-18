@@ -12,7 +12,7 @@ use sasktran2_rs::constituent::types::number_density_scatterer::NumberDensitySca
 use crate::constituent::atmo_storage::AtmosphereStorage;
 use crate::optical::optical_property::PyOpticalProperty;
 
-fn parse_out_of_bounds_mode(
+pub(crate) fn parse_out_of_bounds_mode(
     out_of_bounds_mode: Option<&str>,
 ) -> PyResult<sasktran2_rs::interpolation::OutOfBoundsMode> {
     match out_of_bounds_mode.unwrap_or("zero") {
@@ -24,7 +24,7 @@ fn parse_out_of_bounds_mode(
     }
 }
 
-fn extract_array_dict(
+pub(crate) fn extract_array_dict(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<HashMap<String, Array1<f64>>> {
     let mut out = HashMap::new();

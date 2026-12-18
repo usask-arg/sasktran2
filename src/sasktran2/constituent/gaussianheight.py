@@ -4,14 +4,23 @@ from typing import Any
 
 import numpy as np
 
+from sasktran2._core_rust import PyGaussianHeightExtinction
 from sasktran2.atmosphere import Atmosphere
 from sasktran2.optical.base import OpticalProperty
-from sasktran2.util.interpolation import linear_interpolating_matrix
 
 from .base import Constituent
 
 
+def _as_profile(value, num_altitudes: int) -> np.ndarray:
+    value = np.asarray(value, dtype=np.float64)
+    if value.size == 1:
+        return np.full(num_altitudes, value.item(), dtype=np.float64)
+    return value.reshape(-1)
+
+
 class GaussianHeightExtinction(Constituent):
+    _constituent: PyGaussianHeightExtinction
+
     def __init__(
         self,
         optical_property: OpticalProperty,
@@ -44,11 +53,17 @@ class GaussianHeightExtinction(Constituent):
             Interpolation mode for outside of the boundaries of the altitude grid, "extend" and "zero" are supported, by default "zero"
         kwargs : dict
             Additional arguments to pass to the optical property.
+
+        Notes
+        -----
+        Derivatives require nonzero total atmospheric scattering wherever the
+        profile can add scattering, e.g. ``vertical_optical_depth = 0`` with no
+        background scatterer cannot be linearized.
         """
         super().__init__()
 
         self._out_of_bounds_mode = out_of_bounds_mode
-        self._altitudes_m = altitudes_m
+        self._altitudes_m = np.asarray(altitudes_m, dtype=np.float64)
         self._optical_property = optical_property
 
         # Save inputs as array datatype so that they are mutable
@@ -59,6 +74,23 @@ class GaussianHeightExtinction(Constituent):
         self._vertical_optical_depth_wavel_nm = vertical_optical_depth_wavel_nm
 
         self._kwargs = kwargs
+
+        # Evaluated in add_to_atmosphere and reused by the register_derivative
+        # call that follows it on the same state
+        self._reference_cross_section = None
+
+        self._constituent = PyGaussianHeightExtinction(
+            optical_property,
+            self._altitudes_m,
+            self._height_m.item(),
+            self._width_fwhm_m.item(),
+            self._vertical_optical_depth.item(),
+            out_of_bounds_mode,
+            **self._aux_inputs(),
+        )
+
+    def _aux_inputs(self) -> dict:
+        return {k: np.asarray(v, dtype=np.float64) for k, v in self._kwargs.items()}
 
     def __getattr__(self, __name: str) -> Any:
         if __name in self.__dict__.get("_kwargs", {}):
@@ -95,218 +127,58 @@ class GaussianHeightExtinction(Constituent):
     def vertical_optical_depth(self, vertical_optical_depth: np.ndarray):
         self._vertical_optical_depth = vertical_optical_depth
 
+    @property
+    def number_density(self) -> np.ndarray | None:
+        """
+        Number density [m^-3] on ``altitudes_m`` as of the last calculation,
+        or None before the first calculation
+        """
+        return self._constituent.number_density
+
+    def _reference_wavelength(self) -> np.ndarray:
+        return np.array([self._vertical_optical_depth_wavel_nm], dtype=float)
+
+    def _sync_constituent_state(self) -> None:
+        """Pushes the current parameters, aux inputs and reference cross section to Rust"""
+        self._reference_cross_section = _as_profile(
+            self._optical_property.cross_sections(
+                self._reference_wavelength(),
+                altitudes_m=self._altitudes_m,
+                **self._kwargs,
+            ).extinction,
+            len(self._altitudes_m),
+        )
+
+        # Setting the aux inputs clears the Rust reference cross section, so a
+        # failure below never leaves new parameters normalized by an old one
+        self._constituent.aux_inputs = self._aux_inputs()
+        self._constituent.set_profile(
+            np.asarray(self._height_m, dtype=float).item(),
+            np.asarray(self._width_fwhm_m, dtype=float).item(),
+            np.asarray(self._vertical_optical_depth, dtype=float).item(),
+        )
+        self._constituent.set_reference_cross_section(self._reference_cross_section)
+
     def add_to_atmosphere(self, atmo: Atmosphere):
-        interp_matrix = linear_interpolating_matrix(
-            self._altitudes_m,
-            atmo.model_geometry.altitudes(),
-            self._out_of_bounds_mode,
-        )
-
-        interped_kwargs = {k: interp_matrix @ v for k, v in self._kwargs.items()}
-
-        self._xs_at_wavel = self._optical_property.cross_sections(
-            np.array([self._vertical_optical_depth_wavel_nm]),
-            altitudes_m=self._altitudes_m,
-            **self._kwargs,
-        ).extinction.flatten()
-
-        # Unnormalized gaussian since we will normalize to vertical optical depth anyways
-        self._gaussian = np.exp(
-            -4
-            * np.log(2)
-            * (self._altitudes_m - self._height_m) ** 2
-            / self._width_fwhm_m**2
-        )
-
-        self._optical_quants = self._optical_property.atmosphere_quantities(
-            atmo, **interped_kwargs
-        )
-
-        self._gaussian_od = np.trapezoid(self._gaussian, self._altitudes_m)
-        self._number_density = (
-            self._gaussian
-            * self._vertical_optical_depth
-            / self._gaussian_od
-            / self._xs_at_wavel
-        )
-        self._interp_numden = interp_matrix @ self._number_density
-
-        atmo.storage.total_extinction[:] += (
-            self._optical_quants.extinction * (self._interp_numden)[:, np.newaxis]
-        )
-
-        atmo.storage.ssa[:] += (
-            self._optical_quants.ssa * (self._interp_numden)[:, np.newaxis]
-        )
-
-        atmo.storage.leg_coeff[:] += (
-            self._optical_quants.ssa[np.newaxis, :, :]
-            * (self._interp_numden)[np.newaxis, :, np.newaxis]
-            * self._optical_quants.leg_coeff
-        )
-
-        # Convert back to SSA for ease of use later in the derivatives
-        self._optical_quants.ssa[:] /= self._optical_quants.extinction
-        self._optical_quants.ssa[~np.isfinite(self._optical_quants.ssa)] = 1
+        self._sync_constituent_state()
+        self._constituent.add_to_atmosphere(atmo)
 
     def register_derivative(self, atmo: Atmosphere, name):
-        interp_matrix = linear_interpolating_matrix(
-            self._altitudes_m,
-            atmo.model_geometry.altitudes(),
-            self._out_of_bounds_mode,
+        # Derivatives are of the state from the preceding add_to_atmosphere;
+        # only the cross section derivatives are added so the cached forward
+        # optics stay valid
+        if self._constituent.number_density is None:
+            self._sync_constituent_state()
+        d_reference_cross_section = {
+            k: _as_profile(v, len(self._altitudes_m))
+            for k, v in self._optical_property.cross_section_derivatives(
+                self._reference_wavelength(),
+                altitudes_m=self._altitudes_m,
+                **self._kwargs,
+            ).items()
+        }
+        self._constituent.set_reference_cross_section(
+            self._reference_cross_section, d_reference_cross_section
         )
-        interped_kwargs = {k: interp_matrix @ v for k, v in self._kwargs.items()}
-
-        derivs = {}
-
-        # common terms
-        d_gaussian_d_height = (
-            self._gaussian
-            * 8
-            * np.log(2)
-            * (self._altitudes_m - self._height_m)
-            / self._width_fwhm_m**2
-        )
-        d_gaussian_d_width = (
-            self._gaussian
-            * 8
-            * np.log(2)
-            * (self._altitudes_m - self._height_m) ** 2
-            / self._width_fwhm_m**3
-        )
-        outer_term = (
-            self._vertical_optical_depth / self._gaussian_od / self._xs_at_wavel
-        )
-
-        d_extinction = self._optical_quants.extinction
-        d_ssa = (
-            self._optical_quants.extinction
-            * (self._optical_quants.ssa - atmo.storage.ssa)
-            / atmo.storage.total_extinction
-        )
-        d_leg_coeff = self._optical_quants.leg_coeff - atmo.storage.leg_coeff
-        scat_factor = (self._optical_quants.ssa * self._optical_quants.extinction) / (
-            atmo.storage.ssa * atmo.storage.total_extinction
-        )
-
-        # height derivative
-        h_deriv_mapping = atmo.storage.get_derivative_mapping(f"wf_{name}_height_m")
-        h1 = d_gaussian_d_height
-        h2 = (
-            self._gaussian
-            * np.trapezoid(d_gaussian_d_height, self._altitudes_m)
-            / self._gaussian_od
-        )
-        h_deriv_mapping.d_extinction[:] += d_extinction
-        h_deriv_mapping.d_ssa[:] += d_ssa
-        h_deriv_mapping.d_leg_coeff[:] += d_leg_coeff
-        h_deriv_mapping.scat_factor[:] += scat_factor
-        h_deriv_mapping.interp_dim = f"{name}_height_m"
-        h_deriv_mapping.interpolator = interp_matrix @ (
-            (outer_term * (h1 - h2))[:, np.newaxis]
-        )
-
-        # width derivative
-        w_deriv_mapping = atmo.storage.get_derivative_mapping(f"wf_{name}_width_fwhm_m")
-        w1 = d_gaussian_d_width
-        w2 = (
-            self._gaussian
-            * np.trapezoid(d_gaussian_d_width, self._altitudes_m)
-            / self._gaussian_od
-        )
-        w_deriv_mapping.d_extinction[:] += d_extinction
-        w_deriv_mapping.d_ssa[:] += d_ssa
-        w_deriv_mapping.d_leg_coeff[:] += d_leg_coeff
-        w_deriv_mapping.scat_factor[:] += scat_factor
-        w_deriv_mapping.interp_dim = f"{name}_width_fwhm_m"
-        w_deriv_mapping.interpolator = interp_matrix @ (
-            (outer_term * (w1 - w2))[:, np.newaxis]
-        )
-
-        # optical depth derivative
-        tau_deriv_mapping = atmo.storage.get_derivative_mapping(
-            f"wf_{name}_vertical_optical_depth"
-        )
-        tau_deriv_mapping.d_extinction[:] += d_extinction
-        tau_deriv_mapping.d_ssa[:] += d_ssa
-        tau_deriv_mapping.d_leg_coeff[:] += d_leg_coeff
-        tau_deriv_mapping.scat_factor[:] += scat_factor
-        tau_deriv_mapping.interp_dim = f"{name}_vertical_optical_depth"
-        tau_deriv_mapping.interpolator = interp_matrix @ (
-            (self._gaussian / self._gaussian_od / self._xs_at_wavel)[:, np.newaxis]
-        )
-
-        optical_derivs = self._optical_property.optical_derivatives(
-            atmo, **interped_kwargs
-        )
-        vertical_deriv_factor = 1 / self._xs_at_wavel
-        d_vertical_deriv_factor = self._optical_property.cross_section_derivatives(
-            np.array([self._vertical_optical_depth_wavel_nm]),
-            altitudes_m=self._altitudes_m,
-            **self._kwargs,
-        )
-        for _, val in d_vertical_deriv_factor.items():
-            # convert from derivative of x to derivative of 1/x
-            val *= -1 * vertical_deriv_factor**2  # noqa: PLW2901
-
-        for key, val in optical_derivs.items():
-            # Code copied from numdenscatterer.py
-            deriv_mapping = atmo.storage.get_derivative_mapping(f"wf_{name}_{key}")
-
-            deriv_mapping.d_extinction[:] += val.d_extinction
-            d_extinction_scat = val.d_ssa
-
-            # First, the optical property returns back d_scattering extinction in the d_ssa container,
-            # convert this to d_ssa
-            deriv_mapping.d_ssa[:] += (
-                d_extinction_scat - val.d_extinction * self._optical_quants.ssa
-            ) / self._optical_quants.extinction
-            deriv_mapping.d_leg_coeff[:] += val.d_leg_coeff
-
-            if key in d_vertical_deriv_factor:
-                # Have to make some adjustments
-
-                # The change in extinction is adjusted
-                deriv_mapping.d_extinction[:] += (
-                    self._optical_quants.extinction
-                    / (interp_matrix @ vertical_deriv_factor)[:, np.newaxis]
-                    * (interp_matrix @ d_vertical_deriv_factor[key])[:, np.newaxis]
-                )
-
-                # Change in single scatter albedo should be invariant whether or not we are
-                # in extinction space or number density space
-
-            # Start with leg_coeff
-            deriv_mapping.d_leg_coeff[:] += (
-                self._optical_quants.leg_coeff - atmo.storage.leg_coeff
-            ) * (
-                1 / self._optical_quants.ssa * deriv_mapping.d_ssa
-                + 1 / self._optical_quants.extinction * deriv_mapping.d_extinction
-            )[
-                np.newaxis, :, :
-            ]
-
-            # Then adjust d_ssa
-            deriv_mapping.d_ssa[:] *= self._optical_quants.extinction
-            deriv_mapping.d_ssa[:] += deriv_mapping.d_extinction * (
-                self._optical_quants.ssa - atmo.storage.ssa
-            )
-            deriv_mapping.d_ssa[:] /= atmo.storage.total_extinction
-
-            # TODO: The model should probably handle this
-            norm_factor = deriv_mapping.d_leg_coeff.max(axis=0)
-            norm_factor[norm_factor == 0] = 1
-
-            deriv_mapping.scat_factor[:] = (
-                self._optical_quants.ssa * self._optical_quants.extinction
-            ) / (atmo.storage.ssa * atmo.storage.total_extinction)
-
-            deriv_mapping.d_leg_coeff[:] /= norm_factor[np.newaxis, :, :]
-            deriv_mapping.scat_factor[:] *= norm_factor
-
-            deriv_mapping.interpolator = (
-                interp_matrix * self._number_density[np.newaxis, :]
-            )
-            deriv_mapping.interp_dim = f"{name}_altitude"
-
-        return derivs
+        self._constituent.register_derivative(atmo, name)
+        return {}
