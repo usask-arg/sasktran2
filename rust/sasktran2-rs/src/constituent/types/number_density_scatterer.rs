@@ -1,12 +1,27 @@
 use crate::atmosphere::*;
 use crate::constituent::traits::*;
 use crate::interpolation::linear::linear_interpolating_matrix;
+use crate::optical::storage::OpticalQuantities;
 use crate::optical::traits::*;
 use crate::prelude::*;
+use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
-use ndarray::{CowArray, Ix1};
+use ndarray::{CowArray, Ix1, Ix3, ShapeBuilder};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use rayon::slice::ParallelSliceMut;
+
+/// A scalar parameter that the number density profile depends on, with the
+/// profile's derivative with respect to it on the scatterer's density grid.
+///
+/// When a scatterer has density parameters they replace the default
+/// per-altitude density derivative: each parameter produces one derivative
+/// mapping named `wf_{constituent}_{name}` with output dimension
+/// `{constituent}_{name}`.
+pub struct DensityParameter {
+    pub name: String,
+    pub d_number_density: Array1<f64>,
+}
 
 pub struct NumberDensityScatterer<T>
 where
@@ -19,8 +34,11 @@ where
     pub vertical_deriv_factor: Array1<f64>,
     pub d_vertical_deriv_factor: HashMap<String, Array1<f64>>,
     pub wf_name: String,
+    density_parameters: Option<Vec<DensityParameter>>,
     interp_mode: crate::interpolation::OutOfBoundsMode,
     native_grid: bool,
+    cache_forward_optics: bool,
+    forward_optics: Mutex<Option<OpticalQuantities>>,
 }
 
 enum ScattererAuxInputs<'a> {
@@ -55,8 +73,11 @@ where
             vertical_deriv_factor,
             d_vertical_deriv_factor: HashMap::new(),
             wf_name: "number_density".to_string(),
+            density_parameters: None,
             interp_mode: crate::interpolation::OutOfBoundsMode::Zero,
             native_grid: false,
+            cache_forward_optics: false,
+            forward_optics: Mutex::new(None),
         }
     }
 
@@ -71,8 +92,11 @@ where
             vertical_deriv_factor,
             d_vertical_deriv_factor: HashMap::new(),
             wf_name: "number_density".to_string(),
+            density_parameters: None,
             interp_mode: crate::interpolation::OutOfBoundsMode::Zero,
             native_grid: true,
+            cache_forward_optics: false,
+            forward_optics: Mutex::new(None),
         }
     }
 
@@ -93,6 +117,8 @@ where
 
     pub fn set_aux_inputs(&mut self, aux_inputs: HashMap<String, Array1<f64>>) {
         self.aux_inputs = aux_inputs;
+        // Cached optics were computed from the previous inputs
+        self.take_forward_optics();
     }
 
     pub fn set_vertical_deriv_factor(&mut self, vertical_deriv_factor: Array1<f64>) {
@@ -108,6 +134,53 @@ where
 
     pub fn set_wf_name(&mut self, wf_name: String) {
         self.wf_name = wf_name;
+    }
+
+    /// Replaces the per-altitude density derivative with derivatives with
+    /// respect to scalar profile parameters. `None` restores the default.
+    pub fn set_density_parameters(&mut self, density_parameters: Option<Vec<DensityParameter>>) {
+        self.density_parameters = density_parameters;
+    }
+
+    pub fn density_parameters(&self) -> Option<&[DensityParameter]> {
+        self.density_parameters.as_deref()
+    }
+
+    /// When enabled, `add_to_atmosphere` keeps its optical quantities and the
+    /// next `register_derivatives` reuses them instead of evaluating the
+    /// optical property again. Only enable this when every
+    /// `register_derivatives` call follows an `add_to_atmosphere` on the same
+    /// atmosphere state, as in `Atmosphere.internal_object`. Changing the aux
+    /// inputs drops the cached optics; the optical property may be swapped
+    /// between the two calls only for an equivalent one (the Python bindings
+    /// attach a fresh wrapper of the same object for each call).
+    pub fn set_cache_forward_optics(&mut self, enabled: bool) {
+        self.cache_forward_optics = enabled;
+        if !enabled {
+            self.take_forward_optics();
+        }
+    }
+
+    fn take_forward_optics(&self) -> Option<OpticalQuantities> {
+        self.forward_optics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn store_forward_optics(&self, optical_quants: OpticalQuantities) {
+        *self
+            .forward_optics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(optical_quants);
+    }
+
+    /// Suffix of the mapping that holds the per-unit-density optical terms
+    fn base_density_name(&self) -> &str {
+        match self.density_parameters.as_deref() {
+            Some([first, ..]) => &first.name,
+            _ => &self.wf_name,
+        }
     }
 
     fn interpolation_matrix<S>(&self, target_altitudes: &ArrayBase<S, Ix1>) -> Option<Array2<f64>>
@@ -183,6 +256,193 @@ where
     }
 }
 
+// Phase-function moments are visited once per (location, wavelength) column,
+// and each column is short (one entry per moment), so per-column ndarray view
+// construction costs more than the arithmetic. Every phase-function array here
+// has a contiguous moment axis: optical properties store
+// [location, wavelength, moment] and the atmosphere [moment, location,
+// wavelength] in column-major order. The helpers below address columns as
+// plain slices of that memory, copying only an array in an unexpected layout.
+
+/// Wavelengths per parallel work item when visiting phase-function columns
+const PHASE_WAVELENGTH_TILE: usize = 16;
+/// Locations per block within a work item; with the wavelength tile this
+/// keeps both the location-major and moment-major arrays cache local
+const PHASE_LOCATION_TILE: usize = 16;
+
+/// Read access to contiguous moment columns by (location, wavelength)
+struct MomentColumns<'a> {
+    data: &'a [f64],
+    location_stride: usize,
+    wavelength_stride: usize,
+    num_moments: usize,
+    num_locations: usize,
+    num_wavelengths: usize,
+}
+
+impl<'a> MomentColumns<'a> {
+    /// From a [location, wavelength, moment] array in standard layout
+    fn location_major(array: &'a CowArray<'_, f64, Ix3>) -> Self {
+        let (num_locations, num_wavelengths, num_moments) = array.dim();
+        MomentColumns {
+            data: array
+                .as_slice()
+                .expect("location-major moments must be in standard layout"),
+            location_stride: num_wavelengths * num_moments,
+            wavelength_stride: num_moments,
+            num_moments,
+            num_locations,
+            num_wavelengths,
+        }
+    }
+
+    /// From a [moment, location, wavelength] array in column-major layout
+    fn moment_major(array: &'a CowArray<'_, f64, Ix3>) -> Self {
+        let (num_moments, num_locations, num_wavelengths) = array.dim();
+        MomentColumns {
+            data: array
+                .as_slice_memory_order()
+                .expect("moment-major moments must be column-major"),
+            location_stride: num_moments,
+            wavelength_stride: num_moments * num_locations,
+            num_moments,
+            num_locations,
+            num_wavelengths,
+        }
+    }
+
+    /// Errors unless the columns cover a [moment, location, wavelength]
+    /// target of dimension `target_dim`; iterating mismatched columns would
+    /// otherwise silently truncate
+    fn ensure_matches(&self, name: &str, target_dim: (usize, usize, usize)) -> Result<()> {
+        let dim = (self.num_moments, self.num_locations, self.num_wavelengths);
+        anyhow::ensure!(
+            dim == target_dim,
+            "{name} phase moments have shape (moment, location, wavelength) {dim:?}, expected \
+             {target_dim:?}"
+        );
+        Ok(())
+    }
+
+    #[inline]
+    fn column(&self, location: usize, wavelength: usize) -> &'a [f64] {
+        let start = location * self.location_stride + wavelength * self.wavelength_stride;
+        &self.data[start..start + self.num_moments]
+    }
+}
+
+fn is_column_major(array: &ArrayView3<'_, f64>) -> bool {
+    array.view().reversed_axes().is_standard_layout()
+}
+
+/// A [moment, location, wavelength] array in column-major layout, borrowed
+/// when it already is
+fn moment_major<'a>(array: ArrayView3<'a, f64>) -> CowArray<'a, f64, Ix3> {
+    if is_column_major(&array) {
+        CowArray::from(array)
+    } else {
+        let mut owned = Array3::zeros(array.raw_dim().f());
+        owned.assign(&array);
+        CowArray::from(owned)
+    }
+}
+
+/// Calls `f(location, wavelength, column)` for every moment column of `target`
+/// ([moment, location, wavelength]), in parallel over wavelength tiles. When
+/// `cell_values` ([location, wavelength]) is given the value `f` returns is
+/// stored there.
+fn for_each_phase_column<F>(
+    target: &mut ArrayViewMut3<'_, f64>,
+    cell_values: Option<&mut ArrayViewMut2<'_, f64>>,
+    f: F,
+) where
+    F: Fn(usize, usize, &mut [f64]) -> f64 + Sync,
+{
+    if !is_column_major(&target.view()) {
+        let mut owned = Array3::zeros(target.raw_dim().f());
+        owned.assign(target);
+        for_each_phase_column(&mut owned.view_mut(), cell_values, f);
+        target.assign(&owned);
+        return;
+    }
+
+    let (num_moments, num_locations, num_wavelengths) = target.dim();
+    if let Some(values) = cell_values.as_ref() {
+        assert_eq!(values.dim(), (num_locations, num_wavelengths));
+    }
+    if num_moments == 0 || num_locations == 0 || num_wavelengths == 0 {
+        return;
+    }
+    let wavelength_stride = num_moments * num_locations;
+    let data = target
+        .as_slice_memory_order_mut()
+        .expect("column-major array is contiguous");
+
+    let visit = |tile: usize, data: &mut [f64], mut values: Option<ArrayViewMut2<'_, f64>>| {
+        let wavelength_start = tile * PHASE_WAVELENGTH_TILE;
+        let tile_wavelengths = data.len() / wavelength_stride;
+        for location_start in (0..num_locations).step_by(PHASE_LOCATION_TILE) {
+            let location_end = (location_start + PHASE_LOCATION_TILE).min(num_locations);
+            for local_wavelength in 0..tile_wavelengths {
+                let slab = &mut data[local_wavelength * wavelength_stride
+                    ..(local_wavelength + 1) * wavelength_stride];
+                for location in location_start..location_end {
+                    let column = &mut slab[location * num_moments..(location + 1) * num_moments];
+                    let value = f(location, wavelength_start + local_wavelength, column);
+                    if let Some(values) = values.as_mut() {
+                        values[[location, local_wavelength]] = value;
+                    }
+                }
+            }
+        }
+    };
+
+    let tiles = data.par_chunks_mut(PHASE_WAVELENGTH_TILE * wavelength_stride);
+    match cell_values {
+        Some(values) => tiles
+            .zip(
+                values
+                    .axis_chunks_iter_mut(Axis(1), PHASE_WAVELENGTH_TILE)
+                    .into_par_iter(),
+            )
+            .enumerate()
+            .for_each(|(tile, (data, values))| visit(tile, data, Some(values))),
+        None => tiles
+            .enumerate()
+            .for_each(|(tile, data)| visit(tile, data, None)),
+    }
+}
+
+/// Copies the optical terms of a scatterer derivative mapping
+fn copy_scatterer_mapping(
+    target: &mut DerivMappingView<'_>,
+    source: &DerivMappingView<'_>,
+) -> Result<()> {
+    target.d_extinction.assign(&source.d_extinction);
+    target.d_ssa.assign(&source.d_ssa);
+    target
+        .d_legendre
+        .as_mut()
+        .ok_or_else(|| anyhow!("Target mapping missing d_legendre"))?
+        .assign(
+            source
+                .d_legendre
+                .as_ref()
+                .ok_or_else(|| anyhow!("Source mapping missing d_legendre"))?,
+        );
+    target
+        .scat_factor
+        .as_mut()
+        .ok_or_else(|| anyhow!("Target mapping missing scat_factor"))?
+        .assign(
+            source
+                .scat_factor
+                .as_ref()
+                .ok_or_else(|| anyhow!("Source mapping missing scat_factor"))?,
+        );
+    Ok(())
+}
+
 fn scale_native_scatterer_derivative(
     mapping: &mut DerivMappingView<'_>,
     scale: &Array1<f64>,
@@ -239,23 +499,22 @@ where
         })?;
 
         let mut outputs = outputs.mut_view();
+        let optical_legendre = legendre.as_standard_layout();
+        let optical_columns = MomentColumns::location_major(&optical_legendre);
+        optical_columns.ensure_matches("Optical property", outputs.legendre.dim())?;
 
         let thread_pool = crate::threading::thread_pool()?;
 
         thread_pool.install(|| {
             Zip::from(outputs.total_extinction.axis_iter_mut(Axis(1)))
                 .and(outputs.ssa.axis_iter_mut(Axis(1)))
-                .and(outputs.legendre.axis_iter_mut(Axis(2)))
                 .and(optical_quants.cross_section.axis_iter(Axis(1)))
                 .and(optical_quants.ssa.axis_iter(Axis(1)))
-                .and(legendre.axis_iter(Axis(1)))
                 .par_for_each(
                     |mut output_extinction_col,
                      mut output_ssa_col,
-                     mut output_legendre_wavelength,
                      species_ext_col,
-                     species_scat_col,
-                     optical_legendre_wavelength| {
+                     species_scat_col| {
                         Zip::from(&mut output_extinction_col)
                             .and(&mut output_ssa_col)
                             .and(&species_ext_col)
@@ -267,25 +526,29 @@ where
                                     *output_ssa += species_scat * nd;
                                 },
                             );
-
-                        for (geo_idx, mut output_legendre_col) in output_legendre_wavelength
-                            .columns_mut()
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let optical_legendre_row = optical_legendre_wavelength.row(geo_idx);
-                            let species_scat = species_scat_col[geo_idx];
-                            let nd = interp_numden[geo_idx];
-
-                            Zip::from(&mut output_legendre_col)
-                                .and(&optical_legendre_row)
-                                .for_each(|output_legendre, optical_legendre| {
-                                    *output_legendre += species_scat * nd * optical_legendre;
-                                });
-                        }
                     },
                 );
+
+            for_each_phase_column(
+                &mut outputs.legendre,
+                None,
+                |location, wavelength, column| {
+                    let weight =
+                        optical_quants.ssa[[location, wavelength]] * interp_numden[location];
+                    for (output_legendre, optical_legendre) in column
+                        .iter_mut()
+                        .zip(optical_columns.column(location, wavelength))
+                    {
+                        *output_legendre += weight * optical_legendre;
+                    }
+                    0.0
+                },
+            );
         });
+
+        if self.cache_forward_optics {
+            self.store_forward_optics(optical_quants);
+        }
 
         Ok(())
     }
@@ -313,24 +576,55 @@ where
             .as_ref()
             .ok_or_else(|| anyhow!("Optical property not set"))?;
 
-        let optical_quants = optical_prop.optical_quantities(inputs, &aux_inputs)?;
+        let num_wavelengths = outputs.total_extinction.ncols();
+        let cached_quants = self
+            .take_forward_optics()
+            .filter(|quants| quants.cross_section.dim() == (num_locations, num_wavelengths));
+        let (optical_quants, optical_derivs) = match cached_quants {
+            Some(quants) => (
+                quants,
+                optical_prop.optical_derivatives(inputs, &aux_inputs)?,
+            ),
+            // Values and derivatives in one pass, so properties that share
+            // intermediates compute them once.
+            None => optical_prop.optical_quantities_and_derivatives(inputs, &aux_inputs)?,
+        };
         let optical_legendre = optical_quants.legendre.as_ref().ok_or_else(|| {
             anyhow!("Scattering optical property did not provide legendre coefficients")
         })?;
+        let optical_legendre = optical_legendre.as_standard_layout();
+        let optical_columns = MomentColumns::location_major(&optical_legendre);
+        let output_legendre = moment_major(outputs.legendre.view());
+        let output_columns = MomentColumns::moment_major(&output_legendre);
+        let moment_dim = output_legendre.dim();
+        optical_columns.ensure_matches("Optical property", moment_dim)?;
+
+        if let Some(parameters) = self.density_parameters.as_ref() {
+            anyhow::ensure!(
+                !parameters.is_empty(),
+                "Density parameters were set but the list is empty"
+            );
+            for parameter in parameters {
+                self.validate_spatial_values(
+                    &parameter.d_number_density,
+                    num_locations,
+                    &parameter.name,
+                )?;
+            }
+        }
 
         // At zero total scattering, normalized SSA/phase derivatives cannot
         // represent the directional addition of a scattering species. Silently
         // substituting zero for the singular factors loses the source derivative.
         // Reject only active parameters that can add scattering: zero-opacity
         // wavelengths and locations outside the profile's support remain valid.
-        let active_density_parameter: Vec<bool> = match interp_matrix.as_ref() {
-            Some(matrix) => matrix
-                .rows()
-                .into_iter()
-                .map(|row| {
-                    row.iter()
-                        .zip(self.vertical_deriv_factor.iter())
-                        .any(|(&weight, &factor)| weight != 0.0 && factor != 0.0)
+        let active_source: Vec<bool> = match self.density_parameters.as_ref() {
+            // Lengths were validated against the density grid above
+            Some(parameters) => (0..parameters[0].d_number_density.len())
+                .map(|idx| {
+                    parameters
+                        .iter()
+                        .any(|parameter| parameter.d_number_density[idx] != 0.0)
                 })
                 .collect(),
             None => self
@@ -339,6 +633,18 @@ where
                 .map(|&factor| factor != 0.0)
                 .collect(),
         };
+        let active_density_parameter: Vec<bool> = match interp_matrix.as_ref() {
+            Some(matrix) => matrix
+                .rows()
+                .into_iter()
+                .map(|row| {
+                    row.iter()
+                        .zip(active_source.iter())
+                        .any(|(&weight, &active)| weight != 0.0 && active)
+                })
+                .collect(),
+            None => active_source,
+        };
         for ((location, wavelength), &species_scattering) in optical_quants.ssa.indexed_iter() {
             if active_density_parameter[location]
                 && species_scattering > 0.0
@@ -346,13 +652,20 @@ where
                     * outputs.total_extinction[[location, wavelength]]
                     == 0.0
             {
+                let names = match self.density_parameters.as_deref() {
+                    Some(parameters) => parameters
+                        .iter()
+                        .map(|parameter| format!("wf_{constituent_name}_{}", parameter.name))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    None => format!("wf_{constituent_name}_{}", self.wf_name),
+                };
                 anyhow::bail!(
-                    "Cannot compute wf_{constituent_name}_{}: total scattering is zero at native \
-                     location {location}, wavelength index {wavelength}, but this parameter can \
-                     add scattering. Include nonzero physical background scattering, use a \
+                    "Cannot compute {names}: total scattering is zero at native location \
+                     {location}, wavelength index {wavelength}, but the density can add \
+                     scattering there. Include nonzero physical background scattering, use a \
                      positive starting density, or set calculate_derivatives=False for a \
-                     forward-only calculation.",
-                    self.wf_name
+                     forward-only calculation."
                 );
             }
         }
@@ -368,7 +681,7 @@ where
                 }
             });
 
-        let wf_name = format!("wf_{constituent_name}_{}", self.wf_name);
+        let wf_name = format!("wf_{constituent_name}_{}", self.base_density_name());
         let mut deriv_mapping = deriv_generator
             .get_derivative_mapping(&wf_name)
             .with_scatterer();
@@ -382,6 +695,10 @@ where
                 .scat_factor
                 .as_mut()
                 .ok_or_else(|| anyhow!("Scatterer derivative mapping missing scat_factor"))?;
+            anyhow::ensure!(
+                d_legendre.dim() == moment_dim,
+                "Derivative mapping phase moments do not match the atmosphere"
+            );
 
             thread_pool.install(|| {
                 Zip::from(mapping.d_extinction.axis_iter_mut(Axis(1)))
@@ -448,29 +765,16 @@ where
                         },
                     );
 
-                Zip::from(d_legendre.axis_iter_mut(Axis(2)))
-                    .and(optical_legendre.axis_iter(Axis(1)))
-                    .and(outputs.legendre.axis_iter(Axis(2)))
-                    .par_for_each(
-                        |mut d_legendre_wavelength,
-                         optical_legendre_wavelength,
-                         output_legendre_wavelength| {
-                            for (geo_idx, mut d_legendre_col) in
-                                d_legendre_wavelength.columns_mut().into_iter().enumerate()
-                            {
-                                let optical_legendre_row = optical_legendre_wavelength.row(geo_idx);
-                                let output_legendre_col =
-                                    output_legendre_wavelength.column(geo_idx);
-
-                                Zip::from(&mut d_legendre_col)
-                                    .and(&optical_legendre_row)
-                                    .and(&output_legendre_col)
-                                    .for_each(|d_legendre, optical_legendre, output_legendre| {
-                                        *d_legendre += optical_legendre - output_legendre;
-                                    });
-                            }
-                        },
-                    );
+                for_each_phase_column(d_legendre, None, |location, wavelength, column| {
+                    for ((d_legendre, optical_legendre), output_legendre) in column
+                        .iter_mut()
+                        .zip(optical_columns.column(location, wavelength))
+                        .zip(output_columns.column(location, wavelength))
+                    {
+                        *d_legendre += optical_legendre - output_legendre;
+                    }
+                    0.0
+                });
             });
         }
 
@@ -490,32 +794,7 @@ where
             let mut conversion = deriv_generator
                 .get_derivative_mapping(&mapping_name)
                 .with_scatterer();
-            {
-                let density = deriv_mapping.mut_view();
-                let mut mapping = conversion.mut_view();
-                mapping.d_extinction.assign(&density.d_extinction);
-                mapping.d_ssa.assign(&density.d_ssa);
-                mapping
-                    .d_legendre
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("Conversion mapping missing d_legendre"))?
-                    .assign(
-                        density
-                            .d_legendre
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("Density mapping missing d_legendre"))?,
-                    );
-                mapping
-                    .scat_factor
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("Conversion mapping missing scat_factor"))?
-                    .assign(
-                        density
-                            .scat_factor
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("Density mapping missing scat_factor"))?,
-                    );
-            }
+            copy_scatterer_mapping(&mut conversion.mut_view(), &deriv_mapping.mut_view())?;
             let d_number_density = &self.number_density * d_vertical / &self.vertical_deriv_factor;
             if let Some(interp_matrix) = interp_matrix.as_ref() {
                 let mut interpolator = interp_matrix.clone();
@@ -531,7 +810,35 @@ where
             conversion.set_assign_name(&assign_name);
         }
 
-        if let Some(interp_matrix) = interp_matrix.as_ref() {
+        if let Some(parameters) = self.density_parameters.as_ref() {
+            // Every parameter changes only the density, so all mappings share
+            // the per-unit-density optical terms of the base mapping and
+            // differ only in their (location x 1) interpolator.
+            for (idx, parameter) in parameters.iter().enumerate() {
+                let interpolator = match interp_matrix.as_ref() {
+                    Some(interp_matrix) => interp_matrix.dot(&parameter.d_number_density),
+                    None => parameter.d_number_density.clone(),
+                }
+                .insert_axis(Axis(1));
+                let interp_dim = format!("{constituent_name}_{}", parameter.name);
+
+                if idx == 0 {
+                    deriv_mapping.set_interpolator(&interpolator);
+                    deriv_mapping.set_interp_dim(&interp_dim);
+                    continue;
+                }
+                let mapping_name = format!("wf_{constituent_name}_{}", parameter.name);
+                let mut parameter_mapping = deriv_generator
+                    .get_derivative_mapping(&mapping_name)
+                    .with_scatterer();
+                copy_scatterer_mapping(
+                    &mut parameter_mapping.mut_view(),
+                    &deriv_mapping.mut_view(),
+                )?;
+                parameter_mapping.set_interpolator(&interpolator);
+                parameter_mapping.set_interp_dim(&interp_dim);
+            }
+        } else if let Some(interp_matrix) = interp_matrix.as_ref() {
             let mut density_interpolator = interp_matrix.clone();
             Zip::from(density_interpolator.columns_mut())
                 .and(&self.vertical_deriv_factor)
@@ -545,8 +852,6 @@ where
             scale_native_scatterer_derivative(&mut mapping, &self.vertical_deriv_factor)?;
             deriv_mapping.set_interp_dim("location");
         }
-
-        let optical_derivs = optical_prop.optical_derivatives(inputs, &aux_inputs)?;
 
         for (key, val) in optical_derivs.iter() {
             let native_state_parameter = !self.aux_inputs.contains_key(key)
@@ -620,22 +925,6 @@ where
                                     );
                             },
                         );
-
-                    Zip::from(d_legendre.axis_iter_mut(Axis(2)))
-                        .and(val_legendre.axis_iter(Axis(1)))
-                        .par_for_each(|mut d_legendre_wavelength, val_legendre_wavelength| {
-                            for (geo_idx, mut d_legendre_col) in
-                                d_legendre_wavelength.columns_mut().into_iter().enumerate()
-                            {
-                                let val_legendre_row = val_legendre_wavelength.row(geo_idx);
-
-                                Zip::from(&mut d_legendre_col)
-                                    .and(&val_legendre_row)
-                                    .for_each(|d_legendre, val_legendre| {
-                                        *d_legendre += val_legendre;
-                                    });
-                            }
-                        });
                 });
 
                 if conversion_on_native_grid
@@ -651,46 +940,67 @@ where
                     }
                 }
 
+                let val_legendre = val_legendre.as_standard_layout();
+                let val_columns = MomentColumns::location_major(&val_legendre);
+                val_columns.ensure_matches(&format!("{key} derivative"), moment_dim)?;
+                anyhow::ensure!(
+                    d_legendre.dim() == moment_dim,
+                    "Derivative mapping phase moments do not match the atmosphere"
+                );
+
+                let d_extinction = &mapping.d_extinction;
+                let d_ssa = &mapping.d_ssa;
                 thread_pool.install(|| {
-                    d_legendre
-                        .axis_iter_mut(Axis(2))
-                        .into_par_iter()
-                        .enumerate()
-                        .for_each(|(wavelength_idx, mut d_legendre_wavelength)| {
-                            let optical_legendre_wavelength =
-                                optical_legendre.index_axis(Axis(1), wavelength_idx);
-                            let output_legendre_wavelength =
-                                outputs.legendre.index_axis(Axis(2), wavelength_idx);
+                    // One pass per phase-function column: add the property's
+                    // own derivative, weight the phase change by the relative
+                    // change in scattering, then normalize. Reads d_ssa
+                    // before it is converted to total-albedo space below.
+                    for_each_phase_column(
+                        d_legendre,
+                        Some(scat_factor),
+                        |location, wavelength, column| {
+                            let species_ssa_val = species_ssa[[location, wavelength]];
+                            let species_ext = optical_quants.cross_section[[location, wavelength]];
+                            let factor = if species_ext > 0.0 && species_ssa_val > 0.0 {
+                                d_ssa[[location, wavelength]] / species_ssa_val
+                                    + d_extinction[[location, wavelength]] / species_ext
+                            } else {
+                                // A species with no scattering contributes no phase
+                                // weighting, including at a hard line-wing cutoff.
+                                0.0
+                            };
 
-                            for (geo_idx, mut d_legendre_col) in
-                                d_legendre_wavelength.columns_mut().into_iter().enumerate()
+                            let mut norm_factor = f64::NEG_INFINITY;
+                            for (((d_legendre, val_legendre), optical_legendre), output_legendre) in
+                                column
+                                    .iter_mut()
+                                    .zip(val_columns.column(location, wavelength))
+                                    .zip(optical_columns.column(location, wavelength))
+                                    .zip(output_columns.column(location, wavelength))
                             {
-                                let optical_legendre_row = optical_legendre_wavelength.row(geo_idx);
-                                let output_legendre_col =
-                                    output_legendre_wavelength.column(geo_idx);
-                                let species_ssa_val = species_ssa[[geo_idx, wavelength_idx]];
-                                let species_ext =
-                                    optical_quants.cross_section[[geo_idx, wavelength_idx]];
-                                let factor = if species_ext > 0.0 && species_ssa_val > 0.0 {
-                                    mapping.d_ssa[[geo_idx, wavelength_idx]] / species_ssa_val
-                                        + mapping.d_extinction[[geo_idx, wavelength_idx]]
-                                            / species_ext
-                                } else {
-                                    // A species with no scattering contributes no phase
-                                    // weighting, including at a hard line-wing cutoff.
-                                    0.0
-                                };
-
-                                Zip::from(&mut d_legendre_col)
-                                    .and(&optical_legendre_row)
-                                    .and(&output_legendre_col)
-                                    .for_each(|d_legendre, optical_legendre, output_legendre| {
-                                        *d_legendre +=
-                                            (optical_legendre - output_legendre) * factor;
-                                    });
+                                *d_legendre += val_legendre;
+                                *d_legendre += (optical_legendre - output_legendre) * factor;
+                                norm_factor = norm_factor.max(*d_legendre);
                             }
-                        });
+                            if norm_factor == 0.0 {
+                                norm_factor = 1.0;
+                            }
+                            for d_legendre in column.iter_mut() {
+                                *d_legendre /= norm_factor;
+                            }
 
+                            let total_scattering = outputs.ssa[[location, wavelength]]
+                                * outputs.total_extinction[[location, wavelength]];
+                            if total_scattering > 0.0 {
+                                species_ssa_val * species_ext / total_scattering * norm_factor
+                            } else {
+                                0.0
+                            }
+                        },
+                    );
+                });
+
+                thread_pool.install(|| {
                     Zip::from(mapping.d_ssa.axis_iter_mut(Axis(1)))
                         .and(mapping.d_extinction.axis_iter(Axis(1)))
                         .and(species_ssa.axis_iter(Axis(1)))
@@ -726,45 +1036,6 @@ where
                                             }
                                         },
                                     );
-                            },
-                        );
-
-                    Zip::from(d_legendre.axis_iter_mut(Axis(2)))
-                        .and(scat_factor.axis_iter_mut(Axis(1)))
-                        .and(species_ssa.axis_iter(Axis(1)))
-                        .and(optical_quants.cross_section.axis_iter(Axis(1)))
-                        .and(outputs.ssa.axis_iter(Axis(1)))
-                        .and(outputs.total_extinction.axis_iter(Axis(1)))
-                        .par_for_each(
-                            |mut d_legendre_wavelength,
-                             mut scat_factor_col,
-                             species_ssa_col,
-                             species_ext_col,
-                             total_ssa_col,
-                             total_ext_col| {
-                                for (geo_idx, mut d_legendre_col) in
-                                    d_legendre_wavelength.columns_mut().into_iter().enumerate()
-                                {
-                                    let mut norm_factor = f64::NEG_INFINITY;
-                                    for val in d_legendre_col.iter() {
-                                        norm_factor = norm_factor.max(*val);
-                                    }
-                                    if norm_factor == 0.0 {
-                                        norm_factor = 1.0;
-                                    }
-
-                                    let total_scattering =
-                                        total_ssa_col[geo_idx] * total_ext_col[geo_idx];
-                                    scat_factor_col[geo_idx] = if total_scattering > 0.0 {
-                                        species_ssa_col[geo_idx] * species_ext_col[geo_idx]
-                                            / total_scattering
-                                            * norm_factor
-                                    } else {
-                                        0.0
-                                    };
-
-                                    d_legendre_col.mapv_inplace(|val| val / norm_factor);
-                                }
                             },
                         );
                 });
