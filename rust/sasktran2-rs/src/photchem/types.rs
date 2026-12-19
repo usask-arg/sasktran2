@@ -138,10 +138,8 @@ impl Molecule {
             (MoleculeBase::O, rest)
         } else if let Some(rest) = s.strip_prefix("N2") {
             (MoleculeBase::N2, rest)
-        } else if let Some(rest) = s.strip_prefix("CO2") {
-            (MoleculeBase::CO2, rest)
         } else {
-            return None;
+            (MoleculeBase::CO2, s.strip_prefix("CO2")?)
         };
 
         let rest = rest.trim();
@@ -276,18 +274,16 @@ impl PhotoReaction {
 
         let excitation_band = if photon == "hv" || photon == "hν" {
             None
-        } else if let Some(band) = photon
-            .strip_prefix("hv(")
-            .or_else(|| photon.strip_prefix("hν("))
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            let band = band.trim();
+        } else {
+            let band = photon
+                .strip_prefix("hv(")
+                .or_else(|| photon.strip_prefix("hν("))
+                .and_then(|s| s.strip_suffix(')'))?
+                .trim();
             if band.is_empty() {
                 return None;
             }
             Some(band.to_string())
-        } else {
-            return None;
         };
 
         let products: Vec<Molecule> = rhs
