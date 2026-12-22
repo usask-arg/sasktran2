@@ -264,7 +264,7 @@ where
 // wavelength] in column-major order. The helpers below address columns as
 // plain slices of that memory, copying only an array in an unexpected layout.
 
-/// Wavelengths per parallel work item when visiting phase-function columns
+/// Most wavelengths per parallel work item when visiting phase-function columns
 const PHASE_WAVELENGTH_TILE: usize = 16;
 /// Locations per block within a work item; with the wavelength tile this
 /// keeps both the location-major and moment-major arrays cache local
@@ -331,6 +331,12 @@ impl<'a> MomentColumns<'a> {
     }
 }
 
+/// Wavelengths per parallel work item, reduced from [`PHASE_WAVELENGTH_TILE`]
+/// when there are too few wavelengths to give every thread a full tile
+fn phase_wavelength_tile(num_wavelengths: usize, num_threads: usize) -> usize {
+    (num_wavelengths / num_threads.max(1)).clamp(1, PHASE_WAVELENGTH_TILE)
+}
+
 fn is_column_major(array: &ArrayView3<'_, f64>) -> bool {
     array.view().reversed_axes().is_standard_layout()
 }
@@ -374,12 +380,13 @@ fn for_each_phase_column<F>(
         return;
     }
     let wavelength_stride = num_moments * num_locations;
+    let wavelength_tile = phase_wavelength_tile(num_wavelengths, rayon::current_num_threads());
     let data = target
         .as_slice_memory_order_mut()
         .expect("column-major array is contiguous");
 
     let visit = |tile: usize, data: &mut [f64], mut values: Option<ArrayViewMut2<'_, f64>>| {
-        let wavelength_start = tile * PHASE_WAVELENGTH_TILE;
+        let wavelength_start = tile * wavelength_tile;
         let tile_wavelengths = data.len() / wavelength_stride;
         for location_start in (0..num_locations).step_by(PHASE_LOCATION_TILE) {
             let location_end = (location_start + PHASE_LOCATION_TILE).min(num_locations);
@@ -397,12 +404,12 @@ fn for_each_phase_column<F>(
         }
     };
 
-    let tiles = data.par_chunks_mut(PHASE_WAVELENGTH_TILE * wavelength_stride);
+    let tiles = data.par_chunks_mut(wavelength_tile * wavelength_stride);
     match cell_values {
         Some(values) => tiles
             .zip(
                 values
-                    .axis_chunks_iter_mut(Axis(1), PHASE_WAVELENGTH_TILE)
+                    .axis_chunks_iter_mut(Axis(1), wavelength_tile)
                     .into_par_iter(),
             )
             .enumerate()
@@ -1070,5 +1077,49 @@ where
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_columns_are_visited_once_for_any_tiling() {
+        for num_threads in [1, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads)
+                .build()
+                .unwrap();
+            for num_wavelengths in [1, 10, 16, 17, 50] {
+                let mut target = Array3::<f64>::zeros((2, 20, num_wavelengths).f());
+                let mut values = Array2::<f64>::zeros((20, num_wavelengths).f());
+                pool.install(|| {
+                    for_each_phase_column(
+                        &mut target.view_mut(),
+                        Some(&mut values.view_mut()),
+                        |location, wavelength, column| {
+                            let value = (1 + location + 100 * wavelength) as f64;
+                            column.iter_mut().for_each(|c| *c += value);
+                            value
+                        },
+                    )
+                });
+                for ((location, wavelength), &value) in values.indexed_iter() {
+                    let expected = (1 + location + 100 * wavelength) as f64;
+                    assert_eq!(value, expected);
+                    assert_eq!(target[[0, location, wavelength]], expected);
+                    assert_eq!(target[[1, location, wavelength]], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_tiles_keep_threads_busy() {
+        assert_eq!(phase_wavelength_tile(10, 1), 10);
+        assert_eq!(phase_wavelength_tile(200, 1), PHASE_WAVELENGTH_TILE);
+        assert_eq!(phase_wavelength_tile(16, 8), 2);
+        assert_eq!(phase_wavelength_tile(10, 24), 1);
     }
 }

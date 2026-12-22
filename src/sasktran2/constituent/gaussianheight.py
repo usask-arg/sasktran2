@@ -63,7 +63,8 @@ class GaussianHeightExtinction(Constituent):
         super().__init__()
 
         self._out_of_bounds_mode = out_of_bounds_mode
-        self._altitudes_m = np.asarray(altitudes_m, dtype=np.float64)
+        # Copied, since the Rust constituent keeps its own copy of the grid
+        self._altitudes_m = np.array(altitudes_m, dtype=np.float64)
         self._optical_property = optical_property
 
         # Save inputs as array datatype so that they are mutable

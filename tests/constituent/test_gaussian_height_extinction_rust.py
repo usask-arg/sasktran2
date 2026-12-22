@@ -218,3 +218,84 @@ def test_gaussian_height_rejects_invalid_profiles():
     )
     with pytest.raises(ValueError, match="has no area on the altitude grid"):
         _run_atmosphere(cloud)
+
+
+@pytest.mark.parametrize(
+    ("height_m", "width_fwhm_m"),
+    [(10000.0, 3000.0), (15000.0, 3000.0), (15000.0, 2500.0), (2000.0, 500.0)],
+)
+@pytest.mark.parametrize("optical", ["mie", "henyey_greenstein"])
+def test_gaussian_height_without_background_scatterer(optical, height_m, width_fwhm_m):
+    """
+    Narrow profiles underflow far from the peak, which must not raise or give
+    non-finite weighting functions
+    """
+    altitudes_m = np.arange(0, 65001, 1000.0)
+    config = sk.Config()
+    geometry = sk.Geometry1D(
+        0.6,
+        0,
+        6372000,
+        altitudes_m,
+        sk.InterpolationMethod.LinearInterpolation,
+        sk.GeometryType.Spherical,
+    )
+    viewing_geo = sk.ViewingGeometry()
+    viewing_geo.add_ray(sk.TangentAltitudeSolar(height_m, 0, 200000, 0.6))
+
+    if optical == "mie":
+        optical_property = _optical_property(
+            sk.optical.database.OpticalDatabaseGenericScattererRust
+        )
+        kwargs = {"lognormal_median_radius": np.full_like(altitudes_m, 105.0)}
+    else:
+        optical_property = sk.optical.HenyeyGreenstein.from_parameters(
+            wavelength_nm=np.array([400.0, 800.0]),
+            xs_total=np.array([1e-12, 1e-12]),
+            ssa=np.array([0.99, 0.99]),
+            g=np.array([0.7, 0.7]),
+        )
+        kwargs = {}
+
+    def radiance(cls, calculate_derivatives):
+        atmosphere = sk.Atmosphere(
+            geometry,
+            config,
+            wavelengths_nm=np.array([550.0, 700.0]),
+            calculate_derivatives=calculate_derivatives,
+        )
+        atmosphere["cloud"] = cls(
+            optical_property=optical_property,
+            altitudes_m=altitudes_m,
+            height_m=height_m,
+            width_fwhm_m=width_fwhm_m,
+            vertical_optical_depth=0.1,
+            vertical_optical_depth_wavel_nm=550,
+            **kwargs,
+        )
+        return sk.Engine(config, geometry, viewing_geo).calculate_radiance(atmosphere)
+
+    result = radiance(sk.constituent.GaussianHeightExtinction, True)
+    reference = radiance(ReferenceGaussianHeightExtinction, False)
+
+    np.testing.assert_allclose(
+        result["radiance"].to_numpy(), reference["radiance"].to_numpy(), rtol=1e-10
+    )
+    for parameter in PROFILE_PARAMETERS:
+        assert np.isfinite(result[f"wf_cloud_{parameter}"].to_numpy()).all()
+
+
+def test_gaussian_height_copies_altitude_grid():
+    altitudes_m = np.arange(0, 65001, 1000.0)
+    cloud = _constituent(
+        sk.constituent.GaussianHeightExtinction,
+        sk.optical.database.OpticalDatabaseGenericScattererRust,
+        altitudes_m,
+    )
+    _run_atmosphere(cloud)
+    before = cloud.number_density.copy()
+
+    altitudes_m *= 0.5
+    _run_atmosphere(cloud)
+    np.testing.assert_array_equal(cloud.number_density, before)
+    np.testing.assert_array_equal(cloud._altitudes_m, np.arange(0, 65001, 1000.0))

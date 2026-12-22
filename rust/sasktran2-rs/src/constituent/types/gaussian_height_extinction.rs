@@ -42,6 +42,13 @@ where
     scatterer: NumberDensityScatterer<T>,
 }
 
+/// The gaussian is set to exactly zero where it is below this fraction of its
+/// largest value on the grid. Far in the tail it would otherwise underflow,
+/// leaving levels where the scattering is zero or subnormal but its derivatives
+/// are not, which cannot be linearized. This is far below double precision
+/// relative to the profile, and far above the smallest normal double.
+const GAUSSIAN_TAIL_CUTOFF: f64 = 1e-100;
+
 /// Trapezoidal integral of y over x
 fn trapezoid(y: &Array1<f64>, x: &Array1<f64>) -> f64 {
     y.windows(2)
@@ -225,9 +232,18 @@ where
         let mut gaussian = Array1::zeros(num_altitudes);
         let mut d_gaussian_d_height = Array1::zeros(num_altitudes);
         let mut d_gaussian_d_width = Array1::zeros(num_altitudes);
+        let min_exponent = altitudes
+            .iter()
+            .map(|z| c * (z - h) * (z - h))
+            .fold(f64::INFINITY, f64::min);
+        let max_exponent = min_exponent - GAUSSIAN_TAIL_CUTOFF.ln();
         for i in 0..num_altitudes {
             let dz = altitudes[i] - h;
-            let g = (-c * dz * dz).exp();
+            let exponent = c * dz * dz;
+            if exponent > max_exponent {
+                continue;
+            }
+            let g = (-exponent).exp();
             gaussian[i] = g;
             d_gaussian_d_height[i] = g * 2.0 * c * dz;
             d_gaussian_d_width[i] = g * 2.0 * c * dz * dz / w;
@@ -461,6 +477,24 @@ mod tests {
         );
         let single = Array1::from_vec(vec![12500.0]);
         assert!(GaussianHeightExtinction::<NoOptics>::new(single, 12500.0, 5000.0, 0.25).is_err());
+    }
+
+    #[test]
+    fn negligible_tail_is_exactly_zero() {
+        let xs = Array1::from_elem(61, 1e-12);
+        let constituent = profile(10000.0, 3000.0, 0.1, &xs);
+        let number_density = constituent.number_density().unwrap();
+        let peak = number_density.iter().cloned().fold(0.0, f64::max);
+        let parameters = constituent.scatterer.density_parameters().unwrap();
+
+        assert_eq!(number_density[60], 0.0);
+        for (i, &n) in number_density.iter().enumerate() {
+            if n == 0.0 {
+                assert!(parameters.iter().all(|p| p.d_number_density[i] == 0.0));
+            } else {
+                assert!(n > 0.5 * GAUSSIAN_TAIL_CUTOFF * peak);
+            }
+        }
     }
 
     #[test]
