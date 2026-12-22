@@ -276,8 +276,17 @@ def test_threaded_native_products_match_one_thread(
     cotangent.data[:] = np.linspace(-0.4, 1.3, cotangent.size).reshape(cotangent.shape)
     expected = reference.vjp(cotangent, parameters=tuple(names))
     actual = threaded.vjp(cotangent, parameters=tuple(names))
+    # Source threads add up the lines of sight in a different order. With the
+    # forcing polynomial of degree 4 the terms nearly cancel at this solar
+    # zenith angle, which magnifies the rounding to 1e-12 of the largest value.
+    noise = 1.0e-10 if forcing_order else 0.0
     for name in names:
-        xr.testing.assert_allclose(actual[name], expected[name], rtol=1.0e-12, atol=0)
+        xr.testing.assert_allclose(
+            actual[name],
+            expected[name],
+            rtol=1.0e-12,
+            atol=noise * float(abs(expected[name]).max()),
+        )
 
 
 @pytest.mark.parametrize("forcing_order", [0, 4])
