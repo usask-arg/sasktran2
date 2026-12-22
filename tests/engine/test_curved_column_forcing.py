@@ -218,11 +218,12 @@ def test_vector_diffuse_rotation_matches_successive_orders():
     np.testing.assert_allclose(change, reference, atol=0.03)
 
 
-def test_shifted_forcing_rejects_derivatives():
+def test_diffuse_rotation_rejects_derivatives():
     optics = scenes.rayleigh_optics([450.0])
     config = sk.Config()
     config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
     config.curved_column_forcing_order = 2
+    config.curved_column_diffuse_rotation = True
     geometry = scenes.geometry(0.5, sk.GeometryType.Spherical)
     viewing = sk.ViewingGeometry()
     viewing.add_ray(sk.GroundViewingSolar(0.5, 0.0, 0.8, 200000.0))

@@ -1,7 +1,8 @@
 # Curved-Column Multiple Scattering: Finite Rotation of the Emitters — Design
 
 Date: 2026-12-16, rewritten 2026-12-22. Status: experimental options
-implemented (1D, radiance); results in section 5. Builds on
+implemented (1D; the forcing with derivatives, the diffuse rotation radiance
+only); results in section 5. Builds on
 `docs/specs/2026-12-08-curved-column-multiple-scatter-design.md` (the "main
 spec": the operator and the exact-angle forcing, §3.6) and
 `docs/specs/2026-12-09-curved-column-2d-ladder-design.md` (the ladder).
@@ -14,8 +15,8 @@ the planet. It does so in two places, and one option corrects each:
 
 | Option | Corrects | Cost (section 5.4) |
 |---|---|---|
-| `curved_column_forcing_order` 1–4, default 0 | the direct sunlight that emitters scatter or the surface reflects (first-order forcing) | 1.8× |
-| `curved_column_diffuse_rotation`, default off; needs the first | the diffuse field that emitters scatter or the surface reflects | 6× |
+| `curved_column_forcing_order` 1–4, default 0 | the direct sunlight that emitters scatter or the surface reflects (first-order forcing) | 1.6× |
+| `curved_column_diffuse_rotation`, default off; needs the first | the diffuse field that emitters scatter or the surface reflects | 5× |
 
 Both keep the independent columns and azimuthal modes, the diffuse operator
 and its solve, and the tangent-ray geometry.
@@ -97,6 +98,22 @@ K₁ and K₂ must be applied together. They partly cancel, and at SZA 85,
 azimuth 90, K₁ alone was worse than no diffuse correction (750 nm: 0.49 %
 against 0.17 % rms, and 0.10 % with both; Python reference).
 
+### 2.5 Derivatives of the forcing
+
+The forcing radiance is linear in the levels' ssa a1_l and ssa b1_l, in the
+polynomial's coefficients and in the reflected beam's. The extinction enters
+through each segment's weights (transmission and level weights, times cos and
+sin of k d) and the transmission from the surface to the node; the angles d are
+geometry. The derivatives of a segment's weights along the two or more
+extinctions of its layer follow from the same running sums as those of the
+isotropic weights. The tangent carries the state and its derivative along each
+ray. The adjoint stores the state before every segment of one ray, then
+runs the transposed recurrence back.
+
+The polynomial's coefficients are bilinear in the beams (the transmissions at
+the columns and at the fit's nodes) and the BRDF there. The fit itself is
+geometry, so the chain to the extinction is that of the columns' transmissions.
+
 ## 3. Implementation
 
 - `ColumnOperator` (`cpp/lib/curved_column/column_shift.cpp`):
@@ -105,6 +122,14 @@ against 0.17 % rms, and 0.10 % with both; Python reference).
   (2.4) and `solve_shifted`, which replaces `solve` when an option is on.
   `build_tables` adds the angular tables weighted by d and d² for
   `displaced_sweep`.
+- Derivatives: `rotated_forcing` also gives its tangent and
+  `rotated_forcing_adjoint` its transpose, both through
+  `segment_shift_derivatives`. `solve_shifted_tangent` and
+  `solve_shifted_adjoint` share their implementation with `solve_tangent` and
+  `solve_adjoint` (`column_derivatives.cpp`), which differ only in the forcing
+  and the direct beam. In the source, the nodes of the fits are further
+  beams after the columns in the solar geometry, and `forcing_shift` and
+  `forcing_shift_adjoint` go from beams to polynomials and back.
 - `CurvedColumnSource`: the solar geometry on the 1° grid and the fits
   (`fit_forcing`), once per geometry. For the diffuse option every column is
   also solved at Θ and Θ ± 1°, in one block, with a forcing of degree at most
@@ -113,8 +138,8 @@ against 0.17 % rms, and 0.10 % with both; Python reference).
 - Plumbing: C++ `Config`, C API, Rust, Python property, and the
   `OrbitalPlaneEngine` structural signature.
 
-Rejected with an error: derivatives (`NotImplementedError` in Python before
-the native call), `Geometry2D` (and so `OrbitalPlaneEngine`), and combination
+Rejected with an error: derivatives with the diffuse rotation
+(`NotImplementedError` in Python before the native call), `Geometry2D` (and so `OrbitalPlaneEngine`), and combination
 with `curved_column_ladder_orders`, which contains both rotations through its
 own stencil and would count them twice. `num_stokes` 1 and 3 are supported.
 
@@ -217,16 +242,21 @@ at azimuth 90, or 0.5 % at azimuth 0, should not be interpreted**, nor any at
 
 ### 5.4 Cost
 
-Best of 7, two wavelengths, engine construction included, one thread, on a
-busy machine (all options interleaved, so the ratios are the useful part):
+ms per wavelength, one thread, 1 km levels, 16 moments, five limb views; best of
+6 with all options interleaved, engine construction not included (relative to
+the default in the same row):
 
-| Columns | default | forcing 2 | forcing 4 | forcing 4 + diffuse | ladder 2 |
-|---|---|---|---|---|---|
-| 1 | 0.062 s | 1.6× | 1.9× | 4.4× | 8.4× |
-| 9 | 0.220 s | 1.6× | 2.0× | 6.1× | 17× |
+| Columns | | default | forcing 2 | forcing 4 | forcing 4 + diffuse | ladder 2 |
+|---|---|---|---|---|---|---|
+| 1 | radiance | 14 | 18 (1.3×) | 20 (1.5×) | 59 (4.3×) | 153 (11×) |
+| | Jacobian | 121 | 154 (1.3×) | 181 (1.5×) | – | – |
+| 9 | radiance | 56 | 74 (1.3×) | 88 (1.6×) | 289 (5.1×) | 921 (16×) |
+| | Jacobian | 465 | 611 (1.3×) | 764 (1.6×) | – | – |
 
-On a quiet machine with 9 columns and 20 wavelengths: 55, 101 and 343 ms per
-wavelength for the default, forcing 4 and forcing 4 + diffuse (1.8× and 6.2×).
+With 5 columns (`tools/curved_column/benchmark_derivatives.py`) and forcing 4, a
+JVP costs 1.6× and a VJP 1.5× that of the default; with `num_stokes = 3` all four
+are 1.4–1.6×. With `num_streams = 8` instead of 16 the diffuse solve is cheaper
+but the forcing is not, and all four are 1.8–2.2×.
 
 The errors of 5.3 are for 250 m levels. At azimuth 0 with 9 columns, rms error at
 10–40 km (%, 450 / 750 nm) and the time of forcing 4 + diffuse:
@@ -254,6 +284,18 @@ columns has 4.0 / 5.1 % at SZA 80.
 - MODIS (0.3, 0.1, 0.05): the diffuse rotation at azimuth 90, 750 nm, 40 km is
   −0.56 % in SO and −0.66 % here.
 
+### 5.6 Derivatives
+
+- Operator: tangents against central differences to 1e-6 of each mode, and
+  the adjoint identity to 1e-12, for degrees 1–4, one and three Stokes
+  components, surfaces with zero, one and three azimuthal modes, and extinction
+  altitudes off the levels
+  (`cpp/lib/tests/curved_column/test_column_derivatives.cpp`).
+- Engine: JVP against central differences to 2e-6 and against VJP and Jacobian
+  to 1e-9, with and without delta-M, on coarse levels, at SZA 88 (nodes in the
+  planet's shadow), and for the albedo and the MODIS kernels
+  (`tests/engine/test_curved_column_derivatives.py`).
+
 ## 6. Limitations and next steps
 
 - **SZA above 85°.** Not compared with SO. The forcing alone follows the exact
@@ -263,9 +305,15 @@ columns has 4.0 / 5.1 % at SZA 80.
   MODIS surface varies by several percent with the number of directions and
   drops by about 14 % at 2030 (750 nm), so it cannot serve as a reference. That
   looks like a separate problem in SO's BRDF handling and was not investigated.
-- **Derivatives.** Not implemented. Both options are linear in the transmissions
-  and in the fields of the auxiliary columns, so tangent and adjoint follow, but
-  the adjoint has to go through the auxiliary solves.
+- **Derivatives of the diffuse rotation.** Not implemented. It is linear in the
+  fields of the auxiliary columns, so tangent and adjoint follow, but the
+  adjoint has to go through the auxiliary solves.
+- **Rounding.** The polynomial is stored in powers of cos Θ but fitted over a
+  narrow range of it, so its coefficients are large and cancel. The radiance
+  then has noise of 4e-14 (relative) at SZA 85, 2e-12 at 57, 4e-11 at 30 and up
+  to 1e-7 under an overhead sun for degree 4; for degree 2 at most 2e-11. That
+  does not matter for the radiance or its analytic derivatives, but finite
+  differences need steps large enough for it.
 - **Columns.** Near SZA 85 at azimuth 0, 9 columns are not enough for this accuracy
   (up to 0.7 %). 1 km levels cost up to 0.9 % (750 nm).
 - **2D.** In `Geometry2D` the transmission also varies along the plane; the

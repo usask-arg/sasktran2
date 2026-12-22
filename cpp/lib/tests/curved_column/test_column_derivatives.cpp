@@ -2,8 +2,8 @@
 // finite differences, and the adjoint identity <J t, c> = <t, J^T c>, for
 // both solvers, with and without the derivative tables (set_derivatives()),
 // with the extinction at the levels and on its own altitudes
-// (set_extinction_altitudes()); the two sweeps against each other; and the
-// iterative solve against the dense one.
+// (set_extinction_altitudes()); the same for solve_shifted(); the two sweeps
+// against each other; and the iterative solve against the dense one.
 
 #include "../../curved_column/column_operator.h"
 #include "../../curved_column/ray_set.h"
@@ -272,6 +272,40 @@ namespace {
         return total;
     }
 
+    /** tangent is (up - down) / (2 h), to 1e-6 of each mode of solutions. */
+    void require_differences(const std::vector<ColumnSolution>& solutions,
+                             const std::vector<ColumnSolution>& tangent,
+                             const std::vector<ColumnSolution>& up,
+                             const std::vector<ColumnSolution>& down,
+                             double h) {
+        for (size_t k = 0; k < solutions.size(); ++k) {
+            for (size_t m = 0; m < solutions[k].psi.size(); ++m) {
+                const Eigen::MatrixXd fd =
+                    (up[k].psi[m] - down[k].psi[m]) / (2.0 * h);
+                const double scale =
+                    std::max(solutions[k].psi[m].cwiseAbs().maxCoeff(), 1e-30);
+                const double error =
+                    (tangent[k].psi[m] - fd).cwiseAbs().maxCoeff();
+                INFO("column " << k << " mode " << m << " error " << error
+                               << " scale " << scale << " fd max "
+                               << fd.cwiseAbs().maxCoeff());
+                REQUIRE(error <= 1e-6 * scale);
+            }
+            REQUIRE(tangent[k].ground.size() == solutions[k].ground.size());
+            for (size_t m = 0; m < solutions[k].ground.size(); ++m) {
+                const Eigen::VectorXd fd =
+                    (up[k].ground[m] - down[k].ground[m]) / (2.0 * h);
+                const double scale = std::max(
+                    solutions[k].ground[m].cwiseAbs().maxCoeff(), 1e-30);
+                const double error =
+                    (tangent[k].ground[m] - fd).cwiseAbs().maxCoeff();
+                INFO("ground mode " << m << " error " << error << " scale "
+                                    << scale);
+                REQUIRE(error <= 1e-6 * scale);
+            }
+        }
+    }
+
     void check(int num_stokes, int cap, Part part, Solver solver, bool tables,
                Grid grid = Grid::levels) {
         const RaySet rays(6372000.0, altitudes(), 4);
@@ -298,35 +332,10 @@ namespace {
                               solver, nullptr, grid);
         const auto down = solve(rays, axpy(base, -h, d), minus, num_stokes, cap,
                                 solver, nullptr, grid);
-        for (size_t k = 0; k < solutions.size(); ++k) {
-            for (size_t m = 0; m < solutions[k].psi.size(); ++m) {
-                const Eigen::MatrixXd fd =
-                    (up[k].psi[m] - down[k].psi[m]) / (2.0 * h);
-                const double scale =
-                    std::max(solutions[k].psi[m].cwiseAbs().maxCoeff(), 1e-30);
-                const double error =
-                    (tangent[k].psi[m] - fd).cwiseAbs().maxCoeff();
-                INFO("stokes " << num_stokes << " cap " << cap << " part "
-                               << static_cast<int>(part) << " tables " << tables
-                               << " grid " << static_cast<int>(grid)
-                               << " column " << k << " mode " << m << " error "
-                               << error << " scale " << scale << " fd max "
-                               << fd.cwiseAbs().maxCoeff());
-                REQUIRE(error <= 1e-6 * scale);
-            }
-            REQUIRE(tangent[k].ground.size() == solutions[k].ground.size());
-            for (size_t m = 0; m < solutions[k].ground.size(); ++m) {
-                const Eigen::VectorXd fd =
-                    (up[k].ground[m] - down[k].ground[m]) / (2.0 * h);
-                const double scale = std::max(
-                    solutions[k].ground[m].cwiseAbs().maxCoeff(), 1e-30);
-                const double error =
-                    (tangent[k].ground[m] - fd).cwiseAbs().maxCoeff();
-                INFO("ground mode " << m << " error " << error << " scale "
-                                    << scale);
-                REQUIRE(error <= 1e-6 * scale);
-            }
-        }
+        INFO("stokes " << num_stokes << " cap " << cap << " part "
+                       << static_cast<int>(part) << " tables " << tables
+                       << " grid " << static_cast<int>(grid));
+        require_differences(solutions, tangent, up, down, h);
 
         // adjoint identity
         const auto cotangent = random_like(solutions, rng);
@@ -342,7 +351,215 @@ namespace {
         REQUIRE(std::abs(forward - reverse) <=
                 1e-12 * std::max(std::abs(forward), 1e-300) + 1e-300);
     }
+
+    using ForcingShift = ColumnOperator::ForcingShift;
+
+    /** A forcing polynomial of the given degree for setup()'s columns and the
+     *  surface of o, or (scale > 0) a random tangent of that size. */
+    ForcingShift forcing_shift(int order, const ColumnOptics& o,
+                               double scale = 0.0,
+                               std::mt19937* rng = nullptr) {
+        std::uniform_real_distribution<double> u(-1.0, 1.0);
+        ForcingShift shift;
+        shift.transmission.resize(order + 1);
+        for (int i = 0; i <= order; ++i) {
+            shift.transmission[i].resize(5, 2);
+            for (int j = 0; j < 5; ++j) {
+                for (int k = 0; k < 2; ++k) {
+                    shift.transmission[i](j, k) =
+                        scale > 0.0 ? scale * u(*rng)
+                                    : (0.3 + 0.1 * j + 0.05 * k) / (1.0 + i);
+                }
+            }
+        }
+        shift.ground.resize(o.brdf.size());
+        for (size_t m = 0; m < o.brdf.size(); ++m) {
+            shift.ground[m].resize((order + 1) * 4, 2);
+            for (int row = 0; row < (order + 1) * 4; ++row) {
+                for (int k = 0; k < 2; ++k) {
+                    shift.ground[m](row, k) =
+                        scale > 0.0 ? scale * u(*rng)
+                                    : (m % 2 == 0 ? 0.02 : -0.02) *
+                                          (1.0 + 0.1 * (row % 4) + 0.2 * k) /
+                                          (1.0 + m + row / 4);
+                }
+            }
+        }
+        return shift;
+    }
+
+    ForcingShift axpy(const ForcingShift& shift, double h,
+                      const ForcingShift& d) {
+        ForcingShift r = shift;
+        for (size_t i = 0; i < r.transmission.size(); ++i) {
+            r.transmission[i] += h * d.transmission[i];
+        }
+        for (size_t m = 0; m < r.ground.size(); ++m) {
+            r.ground[m] += h * d.ground[m];
+        }
+        return r;
+    }
+
+    double shift_inner(const ForcingShift& a, const ForcingShift& b) {
+        double total = 0.0;
+        for (size_t i = 0; i < a.transmission.size(); ++i) {
+            total += a.transmission[i].cwiseProduct(b.transmission[i]).sum();
+        }
+        for (size_t m = 0; m < a.ground.size(); ++m) {
+            total += a.ground[m].cwiseProduct(b.ground[m]).sum();
+        }
+        return total;
+    }
+
+    /** o without azimuthal dependence of its surface, or without surface. */
+    ColumnOptics keep_surface_modes(ColumnOptics o, int modes) {
+        o.brdf.resize(modes);
+        o.brdf_solar.resize(modes);
+        return o;
+    }
+
+    void prepare_shifted(ColumnOperator& op, const ColumnOptics& o, int cap,
+                         int order, bool tables, Solver solver, Grid grid) {
+        if (grid != Grid::levels) {
+            op.set_extinction_altitudes(extinction_altitudes(grid));
+        }
+        op.set_solver(solver);
+        op.set_tolerance(1e-14);
+        op.set_max_source_legendre(cap);
+        op.set_min_legendre(static_cast<int>(o.legendre.rows()));
+        op.set_derivatives(tables);
+        op.set_forcing_shift_order(order);
+        op.build(o);
+    }
+
+    /** check() for solve_shifted(); Part::transmission is the shift. */
+    void check_shifted(int num_stokes, int cap, int order, int surface_modes,
+                       Part part, Solver solver, bool tables, Grid grid) {
+        const RaySet rays(6372000.0, altitudes(), 4);
+        const ColumnOptics base =
+            keep_surface_modes(optics(num_stokes, grid), surface_modes);
+        const Setup s = setup();
+        std::mt19937 rng(31 + static_cast<int>(part) + 10 * num_stokes + cap);
+        Eigen::MatrixXd unused;
+        const ColumnOptics d = keep_surface_modes(
+            direction(base, part, rng, unused, s),
+            part == Part::all || part == Part::surface ? surface_modes : 0);
+        const ForcingShift shift = forcing_shift(order, base);
+        ForcingShift d_shift = forcing_shift(order, base, 0.05, &rng);
+        if (part != Part::all && part != Part::transmission) {
+            d_shift = axpy(d_shift, -1.0, d_shift);
+        }
+
+        ColumnOperator op(rays, num_stokes);
+        prepare_shifted(op, base, cap, order, tables, solver, grid);
+        std::vector<ColumnSolution> solutions;
+        op.solve_shifted(s.cos_sza, shift, solutions);
+        std::vector<ColumnSolution> tangent;
+        op.solve_shifted_tangent(s.cos_sza, shift, solutions, d, d_shift,
+                                 tangent);
+
+        const double h = 1e-5;
+        std::vector<ColumnSolution> moved[2];
+        for (int i = 0; i < 2; ++i) {
+            const double step = i == 0 ? h : -h;
+            ColumnOperator other(rays, num_stokes);
+            prepare_shifted(other, axpy(base, step, d), cap, order, false,
+                            solver, grid);
+            other.solve_shifted(s.cos_sza, axpy(shift, step, d_shift),
+                                moved[i]);
+        }
+        INFO("stokes " << num_stokes << " cap " << cap << " order " << order
+                       << " surface modes " << surface_modes << " part "
+                       << static_cast<int>(part) << " tables " << tables
+                       << " grid " << static_cast<int>(grid));
+        require_differences(solutions, tangent, moved[0], moved[1], h);
+
+        // adjoint identity, for two sets of which the second misses a column,
+        // with and without prepared work
+        std::vector<std::vector<ColumnSolution>> sets = {
+            random_like(solutions, rng), random_like(solutions, rng)};
+        for (auto& psi : sets[1][0].psi) {
+            psi.setZero();
+        }
+        for (auto& ground : sets[1][0].ground) {
+            ground.setZero();
+        }
+        ColumnOperator::AdjointWork work;
+        op.prepare_shifted_adjoint(s.cos_sza, solutions, work);
+        for (const ColumnOperator::AdjointWork* prepared :
+             {static_cast<const ColumnOperator::AdjointWork*>(nullptr),
+              static_cast<const ColumnOperator::AdjointWork*>(&work)}) {
+            std::vector<ColumnOptics> gradients;
+            std::vector<ForcingShift> shift_gradients;
+            op.solve_shifted_adjoint(s.cos_sza, shift, solutions, sets,
+                                     gradients, shift_gradients, prepared);
+            REQUIRE(gradients.size() == 2);
+            REQUIRE(shift_gradients.size() == 2);
+            for (int g = 0; g < 2; ++g) {
+                const double forward = inner(tangent, sets[g]);
+                const double reverse = optics_inner(gradients[g], d) +
+                                       shift_inner(shift_gradients[g], d_shift);
+                INFO("set " << g << " forward " << forward << " reverse "
+                            << reverse);
+                REQUIRE(std::abs(forward - reverse) <=
+                        1e-12 * std::max(std::abs(forward), 1e-300) + 1e-300);
+            }
+        }
+    }
 } // namespace
+
+TEST_CASE("curved column shifted tangent matches finite differences",
+          "[curved_column]") {
+    for (int num_stokes : {1, 3}) {
+        for (Part part : {Part::extinction, Part::ssa, Part::moments,
+                          Part::surface, Part::transmission, Part::all}) {
+            for (Solver solver : {Solver::iterative, Solver::dense}) {
+                for (bool tables : {false, true}) {
+                    check_shifted(num_stokes, 1000, 4, 3, part, solver, tables,
+                                  Grid::levels);
+                }
+            }
+        }
+        // the other degrees, surfaces, extinction altitudes and a source cap
+        for (int order : {1, 2, 3}) {
+            for (int surface_modes : {0, 1, 3}) {
+                for (Grid grid : {Grid::levels, Grid::fine, Grid::offset}) {
+                    check_shifted(num_stokes, order == 2 ? 2 : 1000, order,
+                                  surface_modes, Part::all, Solver::iterative,
+                                  true, grid);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("curved column shifted derivatives check their input",
+          "[curved_column]") {
+    const RaySet rays(6372000.0, altitudes(), 4);
+    const ColumnOptics base = optics(1);
+    const Setup s = setup();
+    ColumnOperator op(rays, 1);
+    prepare_shifted(op, base, 1000, 3, true, Solver::iterative, Grid::levels);
+    const ForcingShift shift = forcing_shift(3, base);
+    std::vector<ColumnSolution> solutions;
+    op.solve_shifted(s.cos_sza, shift, solutions);
+    std::mt19937 rng(3);
+    Eigen::MatrixXd d_transmission;
+    const ColumnOptics d = direction(base, Part::all, rng, d_transmission, s);
+    std::vector<ColumnSolution> tangent;
+    REQUIRE_THROWS_AS(op.solve_shifted_tangent(s.cos_sza, shift, solutions, d,
+                                               forcing_shift(2, base), tangent),
+                      std::invalid_argument);
+    // the work of the other kind of solve
+    ColumnOperator::AdjointWork work;
+    op.prepare_adjoint(s.cos_sza, s.transmission, solutions, work);
+    std::vector<ColumnOptics> gradients;
+    std::vector<ForcingShift> shift_gradients;
+    REQUIRE_THROWS_AS(op.solve_shifted_adjoint(s.cos_sza, shift, solutions,
+                                               {solutions}, gradients,
+                                               shift_gradients, &work),
+                      std::logic_error);
+}
 
 TEST_CASE("curved column operator tangent matches finite differences",
           "[curved_column]") {

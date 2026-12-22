@@ -207,9 +207,9 @@ class Engine:
             config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
             and config.curved_column_ladder_orders > 0
         )
-        self._curved_column_shifted_forcing = (
+        self._curved_column_diffuse_rotation = (
             config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
-            and config.curved_column_forcing_order > 0
+            and config.curved_column_diffuse_rotation
         )
 
     def calculate_radiance(
@@ -697,13 +697,13 @@ class Engine:
             )
             raise NotImplementedError(msg)
         if (
-            getattr(self, "_curved_column_shifted_forcing", False)
+            getattr(self, "_curved_column_diffuse_rotation", False)
             and atmosphere.calculate_derivatives
         ):
             msg = (
-                "curved_column_forcing_order computes radiance only: construct "
-                "the atmosphere with calculate_derivatives=False or set "
-                "curved_column_forcing_order = 0"
+                "curved_column_diffuse_rotation computes radiance only: "
+                "construct the atmosphere with calculate_derivatives=False or "
+                "set curved_column_diffuse_rotation = False"
             )
             raise NotImplementedError(msg)
 

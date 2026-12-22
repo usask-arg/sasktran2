@@ -56,27 +56,146 @@ namespace sasktran2::curved_column {
             return powers;
         }
 
-        /** The coefficient of cos(m phi) (cosine components I, Q) or sin(m
-         *  phi) (sine component U) in cos(p phi) times that of mode k. */
-        double product_coefficient(int k, int p, int m, bool sine) {
-            double c = 0.0;
-            if (k + p == m) {
-                c += 0.5;
-            }
-            if (!sine) {
-                if (std::abs(k - p) == m) {
-                    c += 0.5;
+        /** Values for every power of cos(phi) or harmonic p <= kMaxOrder side
+         *  by side, padded to an even count for the vector registers. */
+        constexpr int kLanes = kMaxOrder + 2;
+        using Lanes = Eigen::Array<double, kLanes, 1>;
+
+        /** Adds sum_p cos(p phi) sum_k value[k * kLanes + p] {cos, sin}(k phi)
+         *  to modes[m], the coefficients of {cos, sin}(m phi), k and m <
+         *  num_modes: cos for I and Q, sin (sine) for U. */
+        void couple_modes(int num_modes, int num_p, bool sine,
+                          const double* value, double* modes) {
+            for (int p = 0; p < num_p; ++p) {
+                const double* v = value + p;
+                for (int k = 0; k + p < num_modes; ++k) {
+                    modes[k + p] += 0.5 * v[k * kLanes];
                 }
-            } else if (m > 0) {
-                if (k - p == m) {
-                    c += 0.5;
-                } else if (p - k == m) {
-                    c -= 0.5; // sin(-x) = -sin(x)
+                for (int k = std::max(0, p - num_modes + 1);
+                     k < std::min(p, num_modes); ++k) {
+                    modes[p - k] += (sine ? -0.5 : 0.5) * v[k * kLanes];
+                }
+                for (int k = sine ? p + 1 : p; k < num_modes; ++k) {
+                    modes[k - p] += 0.5 * v[k * kLanes];
                 }
             }
-            return c;
+        }
+
+        /** Its transpose, setting value_bar. */
+        void couple_modes_transpose(int num_modes, int num_p, bool sine,
+                                    const double* modes_bar,
+                                    double* value_bar) {
+            std::fill(value_bar, value_bar + num_modes * kLanes, 0.0);
+            for (int p = 0; p < num_p; ++p) {
+                double* v = value_bar + p;
+                for (int k = 0; k + p < num_modes; ++k) {
+                    v[k * kLanes] += 0.5 * modes_bar[k + p];
+                }
+                for (int k = std::max(0, p - num_modes + 1);
+                     k < std::min(p, num_modes); ++k) {
+                    v[k * kLanes] += (sine ? -0.5 : 0.5) * modes_bar[p - k];
+                }
+                for (int k = sine ? p + 1 : p; k < num_modes; ++k) {
+                    v[k * kLanes] += 0.5 * modes_bar[k - p];
+                }
+            }
+        }
+
+        /** r . x[i] for four x. */
+        std::array<double, 4> four_dots(const double* r,
+                                        const std::array<const double*, 4>& x,
+                                        int size) {
+            using Pair = Eigen::Array2d;
+            using ConstPair = Eigen::Map<const Pair>;
+            Pair sum[4] = {Pair::Zero(), Pair::Zero(), Pair::Zero(),
+                           Pair::Zero()};
+            int l = 0;
+            for (; l + 1 < size; l += 2) {
+                const Pair value = ConstPair(r + l);
+                for (int i = 0; i < 4; ++i) {
+                    sum[i] += value * ConstPair(x[i] + l);
+                }
+            }
+            std::array<double, 4> out;
+            for (int i = 0; i < 4; ++i) {
+                out[i] = sum[i].sum() + (l < size ? r[l] * x[i][l] : 0.0);
+            }
+            return out;
+        }
+
+        /** cos(k d) and sin(k d) for k < count (at most kMaxOrder + 1). */
+        struct Harmonics {
+            double c[kMaxOrder + 1];
+            double s[kMaxOrder + 1];
+            Harmonics(double d, int count) {
+                c[0] = 1.0;
+                s[0] = 0.0;
+                const double c1 = std::cos(d);
+                const double s1 = std::sin(d);
+                for (int k = 1; k < count; ++k) {
+                    c[k] = c1 * c[k - 1] - s1 * s[k - 1];
+                    s[k] = s1 * c[k - 1] + c1 * s[k - 1];
+                }
+            }
+        };
+
+        /** The sun at the surface point an angle d before a node, for the
+         *  azimuths phi = pi q / intervals at the node: x(q) the cosine of
+         *  its zenith angle and azimuth(k, q) = cos(k phi_a), k < modes,
+         *  phi_a its azimuth.  With h_a the horizontal along the ray there,
+         *  sun . h_a = X sin(d) + Y cos(d) cos(phi) = sin(SZA_a) cos(phi_a),
+         *  X and Y the cosine and sine of the column's solar zenith angle. */
+        void surface_sun(double cos_sza, double d, int intervals, int modes,
+                         Eigen::VectorXd& x, Eigen::MatrixXd& azimuth) {
+            x.resize(intervals + 1);
+            azimuth.resize(modes, intervals + 1);
+            const double cos_d = std::cos(d);
+            const double sin_d = std::sin(d);
+            const double big_x = std::clamp(cos_sza, -1.0, 1.0);
+            const double big_y = std::sqrt(1.0 - big_x * big_x);
+            for (int q = 0; q <= intervals; ++q) {
+                const double phi = kPi * q / intervals;
+                const double y = big_y * std::cos(phi);
+                x(q) = big_x * cos_d - y * sin_d;
+                azimuth(0, q) = 1.0;
+                if (modes == 1) {
+                    continue;
+                }
+                const double along = big_x * sin_d + y * cos_d;
+                const double sine = std::hypot(along, big_y * std::sin(phi));
+                const double c = sine > 0.0 ? along / sine : 1.0;
+                azimuth(1, q) = c;
+                for (int k = 2; k < modes; ++k) {
+                    azimuth(k, q) =
+                        2.0 * c * azimuth(k - 1, q) - azimuth(k - 2, q);
+                }
+            }
         }
     } // namespace
+
+    // The emitter sees x_a = X cos(d) - Y sin(d) cos(phi), X = cos(SZA) and
+    // Y = sin(SZA) of the column, so
+    //   x_a^i = sum_{k, p} C(i, k, p) {cos, sin}(k d) cos(p phi)
+    // with cos(k d) for p even and sin(k d) for p odd.
+    struct ColumnOperator::RotationPlan {
+        /** One term per degree i and harmonic k = i, i - 2, ... */
+        struct Term {
+            int degree;
+            int harmonic;
+        };
+        int num_p = 0; /**< degree + 1 */
+        std::vector<Term> terms;
+        /** C [(term * num_p + p) * cols + c] */
+        std::vector<double> coefficient;
+        std::vector<RowMatrix>
+            phase; /**< forcing_coefficients() [k](c, l - k) */
+        /** The reflected direct beam is projected onto the modes at the node
+         *  by the trapezoidal rule in phi (even, periodic): project(m, q) for
+         *  phi = pi q / intervals.  Without azimuthal dependence it is a
+         *  polynomial of the forcing's degree in cos(phi). */
+        int intervals = 0;
+        Eigen::MatrixXd project;
+    };
 
     void ColumnOperator::set_forcing_shift_order(int order) {
         if (order < 0 || order > kMaxForcingOrder) {
@@ -94,6 +213,7 @@ namespace sasktran2::curved_column {
         m_seg_dalpha.assign(num_segments, 0.0);
         m_shift_weights.assign(size, ShiftWeights{});
         m_ground_dalpha.setZero(m_rays.num_nodes());
+        m_sub_turn.resize(m_sub_mu.size());
         // alpha = asin(mu) = atan2(t, p) along a ray of impact parameter p,
         // t the signed distance from the tangent point: it grows along the
         // propagation at d alpha / dt = s / r.
@@ -115,21 +235,21 @@ namespace sasktran2::curved_column {
             m_seg_dalpha[s] = h;
             ShiftWeights* w =
                 m_shift_weights.data() + static_cast<size_t>(s) * harmonics;
+            const Harmonics turn(h, harmonics);
             for (int k = 0; k < harmonics; ++k) {
-                w[k].turn_cos = m_seg_trans[s] * std::cos(k * h);
-                w[k].turn_sin = m_seg_trans[s] * std::sin(k * h);
+                w[k].turn_cos = m_seg_trans[s] * turn.c[k];
+                w[k].turn_sin = m_seg_trans[s] * turn.s[k];
             }
             const int q0 = m_seg_ptr[s];
             for (int q = q0; q < m_seg_ptr[s + 1]; ++q) {
                 const double t = t_a + (q - q0 + 0.5) * m_seg_dt[s];
-                const double d = alpha_b - std::atan2(t, p);
+                m_sub_turn[q] = alpha_b - std::atan2(t, p);
+                const Harmonics sub(m_sub_turn[q], harmonics);
                 for (int k = 0; k < harmonics; ++k) {
-                    const double c = std::cos(k * d);
-                    const double e = std::sin(k * d);
-                    w[k].lo_cos += c * m_sub_lo[q];
-                    w[k].lo_sin += e * m_sub_lo[q];
-                    w[k].hi_cos += c * m_sub_hi[q];
-                    w[k].hi_sin += e * m_sub_hi[q];
+                    w[k].lo_cos += sub.c[k] * m_sub_lo[q];
+                    w[k].lo_sin += sub.s[k] * m_sub_lo[q];
+                    w[k].hi_cos += sub.c[k] * m_sub_hi[q];
+                    w[k].hi_sin += sub.s[k] * m_sub_hi[q];
                 }
             }
             if (from_ground) {
@@ -139,12 +259,73 @@ namespace sasktran2::curved_column {
         }
     }
 
-    void ColumnOperator::rotated_forcing(
-        const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
-        const ForcingShift& shift, std::vector<RowMatrix>& radiance) const {
-        const int n = m_rays.num_levels();
-        const int L = m_num_legendre;
-        const int cols = static_cast<int>(cos_sza.size());
+    void ColumnOperator::segment_shift_derivatives(
+        int s, std::vector<double>& d_tau,
+        std::vector<ShiftWeights>& d_weights) const {
+        const int harmonics = m_shift_order + 1;
+        const int sets = m_ext_sets;
+        d_tau.assign(sets, 0.0);
+        d_weights.assign(static_cast<size_t>(sets) * harmonics, ShiftWeights{});
+        // As the isotropic weights in build_tables(): the derivative of
+        // sum_q c_q w_q v_q along k_t is sum_q g_q,t (dc_q w_q v_q - what the
+        // sub-steps before q add up to), plus that of the source fraction.
+        ShiftWeights before[kMaxOrder + 1];
+        for (int q = m_seg_ptr[s]; q < m_seg_ptr[s + 1]; ++q) {
+            const Harmonics turn(m_sub_turn[q], harmonics);
+            const double f = m_sub_frac[q];
+            const double e = m_sub_efrac[q];
+            const double g[2] = {(1.0 - e) * m_seg_dt[s], e * m_seg_dt[s]};
+            const double lower = m_sub_dc[q] * (1.0 - f);
+            const double upper = m_sub_dc[q] * f;
+            for (int i = 0; i < 2; ++i) {
+                const int t = m_sub_ext[q] + i;
+                d_tau[t] += g[i];
+                ShiftWeights* w =
+                    d_weights.data() + static_cast<size_t>(t) * harmonics;
+                for (int k = 0; k < harmonics; ++k) {
+                    w[k].lo_cos +=
+                        g[i] * (lower * turn.c[k] - before[k].lo_cos);
+                    w[k].lo_sin +=
+                        g[i] * (lower * turn.s[k] - before[k].lo_sin);
+                    w[k].hi_cos +=
+                        g[i] * (upper * turn.c[k] - before[k].hi_cos);
+                    w[k].hi_sin +=
+                        g[i] * (upper * turn.s[k] - before[k].hi_sin);
+                }
+            }
+            const double* phi =
+                m_sub_dfrac.data() + static_cast<size_t>(q) * sets;
+            for (int t = 0; t < sets; ++t) {
+                const double moved = m_sub_c[q] * phi[t];
+                ShiftWeights* w =
+                    d_weights.data() + static_cast<size_t>(t) * harmonics;
+                for (int k = 0; k < harmonics; ++k) {
+                    w[k].lo_cos -= moved * turn.c[k];
+                    w[k].lo_sin -= moved * turn.s[k];
+                    w[k].hi_cos += moved * turn.c[k];
+                    w[k].hi_sin += moved * turn.s[k];
+                }
+            }
+            for (int k = 0; k < harmonics; ++k) {
+                before[k].lo_cos += m_sub_lo[q] * turn.c[k];
+                before[k].lo_sin += m_sub_lo[q] * turn.s[k];
+                before[k].hi_cos += m_sub_hi[q] * turn.c[k];
+                before[k].hi_sin += m_sub_hi[q] * turn.s[k];
+            }
+        }
+        const ShiftWeights* weights =
+            m_shift_weights.data() + static_cast<size_t>(s) * harmonics;
+        for (int t = 0; t < sets; ++t) {
+            for (int k = 0; k < harmonics; ++k) {
+                ShiftWeights& w =
+                    d_weights[static_cast<size_t>(t) * harmonics + k];
+                w.turn_cos = -d_tau[t] * weights[k].turn_cos;
+                w.turn_sin = -d_tau[t] * weights[k].turn_sin;
+            }
+        }
+    }
+
+    int ColumnOperator::check_shift(const ForcingShift& shift, int cols) const {
         const int order = static_cast<int>(shift.transmission.size()) - 1;
         if (order < 1 || order > m_shift_order) {
             throw std::invalid_argument(
@@ -152,7 +333,7 @@ namespace sasktran2::curved_column {
                 "up to set_forcing_shift_order() of the build");
         }
         for (const Eigen::MatrixXd& t : shift.transmission) {
-            if (t.rows() != n || t.cols() != cols) {
+            if (t.rows() != m_rays.num_levels() || t.cols() != cols) {
                 throw std::invalid_argument(
                     "ColumnOperator: the forcing polynomial must have "
                     "num_levels x cos_sza.size() coefficients per degree");
@@ -163,166 +344,163 @@ namespace sasktran2::curved_column {
                 "ColumnOperator: the surface forcing polynomial must have one "
                 "matrix per mode with a surface");
         }
-        const int num_core = m_rays.num_core();
         for (const Eigen::MatrixXd& ground : shift.ground) {
-            if (ground.rows() != (order + 1) * num_core ||
+            if (ground.rows() != (order + 1) * m_rays.num_core() ||
                 ground.cols() != cols) {
                 throw std::invalid_argument(
                     "ColumnOperator: the surface forcing polynomial must be "
                     "((degree + 1) * num_core) x cos_sza.size()");
             }
         }
+        return order;
+    }
 
-        // The emitter sees x_a = X cos(d) - Y sin(d) cos(phi), X = cos(SZA)
-        // and Y = sin(SZA) of the column, so
-        //   x_a^i = sum_{k, p} C(i, k, p) {cos, sin}(k d) cos(p phi)
-        // with cos(k d) for p even and sin(k d) for p odd.  One term per
-        // (i, k) with k = i, i - 2, ...
-        const TrigonometricPowers& powers = trigonometric_powers();
-        struct Term {
-            int degree;
-            int harmonic;
-        };
-        std::vector<Term> terms;
+    ColumnOperator::RotationPlan ColumnOperator::rotation_plan(
+        const Eigen::Ref<const Eigen::VectorXd>& cos_sza, int order) const {
+        const int L = m_num_legendre;
+        const int cols = static_cast<int>(cos_sza.size());
+        RotationPlan plan;
+        const int num_p = order + 1;
+        plan.num_p = num_p;
         for (int i = 0; i <= order; ++i) {
             for (int k = i; k >= 0; k -= 2) {
-                terms.push_back({i, k});
+                plan.terms.push_back({i, k});
             }
         }
-        const int num_terms = static_cast<int>(terms.size());
-        // [(term * (order + 1) + p) * cols + c]
-        std::vector<double> coefficient(
-            static_cast<size_t>(num_terms) * (order + 1) * cols, 0.0);
+        const TrigonometricPowers& powers = trigonometric_powers();
+        const int num_terms = static_cast<int>(plan.terms.size());
+        plan.coefficient.assign(static_cast<size_t>(num_terms) * num_p * cols,
+                                0.0);
         for (int c = 0; c < cols; ++c) {
             const double x = std::clamp(cos_sza(c), -1.0, 1.0);
             const double y = std::sqrt(1.0 - x * x);
             for (int i = 0; i < num_terms; ++i) {
-                const auto [degree, k] = terms[i];
+                const auto [degree, k] = plan.terms[i];
                 for (int j = 0; j <= degree; ++j) {
                     const double value =
                         powers.binomial[degree][j] * std::pow(x, degree - j) *
                         std::pow(-y, j) * powers.t[degree][j][k];
                     for (int p = j; p >= 0; p -= 2) {
-                        coefficient[(static_cast<size_t>(i) * (order + 1) + p) *
-                                        cols +
-                                    c] += value * powers.t[j][0][p];
+                        plan.coefficient[(static_cast<size_t>(i) * num_p + p) *
+                                             cols +
+                                         c] += value * powers.t[j][0][p];
                     }
                 }
             }
         }
+        plan.phase.resize(L);
+        for (int k = 0; k < L; ++k) {
+            plan.phase[k] = forcing_coefficients(k, cos_sza);
+        }
+        if (m_surface_modes > 0) {
+            plan.intervals =
+                m_surface_modes == 1 ? num_p : 2 * std::max(L, num_p);
+            const int num_targets =
+                m_surface_modes == 1 ? std::min(L, num_p) : L;
+            plan.project.resize(num_targets, plan.intervals + 1);
+            for (int q = 0; q <= plan.intervals; ++q) {
+                for (int m = 0; m < num_targets; ++m) {
+                    plan.project(m, q) =
+                        (m == 0 ? 1.0 : 2.0) / plan.intervals *
+                        (q == 0 || q == plan.intervals ? 0.5 : 1.0) *
+                        std::cos(m * kPi * q / plan.intervals);
+                }
+            }
+        }
+        return plan;
+    }
 
+    void ColumnOperator::rotated_forcing(
+        const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+        const ForcingShift& shift, std::vector<RowMatrix>& radiance,
+        const ColumnOptics* d_optics, const ForcingShift* d_shift) const {
+        const int L = m_num_legendre;
+        const int cols = static_cast<int>(cos_sza.size());
+        const int order = check_shift(shift, cols);
+        const bool tangent = d_optics != nullptr;
+        if (tangent && check_shift(*d_shift, cols) != order) {
+            throw std::invalid_argument("ColumnOperator: the tangent of the "
+                                        "forcing polynomial must have its "
+                                        "degree");
+        }
+        const RotationPlan plan = rotation_plan(cos_sza, order);
+        const int num_p = plan.num_p;
+        const int num_terms = static_cast<int>(plan.terms.size());
         const int channels = m_num_stokes == 3 ? 2 : 1;
         const int width = channels * cols * L;
-        const int num_p = order + 1;
         std::vector<RowMatrix> sources(num_p);
+        std::vector<RowMatrix> d_sources(tangent ? num_p : 0);
         for (int i = 0; i <= order; ++i) {
-            sources[i] =
-                forcing_sources(m_ssa, m_legendre, m_b1, shift.transmission[i]);
-        }
-        std::vector<RowMatrix> phase(L); // [k](c, l - k)
-        for (int k = 0; k < L; ++k) {
-            phase[k] = forcing_coefficients(k, cos_sza);
+            const Eigen::MatrixXd& t = shift.transmission[i];
+            sources[i] = forcing_sources(m_ssa, m_legendre, m_b1, t);
+            if (tangent) {
+                d_sources[i] =
+                    forcing_sources(d_optics->ssa, m_legendre, m_b1, t) +
+                    forcing_sources(m_ssa, d_optics->legendre, d_optics->b1,
+                                    t) +
+                    forcing_sources(m_ssa, m_legendre, m_b1,
+                                    d_shift->transmission[i]);
+            }
         }
         radiance.resize(L);
         for (int m = 0; m < L; ++m) {
             radiance[m].setZero(m_rays.num_nodes(), num_components(m) * cols);
         }
 
-        // cos(p phi) times mode k adds factor[s] of its Stokes components s
-        // to mode m = k + p and |k - p| (once if they coincide)
-        struct Coupling {
-            int mode;
-            double factor[3];
-        };
-        // [(k * num_p + p) * 2 + 0, 1], mode -1: none
-        std::vector<Coupling> couplings(static_cast<size_t>(L) * num_p * 2,
-                                        Coupling{-1, {0.0, 0.0, 0.0}});
-        for (int k = 0; k < L; ++k) {
-            for (int p = 0; p < num_p; ++p) {
-                const int modes[2] = {k + p, std::abs(k - p)};
-                for (int i = 0; i < (modes[0] == modes[1] ? 1 : 2); ++i) {
-                    const int m = modes[i];
-                    if (m >= L) {
-                        continue;
-                    }
-                    Coupling& coupling = couplings[(k * num_p + p) * 2 + i];
-                    coupling.mode = m;
-                    for (int s = 0;
-                         s < std::min(num_components(m), num_components(k));
-                         ++s) {
-                        coupling.factor[s] =
-                            product_coefficient(k, p, m, s == 2);
-                    }
-                }
-            }
-        }
-        const int max_components = m_num_stokes;
-        std::vector<double> modes(static_cast<size_t>(L) * 3);
-        // modes += value[s] cos(p phi) of mode k
-        auto couple = [&](int k, int p, const double* value) {
-            for (int i = 0; i < 2; ++i) {
-                const Coupling& coupling = couplings[(k * num_p + p) * 2 + i];
-                if (coupling.mode < 0) {
-                    continue;
-                }
-                double* to = modes.data() + 3 * coupling.mode;
-                for (int s = 0; s < max_components; ++s) {
-                    to[s] += coupling.factor[s] * value[s];
-                }
-            }
-        };
-        // radiance += modes at one node and column
-        auto store_modes = [&](int slot, int c) {
-            for (int m = 0; m < L; ++m) {
-                for (int s = 0; s < num_components(m); ++s) {
-                    radiance[m](slot, s * cols + c) += modes[3 * m + s];
-                }
-            }
-        };
-
         // integral[p][g * L + l]: at one node, the forcing integrals (as
         // isotropic_sweep(), channel and column g) of the part of the
         // emitters' transmission on cos(p phi)
         std::vector<double> integral(static_cast<size_t>(num_p) * width);
-        std::vector<double> weight(L);
+        // the same of one column, [channel][l * kLanes + p]
+        std::vector<double> lanes(static_cast<size_t>(channels) * L * kLanes,
+                                  0.0);
+        // [s][k * kLanes + p]: the part of mode k's radiance on cos(p phi)
+        std::vector<double> value(static_cast<size_t>(m_num_stokes) * L *
+                                  kLanes);
+        std::vector<double> modes(L);
         auto add_node = [&](int slot) {
             for (int c = 0; c < cols; ++c) {
-                std::fill(modes.begin(), modes.end(), 0.0);
-                for (int k = 0; k < L; ++k) {
-                    const int lm = L - k;
-                    const int components = num_components(k);
-                    const double* coefficients = phase[k].row(c).data();
-                    double value[kMaxOrder + 1][3] = {};
-                    // the sun scatters into P_l(-mu0) (a1_l, b1_l, 0)
-                    auto project_on = [&](const RowMatrix& function, int g,
-                                          int s, double sign) {
-                        const double* f = function.row(slot).data();
-                        for (int l = 0; l < lm; ++l) {
-                            weight[l] = sign * f[l] * coefficients[l];
-                        }
-                        for (int p = 0; p < num_p; ++p) {
-                            const double* w = integral.data() +
-                                              static_cast<size_t>(p) * width +
-                                              g * L + k;
-                            value[p][s] =
-                                Eigen::Map<const Eigen::VectorXd>(weight.data(),
-                                                                  lm)
-                                    .dot(Eigen::Map<const Eigen::VectorXd>(w,
-                                                                           lm));
-                        }
-                    };
-                    project_on(m_node_pbar[k], c, 0, 1.0);
-                    if (components > 1) {
-                        project_on(m_node_r[k], cols + c, 1, 1.0);
-                    }
-                    if (components > 2) {
-                        project_on(m_node_t[k], cols + c, 2, -1.0);
-                    }
+                for (int b = 0; b < channels; ++b) {
                     for (int p = 0; p < num_p; ++p) {
-                        couple(k, p, value[p]);
+                        const double* from = integral.data() +
+                                             static_cast<size_t>(p) * width +
+                                             (b * cols + c) * L;
+                        double* to = lanes.data() + b * L * kLanes + p;
+                        for (int l = 0; l < L; ++l) {
+                            to[l * kLanes] = from[l];
+                        }
                     }
                 }
-                store_modes(slot, c);
+                for (int k = 0; k < L; ++k) {
+                    const double* coefficients = plan.phase[k].row(c).data();
+                    // the sun scatters into P_l(-mu0) (a1_l, b1_l, 0)
+                    auto project_on = [&](const RowMatrix& function, int b,
+                                          int s, double sign) {
+                        const double* f = function.row(slot).data();
+                        const double* from =
+                            lanes.data() + (b * L + k) * kLanes;
+                        Lanes sum = Lanes::Zero();
+                        for (int l = 0; l < L - k; ++l) {
+                            sum += (f[l] * coefficients[l]) *
+                                   Eigen::Map<const Lanes>(from + l * kLanes);
+                        }
+                        Eigen::Map<Lanes>(value.data() + (s * L + k) * kLanes) =
+                            sign * sum;
+                    };
+                    project_on(m_node_pbar[k], 0, 0, 1.0);
+                    if (m_num_stokes == 3) {
+                        project_on(m_node_r[k], 1, 1, 1.0);
+                        project_on(m_node_t[k], 1, 2, -1.0); // 0 for k = 0
+                    }
+                }
+                for (int s = 0; s < m_num_stokes; ++s) {
+                    std::fill(modes.begin(), modes.end(), 0.0);
+                    couple_modes(L, num_p, s == 2,
+                                 value.data() + s * L * kLanes, modes.data());
+                    for (int m = s == 2 ? 1 : 0; m < L; ++m) {
+                        radiance[m](slot, s * cols + c) += modes[m];
+                    }
+                }
             }
         };
 
@@ -330,27 +508,85 @@ namespace sasktran2::curved_column {
         // emitters so far of their contribution times exp(i k d)
         using Array = Eigen::Map<Eigen::ArrayXd>;
         using ConstArray = Eigen::Map<const Eigen::ArrayXd>;
-        std::vector<double> state(static_cast<size_t>(num_terms) * 2 * width);
+        const size_t state_size = static_cast<size_t>(num_terms) * 2 * width;
+        std::vector<double> state(state_size);
+        std::vector<double> d_state(tangent ? state_size : 0);
         Eigen::ArrayXd previous_re(width);
         const int harmonics = m_shift_order + 1;
+        std::vector<double> d_tau;
+        std::vector<ShiftWeights> d_weights;
+        Eigen::VectorXd d_response; // of m_ground_response
+        if (tangent) {
+            d_response.setZero(m_rays.num_nodes());
+        }
+        double depth = 0.0; // tangent of the optical depth along the ray
         int previous = -1;
         for (int s = 0; s < m_rays.num_segments(); ++s) {
             const int j0 = m_rays.seg_layer()[s];
             if (m_rays.seg_from()[s] != previous) {
                 std::fill(state.begin(), state.end(), 0.0);
+                std::fill(d_state.begin(), d_state.end(), 0.0);
+                depth = 0.0;
             }
             previous = m_rays.seg_to()[s];
+            const int slot = m_node_slot[previous];
             const ShiftWeights* weights =
                 m_shift_weights.data() + static_cast<size_t>(s) * harmonics;
+            ShiftWeights d_w[kMaxOrder + 1];
+            if (tangent) {
+                segment_shift_derivatives(s, d_tau, d_weights);
+                for (int t = 0; t < m_layer_ext_count[j0]; ++t) {
+                    const double d_k =
+                        d_optics->extinction(m_layer_ext_first[j0] + t);
+                    depth += d_k * d_tau[t];
+                    for (int k = 0; k <= order; ++k) {
+                        const ShiftWeights& w =
+                            d_weights[static_cast<size_t>(t) * harmonics + k];
+                        d_w[k].lo_cos += d_k * w.lo_cos;
+                        d_w[k].lo_sin += d_k * w.lo_sin;
+                        d_w[k].hi_cos += d_k * w.hi_cos;
+                        d_w[k].hi_sin += d_k * w.hi_sin;
+                        d_w[k].turn_cos += d_k * w.turn_cos;
+                        d_w[k].turn_sin += d_k * w.turn_sin;
+                    }
+                }
+                d_response(slot) = -m_ground_response(slot) * depth;
+            }
             std::fill(integral.begin(), integral.end(), 0.0);
             for (int i = 0; i < num_terms; ++i) {
-                const auto [degree, k] = terms[i];
+                const auto [degree, k] = plan.terms[i];
                 const ShiftWeights& w = weights[k];
                 const ConstArray lo(sources[degree].row(j0).data(), width);
                 const ConstArray hi(sources[degree].row(j0 + 1).data(), width);
-                Array re(state.data() + static_cast<size_t>(i) * 2 * width,
-                         width);
+                const size_t offset = static_cast<size_t>(i) * 2 * width;
+                Array re(state.data() + offset, width);
                 Array im(re.data() + width, width);
+                const double* out_re = re.data();
+                if (tangent) {
+                    // from the state before the segment
+                    const ConstArray d_lo(d_sources[degree].row(j0).data(),
+                                          width);
+                    const ConstArray d_hi(d_sources[degree].row(j0 + 1).data(),
+                                          width);
+                    Array d_re(d_state.data() + offset, width);
+                    Array d_im(d_re.data() + width, width);
+                    out_re = d_re.data();
+                    if (k == 0) {
+                        d_re = w.turn_cos * d_re + w.lo_cos * d_lo +
+                               w.hi_cos * d_hi + d_w[k].turn_cos * re +
+                               d_w[k].lo_cos * lo + d_w[k].hi_cos * hi;
+                    } else {
+                        previous_re = d_re;
+                        d_re = w.turn_cos * d_re - w.turn_sin * d_im +
+                               w.lo_cos * d_lo + w.hi_cos * d_hi +
+                               d_w[k].turn_cos * re - d_w[k].turn_sin * im +
+                               d_w[k].lo_cos * lo + d_w[k].hi_cos * hi;
+                        d_im = w.turn_sin * previous_re + w.turn_cos * d_im +
+                               w.lo_sin * d_lo + w.hi_sin * d_hi +
+                               d_w[k].turn_sin * re + d_w[k].turn_cos * im +
+                               d_w[k].lo_sin * lo + d_w[k].hi_sin * hi;
+                    }
+                }
                 // earlier emitters turn by the segment's angle more
                 if (k == 0) {
                     re = w.turn_cos * re + w.lo_cos * lo + w.hi_cos * hi;
@@ -365,11 +601,11 @@ namespace sasktran2::curved_column {
                     if (p % 2 != 0 && k == 0) {
                         continue; // sin(0 d)
                     }
-                    const double* from = p % 2 == 0 ? re.data() : im.data();
+                    const double* from = p % 2 == 0 ? out_re : out_re + width;
                     double* to =
                         integral.data() + static_cast<size_t>(p) * width;
                     const double* cp =
-                        coefficient.data() +
+                        plan.coefficient.data() +
                         (static_cast<size_t>(i) * num_p + p) * cols;
                     for (int g = 0; g < channels * cols; ++g) {
                         Array(to + g * L, L) +=
@@ -377,66 +613,364 @@ namespace sasktran2::curved_column {
                     }
                 }
             }
-            add_node(m_node_slot[previous]);
+            add_node(slot);
         }
 
-        // The direct beam reflected at the surface point of each upward ray,
-        // a function of that point's own solar zenith angle and azimuth
-        // phi_a: with h_a its horizontal along the ray,
-        //   sun . h_a = X sin(d) + Y cos(d) cos(phi) = sin(SZA_a) cos(phi_a).
-        // Projected onto the modes at the node by the trapezoidal rule in
-        // phi (even, periodic); without azimuthal dependence it is a
-        // polynomial of degree order in cos(phi).
+        // the direct beam reflected at the surface point of each upward ray
         if (m_surface_modes == 0) {
             return;
         }
-        const int intervals =
-            m_surface_modes == 1 ? order + 1 : 2 * std::max(L, order + 1);
-        const int num_targets =
-            m_surface_modes == 1 ? std::min(L, order + 1) : L;
-        Eigen::MatrixXd project_phi(num_targets, intervals + 1);
-        for (int q = 0; q <= intervals; ++q) {
-            for (int m = 0; m < num_targets; ++m) {
-                project_phi(m, q) = (m == 0 ? 1.0 : 2.0) / intervals *
-                                    (q == 0 || q == intervals ? 0.5 : 1.0) *
-                                    std::cos(m * kPi * q / intervals);
-            }
-        }
-        Eigen::VectorXd reflected(intervals + 1);
+        const int num_core = m_rays.num_core();
+        const int num_targets = static_cast<int>(plan.project.rows());
+        Eigen::VectorXd x;
+        Eigen::MatrixXd azimuth;
+        Eigen::VectorXd reflected(plan.intervals + 1);
         for (int slot = 0; slot < m_rays.num_nodes(); ++slot) {
             const int core = m_slot_ground_core[slot];
             if (core < 0) {
                 continue;
             }
-            const double cos_d = std::cos(m_ground_dalpha(slot));
-            const double sin_d = std::sin(m_ground_dalpha(slot));
             for (int c = 0; c < cols; ++c) {
-                const double x = std::clamp(cos_sza(c), -1.0, 1.0);
-                const double sine = std::sqrt(1.0 - x * x);
-                for (int q = 0; q <= intervals; ++q) {
-                    const double phi = kPi * q / intervals;
-                    const double y = sine * std::cos(phi);
-                    const double x_a = x * cos_d - y * sin_d;
-                    const double phi_a =
-                        m_surface_modes == 1
-                            ? 0.0
-                            : std::atan2(sine * std::sin(phi),
-                                         x * sin_d + y * cos_d);
-                    double sum = 0.0;
-                    for (int k = 0; k < m_surface_modes; ++k) {
-                        double value = 0.0;
-                        for (int i = order; i >= 0; --i) {
-                            value = value * x_a +
-                                    shift.ground[k](i * num_core + core, c);
+                surface_sun(cos_sza(c), m_ground_dalpha(slot), plan.intervals,
+                            m_surface_modes, x, azimuth);
+                reflected.setZero();
+                auto reflect = [&](const std::vector<Eigen::MatrixXd>& ground,
+                                   double response) {
+                    for (int q = 0; q <= plan.intervals; ++q) {
+                        double sum = 0.0;
+                        for (int k = 0; k < m_surface_modes; ++k) {
+                            double value = 0.0;
+                            for (int i = order; i >= 0; --i) {
+                                value = value * x(q) +
+                                        ground[k](i * num_core + core, c);
+                            }
+                            sum += value * azimuth(k, q);
                         }
-                        sum += value * std::cos(k * phi_a);
+                        reflected(q) += response * sum;
                     }
-                    reflected(q) = m_ground_response(slot) * sum;
+                };
+                if (tangent) {
+                    reflect(d_shift->ground, m_ground_response(slot));
+                    reflect(shift.ground, d_response(slot));
+                } else {
+                    reflect(shift.ground, m_ground_response(slot));
                 }
                 for (int m = 0; m < num_targets; ++m) {
-                    radiance[m](slot, c) += project_phi.row(m).dot(reflected);
+                    radiance[m](slot, c) += plan.project.row(m).dot(reflected);
                 }
             }
+        }
+    }
+
+    void ColumnOperator::rotated_forcing_adjoint(
+        const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+        const ForcingShift& shift, const std::vector<int>& column,
+        const std::vector<int>& group,
+        const std::vector<RowMatrix>& radiance_bar,
+        std::vector<ColumnOptics>& gradients,
+        std::vector<ForcingShift>& shift_gradients) const {
+        const int L = m_num_legendre;
+        const int wide = static_cast<int>(column.size());
+        const int groups = static_cast<int>(gradients.size());
+        const int order = check_shift(shift, static_cast<int>(cos_sza.size()));
+        // forward only for the columns reached: wide column c is the
+        // cotangent of reached[local[c]] = column[c]
+        std::vector<int> reached = column;
+        std::sort(reached.begin(), reached.end());
+        reached.erase(std::unique(reached.begin(), reached.end()),
+                      reached.end());
+        const int cols = static_cast<int>(reached.size());
+        std::vector<int> local(wide);
+        for (int c = 0; c < wide; ++c) {
+            local[c] = static_cast<int>(
+                std::lower_bound(reached.begin(), reached.end(), column[c]) -
+                reached.begin());
+        }
+        Eigen::VectorXd reached_cos_sza(cols);
+        for (int c = 0; c < cols; ++c) {
+            reached_cos_sza(c) = cos_sza(reached[c]);
+        }
+        const RotationPlan plan = rotation_plan(reached_cos_sza, order);
+        const int num_p = plan.num_p;
+        const int num_terms = static_cast<int>(plan.terms.size());
+
+        // The reflected direct beam: response_bar [slot, group], the cotangent
+        // of m_ground_response times that response.
+        RowMatrix response_bar;
+        if (m_surface_modes > 0) {
+            response_bar.setZero(m_rays.num_nodes(), groups);
+            const int num_core = m_rays.num_core();
+            const int num_targets = static_cast<int>(plan.project.rows());
+            Eigen::VectorXd x;
+            Eigen::MatrixXd azimuth;
+            Eigen::VectorXd targets_bar(num_targets);
+            Eigen::VectorXd reflected_bar;
+            for (int slot = 0; slot < m_rays.num_nodes(); ++slot) {
+                const int core = m_slot_ground_core[slot];
+                if (core < 0) {
+                    continue;
+                }
+                int evaluated = -1;
+                for (int c = 0; c < wide; ++c) {
+                    if (column[c] != evaluated) {
+                        evaluated = column[c];
+                        surface_sun(cos_sza(evaluated), m_ground_dalpha(slot),
+                                    plan.intervals, m_surface_modes, x,
+                                    azimuth);
+                    }
+                    for (int m = 0; m < num_targets; ++m) {
+                        targets_bar(m) = radiance_bar[m](slot, c);
+                    }
+                    reflected_bar.noalias() =
+                        m_ground_response(slot) *
+                        (plan.project.transpose() * targets_bar);
+                    for (int k = 0; k < m_surface_modes; ++k) {
+                        Eigen::MatrixXd& bar =
+                            shift_gradients[group[c]].ground[k];
+                        for (int q = 0; q <= plan.intervals; ++q) {
+                            double value = reflected_bar(q) * azimuth(k, q);
+                            for (int i = 0; i <= order; ++i) {
+                                const int row = i * num_core + core;
+                                bar(row, column[c]) += value;
+                                response_bar(slot, group[c]) +=
+                                    value * shift.ground[k](row, column[c]);
+                                value *= x(q);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const int channels = m_num_stokes == 3 ? 2 : 1;
+        const int width = channels * cols * L;
+        const int wide_width = channels * wide * L;
+        std::vector<RowMatrix> sources(num_p);
+        std::vector<RowMatrix> sources_bar(num_p);
+        Eigen::MatrixXd transmission(m_rays.num_levels(), cols);
+        for (int i = 0; i <= order; ++i) {
+            for (int c = 0; c < cols; ++c) {
+                transmission.col(c) = shift.transmission[i].col(reached[c]);
+            }
+            sources[i] = forcing_sources(m_ssa, m_legendre, m_b1, transmission);
+            sources_bar[i].setZero(m_rays.num_levels(), wide_width);
+        }
+
+        // the transpose of rotated_forcing()'s add_node() at one node
+        std::vector<double> integral_bar(static_cast<size_t>(num_p) *
+                                         wide_width);
+        std::vector<double> lanes(static_cast<size_t>(channels) * L * kLanes);
+        std::vector<double> value_bar(static_cast<size_t>(m_num_stokes) * L *
+                                      kLanes);
+        std::vector<double> modes_bar(L);
+        auto node_adjoint = [&](int slot) {
+            for (int c = 0; c < wide; ++c) {
+                for (int s = 0; s < m_num_stokes; ++s) {
+                    modes_bar[0] = 0.0; // no U in mode 0
+                    for (int m = s == 2 ? 1 : 0; m < L; ++m) {
+                        modes_bar[m] = radiance_bar[m](slot, s * wide + c);
+                    }
+                    couple_modes_transpose(L, num_p, s == 2, modes_bar.data(),
+                                           value_bar.data() + s * L * kLanes);
+                }
+                std::fill(lanes.begin(), lanes.end(), 0.0);
+                for (int k = 0; k < L; ++k) {
+                    const double* coefficients =
+                        plan.phase[k].row(local[c]).data();
+                    auto spread = [&](const RowMatrix& function, int b, int s,
+                                      double sign) {
+                        const double* f = function.row(slot).data();
+                        double* to = lanes.data() + (b * L + k) * kLanes;
+                        const Lanes bar =
+                            sign * Eigen::Map<const Lanes>(
+                                       value_bar.data() + (s * L + k) * kLanes);
+                        for (int l = 0; l < L - k; ++l) {
+                            Eigen::Map<Lanes>(to + l * kLanes) +=
+                                (f[l] * coefficients[l]) * bar;
+                        }
+                    };
+                    spread(m_node_pbar[k], 0, 0, 1.0);
+                    if (m_num_stokes == 3) {
+                        spread(m_node_r[k], 1, 1, 1.0);
+                        spread(m_node_t[k], 1, 2, -1.0);
+                    }
+                }
+                for (int b = 0; b < channels; ++b) {
+                    for (int p = 0; p < num_p; ++p) {
+                        const double* from = lanes.data() + b * L * kLanes + p;
+                        double* to = integral_bar.data() +
+                                     static_cast<size_t>(p) * wide_width +
+                                     (b * wide + c) * L;
+                        for (int l = 0; l < L; ++l) {
+                            to[l] = from[l * kLanes];
+                        }
+                    }
+                }
+            }
+        };
+
+        // One ray at a time: forward for the state before every segment, then
+        // back for its cotangent.
+        using Array = Eigen::Map<Eigen::ArrayXd>;
+        using ConstArray = Eigen::Map<const Eigen::ArrayXd>;
+        const size_t state_size = static_cast<size_t>(num_terms) * 2 * width;
+        const int harmonics = m_shift_order + 1;
+        std::vector<double> states;
+        std::vector<double> state_bar(static_cast<size_t>(num_terms) * 2 *
+                                      wide_width);
+        Eigen::ArrayXd previous_bar(wide_width);
+        std::vector<ShiftWeights> weight_bar(static_cast<size_t>(groups) *
+                                             harmonics);
+        Eigen::VectorXd depth_bar(groups);
+        std::vector<double> d_tau;
+        std::vector<ShiftWeights> d_weights;
+        const int num_rays = static_cast<int>(m_ray_start.size()) - 1;
+        for (int ray = 0; ray < num_rays; ++ray) {
+            const int first = m_ray_start[ray];
+            const int last = m_ray_start[ray + 1];
+            states.resize((last - first) * state_size);
+            std::fill(states.begin(), states.begin() + state_size, 0.0);
+            for (int s = first; s + 1 < last; ++s) {
+                const int j0 = m_rays.seg_layer()[s];
+                for (int i = 0; i < num_terms; ++i) {
+                    const auto [degree, k] = plan.terms[i];
+                    const ShiftWeights& w =
+                        m_shift_weights[static_cast<size_t>(s) * harmonics + k];
+                    const ConstArray lo(sources[degree].row(j0).data(), width);
+                    const ConstArray hi(sources[degree].row(j0 + 1).data(),
+                                        width);
+                    const double* from = states.data() +
+                                         (s - first) * state_size +
+                                         static_cast<size_t>(i) * 2 * width;
+                    const ConstArray re(from, width);
+                    const ConstArray im(from + width, width);
+                    double* to =
+                        states.data() + (from - states.data()) + state_size;
+                    Array(to, width) = w.turn_cos * re - w.turn_sin * im +
+                                       w.lo_cos * lo + w.hi_cos * hi;
+                    Array(to + width, width) = w.turn_sin * re +
+                                               w.turn_cos * im + w.lo_sin * lo +
+                                               w.hi_sin * hi;
+                }
+            }
+
+            const bool from_ground =
+                m_ground_out_core[m_rays.seg_from()[first]] >= 0;
+            std::fill(state_bar.begin(), state_bar.end(), 0.0);
+            depth_bar.setZero();
+            for (int s = last - 1; s >= first; --s) {
+                const int j0 = m_rays.seg_layer()[s];
+                const int slot = m_node_slot[m_rays.seg_to()[s]];
+                node_adjoint(slot);
+                if (from_ground && m_surface_modes > 0) {
+                    depth_bar -= response_bar.row(slot).transpose();
+                }
+                std::fill(weight_bar.begin(), weight_bar.end(), ShiftWeights{});
+                for (int i = 0; i < num_terms; ++i) {
+                    const auto [degree, k] = plan.terms[i];
+                    double* re_bar = state_bar.data() +
+                                     static_cast<size_t>(i) * 2 * wide_width;
+                    double* im_bar = re_bar + wide_width;
+                    for (int p = 0; p <= degree; ++p) {
+                        if (p % 2 != 0 && k == 0) {
+                            continue; // sin(0 d)
+                        }
+                        const double* from =
+                            integral_bar.data() +
+                            static_cast<size_t>(p) * wide_width;
+                        double* to = p % 2 == 0 ? re_bar : im_bar;
+                        const double* cp =
+                            plan.coefficient.data() +
+                            (static_cast<size_t>(i) * num_p + p) * cols;
+                        for (int g = 0; g < channels * wide; ++g) {
+                            Array(to + g * L, L) += cp[local[g % wide]] *
+                                                    ConstArray(from + g * L, L);
+                        }
+                    }
+
+                    const ShiftWeights& w =
+                        m_shift_weights[static_cast<size_t>(s) * harmonics + k];
+                    const double* re = states.data() +
+                                       (s - first) * state_size +
+                                       static_cast<size_t>(i) * 2 * width;
+                    const double* im = re + width;
+                    const double* lo = sources[degree].row(j0).data();
+                    const double* hi = sources[degree].row(j0 + 1).data();
+                    for (int g = 0; g < channels * wide; ++g) {
+                        const int c = g % wide;
+                        const size_t at =
+                            static_cast<size_t>(g / wide * cols + local[c]) * L;
+                        ShiftWeights& bar =
+                            weight_bar[static_cast<size_t>(group[c]) *
+                                           harmonics +
+                                       k];
+                        const std::array<const double*, 4> with = {
+                            re + at, im + at, lo + at, hi + at};
+                        const auto r = four_dots(re_bar + g * L, with, L);
+                        bar.turn_cos += r[0];
+                        bar.lo_cos += r[2];
+                        bar.hi_cos += r[3];
+                        if (k == 0) {
+                            continue;
+                        }
+                        const auto j = four_dots(im_bar + g * L, with, L);
+                        bar.turn_cos += j[1];
+                        bar.turn_sin += j[0] - r[1];
+                        bar.lo_sin += j[2];
+                        bar.hi_sin += j[3];
+                    }
+
+                    Array r(re_bar, wide_width);
+                    Array j(im_bar, wide_width);
+                    Array lo_bar(sources_bar[degree].row(j0).data(),
+                                 wide_width);
+                    Array hi_bar(sources_bar[degree].row(j0 + 1).data(),
+                                 wide_width);
+                    if (k == 0) {
+                        lo_bar += w.lo_cos * r;
+                        hi_bar += w.hi_cos * r;
+                        r *= w.turn_cos;
+                    } else {
+                        lo_bar += w.lo_cos * r + w.lo_sin * j;
+                        hi_bar += w.hi_cos * r + w.hi_sin * j;
+                        previous_bar = r;
+                        r = w.turn_cos * r + w.turn_sin * j;
+                        j = w.turn_cos * j - w.turn_sin * previous_bar;
+                    }
+                }
+
+                segment_shift_derivatives(s, d_tau, d_weights);
+                for (int g = 0; g < groups; ++g) {
+                    const ShiftWeights* bar =
+                        weight_bar.data() + static_cast<size_t>(g) * harmonics;
+                    for (int t = 0; t < m_layer_ext_count[j0]; ++t) {
+                        double sum = depth_bar(g) * d_tau[t];
+                        for (int k = 0; k <= order; ++k) {
+                            const ShiftWeights& w =
+                                d_weights[static_cast<size_t>(t) * harmonics +
+                                          k];
+                            sum += bar[k].lo_cos * w.lo_cos +
+                                   bar[k].lo_sin * w.lo_sin +
+                                   bar[k].hi_cos * w.hi_cos +
+                                   bar[k].hi_sin * w.hi_sin +
+                                   bar[k].turn_cos * w.turn_cos +
+                                   bar[k].turn_sin * w.turn_sin;
+                        }
+                        gradients[g].extinction(m_layer_ext_first[j0] + t) +=
+                            sum;
+                    }
+                }
+            }
+        }
+
+        std::vector<Eigen::MatrixXd*> transmission_bar(groups);
+        for (int i = 0; i <= order; ++i) {
+            for (int g = 0; g < groups; ++g) {
+                transmission_bar[g] = &shift_gradients[g].transmission[i];
+            }
+            forcing_sources_transpose(sources_bar[i], shift.transmission[i],
+                                      column, group, gradients,
+                                      transmission_bar);
         }
     }
 

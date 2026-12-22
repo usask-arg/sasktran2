@@ -265,7 +265,10 @@ namespace sasktran2::curved_column {
          *  one solve share it.  Filled by prepare_adjoint(); valid until the
          *  next build(). */
         struct AdjointWork {
-            long build = -1;         /**< build_count() it was prepared at */
+            long build = -1; /**< build_count() it was prepared at */
+            /** by prepare_shifted_adjoint(): without the forcing and the
+             *  direct beam in boundary */
+            bool shifted = false;
             Eigen::MatrixXd sources; /**< forcing_sources() */
             Eigen::MatrixXd forcing; /**< isotropic_sweep(sources) */
             RowMatrix sources_rows;
@@ -367,6 +370,34 @@ namespace sasktran2::curved_column {
                            std::vector<ColumnSolution>& solutions,
                            const DiffuseShift* diffuse = nullptr) const;
 
+        /** solve_tangent() of solve_shifted() without diffuse: d_shift,
+         *  shaped as shift, is the tangent of shift, and solutions are what
+         *  solve_shifted() returned for them.  d_optics.brdf_solar is not
+         *  used (shift.ground replaces brdf_solar). */
+        void
+        solve_shifted_tangent(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                              const ForcingShift& shift,
+                              const std::vector<ColumnSolution>& solutions,
+                              const ColumnOptics& d_optics,
+                              const ForcingShift& d_shift,
+                              std::vector<ColumnSolution>& d_solutions) const;
+
+        /** prepare_adjoint() and solve_adjoint() of the same.
+         *  shift_gradients[g], shaped as shift, is the cotangent of shift;
+         *  gradients[g].brdf_solar is zero. */
+        void prepare_shifted_adjoint(
+            const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+            const std::vector<ColumnSolution>& solutions,
+            AdjointWork& work) const;
+        void solve_shifted_adjoint(
+            const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+            const ForcingShift& shift,
+            const std::vector<ColumnSolution>& solutions,
+            const std::vector<std::vector<ColumnSolution>>& cotangents,
+            std::vector<ColumnOptics>& gradients,
+            std::vector<ForcingShift>& shift_gradients,
+            const AdjointWork* work = nullptr) const;
+
         // Ladder correction (column_ladder.cpp; num_stokes = 1 only, else
         // std::logic_error).  See docs/specs/2026-12-09-curved-column-2d-
         // ladder-design.md, section 4.
@@ -464,8 +495,36 @@ namespace sasktran2::curved_column {
             bool isotropic = false;
         };
 
+        /** The direct sunlight of a solve: the transmission of solve(), or
+         *  the shift of solve_shifted(); the other is null. */
+        struct Sunlight {
+            const Eigen::Ref<const Eigen::MatrixXd>* transmission = nullptr;
+            const ForcingShift* shift = nullptr;
+        };
+
         void build_substeps(const ColumnOptics& optics);
         void build_node_functions(int num_legendre);
+        // The derivatives of either solve (public wrappers above).
+        void tangent(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                     const Sunlight& sunlight,
+                     const std::vector<ColumnSolution>& solutions,
+                     const ColumnOptics& d_optics, const Sunlight& d_sunlight,
+                     std::vector<ColumnSolution>& d_solutions) const;
+        /** transmission null: of solve_shifted() */
+        void prepare(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                     const Eigen::Ref<const Eigen::MatrixXd>* transmission,
+                     const std::vector<ColumnSolution>& solutions,
+                     AdjointWork& work) const;
+        /** Fills d_transmission or shift_gradients, whichever sunlight
+         *  has. */
+        void adjoint(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                     const Sunlight& sunlight,
+                     const std::vector<ColumnSolution>& solutions,
+                     const std::vector<std::vector<ColumnSolution>>& cotangents,
+                     std::vector<ColumnOptics>& gradients,
+                     std::vector<Eigen::MatrixXd>* d_transmission,
+                     std::vector<ForcingShift>* shift_gradients,
+                     const AdjointWork* work) const;
 
         /** (w / 2) Pi^T projection of node radiances, rad[slot,
          *  s * cols + k], onto the moments of mode m, plus the surface rows
@@ -550,11 +609,33 @@ namespace sasktran2::curved_column {
         void displaced_sweep(int m, const RowMatrix& sigma,
                              const RowMatrix& boundary, RowMatrix& first,
                              RowMatrix& second) const;
+        /** What the first-order forcing of solve_shifted() needs from the
+         *  solar zenith angles alone (column_shift.cpp). */
+        struct RotationPlan;
+        RotationPlan
+        rotation_plan(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+                      int order) const;
+        /** The degree of shift; throws std::invalid_argument unless it is
+         *  shaped for cols columns of this build. */
+        int check_shift(const ForcingShift& shift, int cols) const;
         /** radiance[m] [slot, s * cols + k]: the node radiance of the
-         *  first-order forcing of solve_shifted(). */
+         *  first-order forcing of solve_shifted(), or with d_optics and
+         *  d_shift its tangent along them. */
         void rotated_forcing(const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
                              const ForcingShift& shift,
-                             std::vector<RowMatrix>& radiance) const;
+                             std::vector<RowMatrix>& radiance,
+                             const ColumnOptics* d_optics = nullptr,
+                             const ForcingShift* d_shift = nullptr) const;
+        /** Transpose of the tangent: from radiance_bar[m] [slot, s * W + c]
+         *  for W wide columns c, each the cotangent of column column[c] in
+         *  set group[c], adds to the sets' gradients and shift_gradients. */
+        void rotated_forcing_adjoint(
+            const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+            const ForcingShift& shift, const std::vector<int>& column,
+            const std::vector<int>& group,
+            const std::vector<RowMatrix>& radiance_bar,
+            std::vector<ColumnOptics>& gradients,
+            std::vector<ForcingShift>& shift_gradients) const;
         /** Adds the node radiance of K1 u0 + K2 u0 to radiance (as
          *  rotated_forcing()). */
         void add_diffuse_rotation(const DiffuseShift& diffuse,
@@ -595,6 +676,16 @@ namespace sasktran2::curved_column {
             const Eigen::VectorXd& ssa, const Eigen::MatrixXd& a1,
             const Eigen::MatrixXd& b1,
             const Eigen::Ref<const Eigen::MatrixXd>& transmission) const;
+        /** Transpose of the tangent of forcing_sources(m_ssa, m_legendre,
+         *  m_b1, transmission) for wide columns c, the cotangents of column
+         *  column[c] in set group[c]: adds to the sets' gradients and to
+         *  transmission_bar[group] [N, columns]. */
+        void forcing_sources_transpose(
+            const RowMatrix& sources_bar,
+            const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+            const std::vector<int>& column, const std::vector<int>& group,
+            std::vector<ColumnOptics>& gradients,
+            const std::vector<Eigen::MatrixXd*>& transmission_bar) const;
 
         /** Integrates sigma[(level * num_orders + li) * components + s, k]
          *  along every ray: radiance[slot, s * cols + k], starting from
@@ -783,6 +874,15 @@ namespace sasktran2::curved_column {
         };
         /** [segment * (m_shift_order + 1) + k] */
         std::vector<ShiftWeights> m_shift_weights;
+        /** Per sub-step its angle d to the end of the segment. */
+        std::vector<double> m_sub_turn;
+        /** Derivatives along the extinction at the t-th extinction altitude
+         *  of segment s's layer: d_tau[t] of its optical depth and
+         *  d_weights[t * (m_shift_order + 1) + k] of its m_shift_weights
+         *  (both resized to m_ext_sets altitudes). */
+        void
+        segment_shift_derivatives(int s, std::vector<double>& d_tau,
+                                  std::vector<ShiftWeights>& d_weights) const;
         /** set_diffuse_shift(): m_shift_tables[i] is m_tables with every
          *  sub-step's weight times d^(i + 1) */
         std::vector<std::vector<std::vector<double>>> m_shift_tables;

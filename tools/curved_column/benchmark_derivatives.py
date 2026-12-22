@@ -2,8 +2,9 @@
 
 Run:  .pixi/envs/default/bin/python tools/curved_column/benchmark_derivatives.py
 Prints ms per wavelength for radiance only, the full Jacobian (wf_*), one
-native JVP and one native VJP, for the curved column and, for comparison,
-discrete ordinates (radiance and Jacobian).
+native JVP and one native VJP, for the curved column (CC, and CC f4 with
+curved_column_forcing_order = 4) and, for comparison, discrete ordinates
+(radiance and Jacobian).  Each is the best of REPEATS runs.
 
 Memory: the curved column peaks at about 0.4 GB here, with or without
 derivatives.  Discrete ordinates on these limb rays needs about 1.7 GB per
@@ -22,10 +23,20 @@ import scenes
 import xarray as xr
 
 SZA, RELAZ = 60.0, 0.0
+REPEATS = 5
 
 
-def setup(optics, source, num_stokes, num_streams, num_sza=5, derivatives=True):
+def setup(
+    optics,
+    source,
+    num_stokes,
+    num_streams,
+    num_sza=5,
+    derivatives=True,
+    forcing_order=0,
+):
     config = sk.Config()
+    config.curved_column_forcing_order = forcing_order
     config.num_threads = 1
     config.num_stokes = num_stokes
     config.num_singlescatter_moments = scenes.NMOM
@@ -59,9 +70,12 @@ def setup(optics, source, num_stokes, num_streams, num_sza=5, derivatives=True):
 
 
 def timed(function):
-    start = time.perf_counter()
-    result = function()
-    return result, time.perf_counter() - start
+    best = np.inf
+    for _ in range(REPEATS):
+        start = time.perf_counter()
+        function()
+        best = min(best, time.perf_counter() - start)
+    return best
 
 
 def main():
@@ -79,25 +93,40 @@ def main():
     for num_stokes in (1, 3):
         optics = scenes.add_aerosol(scenes.rayleigh_optics(wavelengths, num_stokes))
         runs = [
-            (sk.MultipleScatterSource.CurvedColumn, "CC", 16, 5),
-            (sk.MultipleScatterSource.CurvedColumn, "CC", 8, 5),
+            (sk.MultipleScatterSource.CurvedColumn, "CC", 16, 5, 0),
+            (sk.MultipleScatterSource.CurvedColumn, "CC f4", 16, 5, 4),
+            (sk.MultipleScatterSource.CurvedColumn, "CC", 8, 5, 0),
+            (sk.MultipleScatterSource.CurvedColumn, "CC f4", 8, 5, 4),
         ]
         if num_stokes == 1:
-            runs.append((sk.MultipleScatterSource.DiscreteOrdinates, "DO", 16, 1))
-        for source, label, num_streams, num_sza in runs:
+            runs.append((sk.MultipleScatterSource.DiscreteOrdinates, "DO", 16, 1, 0))
+        for source, label, num_streams, num_sza, forcing_order in runs:
             # An atmosphere with calculate_derivatives=True computes the full
             # Jacobian even when derivatives=False only drops the wf_* output,
             # so radiance is timed on its own atmosphere.
             engine, atmosphere = setup(
-                optics, source, num_stokes, num_streams, num_sza, derivatives=False
+                optics,
+                source,
+                num_stokes,
+                num_streams,
+                num_sza,
+                derivatives=False,
+                forcing_order=forcing_order,
             )
-            _, radiance = timed(
+            radiance = timed(
                 lambda engine=engine, atmosphere=atmosphere: engine.calculate_radiance(
                     atmosphere
                 )
             )
-            engine, atmosphere = setup(optics, source, num_stokes, num_streams, num_sza)
-            _, jacobian = timed(
+            engine, atmosphere = setup(
+                optics,
+                source,
+                num_stokes,
+                num_streams,
+                num_sza,
+                forcing_order=forcing_order,
+            )
+            jacobian = timed(
                 lambda engine=engine, atmosphere=atmosphere: engine.calculate_radiance(
                     atmosphere, derivatives=True
                 )
@@ -107,9 +136,9 @@ def main():
                 linearization = engine.linearize(atmosphere)
                 tangent = linearization.tangent_template[["extinction"]]
                 tangent["extinction"].data[:] = 1e-7
-                _, jvp = timed(lambda lin=linearization, t=tangent: lin.jvp(t))
+                jvp = timed(lambda lin=linearization, t=tangent: lin.jvp(t))
                 cotangent = xr.ones_like(linearization.value)
-                _, vjp = timed(
+                vjp = timed(
                     lambda lin=linearization, c=cotangent: lin.vjp(
                         c, parameters=("extinction",)
                     )

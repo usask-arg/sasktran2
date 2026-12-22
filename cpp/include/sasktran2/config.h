@@ -541,8 +541,8 @@ namespace sasktran2 {
          *  of the first-order forcing; 1 to 4 gives every emitter its own
          *  solar zenith angle, with the transmission a polynomial of that
          *  degree in its cosine about each column (docs/specs/2026-12-16-
-         *  curved-column-shifted-forcing-design.md).  Geometry1D, radiance
-         *  only, not with curved_column_ladder_orders. */
+         *  curved-column-shifted-forcing-design.md).  Geometry1D only, not
+         *  with curved_column_ladder_orders. */
         int curved_column_forcing_order() const {
             return m_curved_column_forcing_order;
         }
@@ -553,7 +553,7 @@ namespace sasktran2 {
         /** Whether the curved-column source also gives the emitters of the
          *  diffuse field their own solar zenith angle and azimuth, to second
          *  order in the angle the ray turns from emitter to receiving node
-         *  (experimental, default false).  Requires
+         *  (experimental, default false).  Radiance only.  Requires
          *  curved_column_forcing_order > 0 and shares its restrictions. */
         bool curved_column_diffuse_rotation() const {
             return m_curved_column_diffuse_rotation;
