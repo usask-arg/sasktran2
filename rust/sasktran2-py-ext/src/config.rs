@@ -553,6 +553,32 @@ impl PyConfig {
     }
 
     #[getter]
+    fn curved_column_forcing_order(&self) -> PyResult<usize> {
+        self.config.curved_column_forcing_order().into_pyresult()
+    }
+
+    #[setter]
+    fn set_curved_column_forcing_order(&mut self, order: usize) -> PyResult<()> {
+        self.config
+            .with_curved_column_forcing_order(order)
+            .into_pyresult()?;
+        Ok(())
+    }
+
+    #[getter]
+    fn curved_column_diffuse_rotation(&self) -> PyResult<bool> {
+        self.config.curved_column_diffuse_rotation().into_pyresult()
+    }
+
+    #[setter]
+    fn set_curved_column_diffuse_rotation(&mut self, rotation: bool) -> PyResult<()> {
+        self.config
+            .with_curved_column_diffuse_rotation(rotation)
+            .into_pyresult()?;
+        Ok(())
+    }
+
+    #[getter]
     fn curved_column_altitude_grid_m(&self) -> PyResult<Option<Vec<f64>>> {
         let altitude_grid_m = self
             .config

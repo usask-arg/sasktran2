@@ -88,6 +88,7 @@ def _substeps(t_a, t_b, p2, col, max_step, max_dtau=0.2):
         float(np.exp(-dtau.sum())),
         float(np.sum(w_path * (1.0 - f_path))),
         float(np.sum(w_path * f_path)),
+        t,
     )
 
 
@@ -117,6 +118,10 @@ class RaySet:
     sub_mu: np.ndarray  # propagation zenith cosine at each sub-step
     sub_frac: np.ndarray  # fractional position in the layer (0 at the lower level)
     sub_c: np.ndarray  # contribution weight exp(-tau_after) (1 - exp(-dtau))
+    sub_t: np.ndarray = None  # signed distance from the tangent point of each sub-step
+    seg_t_from: np.ndarray = None  # signed distance from the tangent point at the ends
+    seg_t_to: np.ndarray = None
+    seg_p2: np.ndarray = None  # impact parameter squared of the segment's ray
 
     @property
     def n_nodes(self):
@@ -134,6 +139,7 @@ def build_rays(col: Column, n_core: int = 16, max_step: float = 2.0e3) -> RaySet
     seg_from, seg_to, seg_layer, seg_trans, seg_ptr = [], [], [], [], [0]
     seg_wa, seg_wb = [], []
     sub_mu, sub_frac, sub_c = [], [], []
+    sub_t, seg_t_from, seg_t_to, seg_p2 = [], [], [], []
     ground_in, ground_out = [], []
     tangent_nodes_at_level = [[] for _ in range(n)]
     core_nodes_at_level = [[] for _ in range(n)]
@@ -144,7 +150,11 @@ def build_rays(col: Column, n_core: int = 16, max_step: float = 2.0e3) -> RaySet
         return len(node_level) - 1
 
     def add_segment(a, b, t_a, t_b, p2):
-        mu_q, z_q, c_q, trans, w_a, w_b = _substeps(t_a, t_b, p2, col, max_step)
+        mu_q, z_q, c_q, trans, w_a, w_b, t_q = _substeps(t_a, t_b, p2, col, max_step)
+        sub_t.append(t_q)
+        seg_t_from.append(t_a)
+        seg_t_to.append(t_b)
+        seg_p2.append(p2)
         seg_wa.append(w_a)
         seg_wb.append(w_b)
         j0 = int(
@@ -241,6 +251,10 @@ def build_rays(col: Column, n_core: int = 16, max_step: float = 2.0e3) -> RaySet
         sub_mu=np.concatenate(sub_mu),
         sub_frac=np.concatenate(sub_frac),
         sub_c=np.concatenate(sub_c),
+        sub_t=np.concatenate(sub_t),
+        seg_t_from=np.array(seg_t_from),
+        seg_t_to=np.array(seg_t_to),
+        seg_p2=np.array(seg_p2),
     )
 
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace sasktran2::curved_column {
@@ -225,6 +226,9 @@ namespace sasktran2::curved_column {
         m_sub_dtau.clear();
         m_sub_ext.clear();
         m_sub_efrac.clear();
+        m_sub_dfrac.clear();
+        std::vector<double> layer_w(m_ext_sets);
+        std::vector<double> sub_w(m_ext_sets);
         for (int s = 0; s < num_segments; ++s) {
             const int j0 = m_rays.seg_layer()[s];
             const int a = m_layer_ext_first[j0];
@@ -251,6 +255,37 @@ namespace sasktran2::curved_column {
                 const double k0 = k(a + t);
                 return k0 + (k(a + t + 1) - k0) * e;
             };
+            // w[t]: the weight of the extinction at the layer's t-th
+            // extinction altitude in the vertical optical depth from the
+            // lower level up to altitude z (extinction linear in altitude)
+            const int count = m_layer_ext_count[j0];
+            auto vertical_weights = [&](double z, double* w) {
+                std::fill(w, w + count, 0.0);
+                for (int t = 0; t + 1 < count; ++t) {
+                    const double x0 = ext(a + t);
+                    const double x1 = ext(a + t + 1);
+                    const double lo = std::max(z0, x0);
+                    const double hi = std::min(z, x1);
+                    if (hi <= lo) {
+                        continue;
+                    }
+                    const double width = x1 - x0;
+                    const double u_lo = (lo - x0) / width;
+                    const double u_hi = (hi - x0) / width;
+                    const double upper =
+                        0.5 * width * (u_hi * u_hi - u_lo * u_lo);
+                    w[t] += (hi - lo) - upper;
+                    w[t + 1] += upper;
+                }
+            };
+            vertical_weights(z0 + dz, layer_w.data());
+            double tau_layer = 0.0;
+            for (int t = 0; t < count; ++t) {
+                tau_layer += layer_w[t] * k(a + t);
+            }
+            // a layer without extinction keeps the altitude fraction
+            const bool by_depth =
+                tau_layer > std::numeric_limits<double>::min();
             const double length = t_b - t_a;
             int t_mid = 0;
             double e_mid = 0.0;
@@ -266,7 +301,24 @@ namespace sasktran2::curved_column {
             for (int q = 0; q < n; ++q) {
                 const double t = t_a + (q + 0.5) * dt;
                 const double z = altitude(t);
-                const double f = std::clamp((z - z0) / dz, 0.0, 1.0);
+                double f = std::clamp((z - z0) / dz, 0.0, 1.0);
+                if (by_depth) {
+                    vertical_weights(z, sub_w.data());
+                    double tau = 0.0;
+                    for (int x = 0; x < count; ++x) {
+                        tau += sub_w[x] * k(a + x);
+                    }
+                    f = std::clamp(tau / tau_layer, 0.0, 1.0);
+                }
+                // d f / d k_x = (w_x - f W_x) / tau_layer; the sub-step
+                // sweeps of the derivatives need it without
+                // set_derivatives() too
+                for (int x = 0; x < m_ext_sets; ++x) {
+                    m_sub_dfrac.push_back(by_depth && x < count
+                                              ? (sub_w[x] - f * layer_w[x]) /
+                                                    tau_layer
+                                              : 0.0);
+                }
                 int interval = 0;
                 double e = 0.0;
                 place(z, interval, e);
@@ -305,6 +357,7 @@ namespace sasktran2::curved_column {
         std::vector<int>().swap(m_table_orders);
         std::vector<std::vector<std::vector<double>>>().swap(
             m_derivative_tables);
+        std::vector<std::vector<std::vector<double>>>().swap(m_shift_tables);
         std::vector<double>().swap(m_iso_derivative);
         std::vector<double>().swap(m_seg_g);
     }
@@ -401,6 +454,9 @@ namespace sasktran2::curved_column {
         }
 
         build_tables(m_solver == Solver::iterative || m_derivatives);
+        if (m_shift_order > 0 || m_diffuse_shift) {
+            build_shift_weights();
+        }
         m_active.assign(num_legendre, {});
         m_inactive.assign(num_legendre, {});
         m_lu.assign(num_legendre, {});
@@ -822,10 +878,12 @@ namespace sasktran2::curved_column {
         }
     }
 
-    Eigen::MatrixXd
-    ColumnOperator::apply_inverse(int m, const Eigen::MatrixXd& rhs) const {
+    Eigen::MatrixXd ColumnOperator::apply_inverse(int m,
+                                                  const Eigen::MatrixXd& rhs,
+                                                  double tolerance) const {
         if (m_solver == Solver::iterative) {
-            return iterative_inverse(m, rhs);
+            return iterative_inverse(m, rhs,
+                                     tolerance > 0.0 ? tolerance : m_tolerance);
         }
         const std::vector<int>& active = m_active[m];
         const std::vector<int>& inactive = m_inactive[m];

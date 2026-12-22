@@ -617,6 +617,45 @@ class Config:
         self._config.curved_column_ladder_orders = value
 
     @property
+    def curved_column_forcing_order(self) -> int:
+        """Degree of the shifted first-order forcing for ``CurvedColumn``
+        (experimental).
+
+        0 (the default) gives every emitter of the singly scattered radiance
+        its column's solar transmission. 1 to 4 gives each emitter its own
+        solar zenith angle, with the transmission around each column a
+        polynomial of that degree in the cosine of the angle; 4 is within
+        about 0.2 % of the exact rotation in limb views up to a solar zenith
+        angle of 85 degrees and 0.5 % to 88, and should not be used beyond
+        that. The scattering angle stays exact.
+        ``Geometry1D`` radiance only, and not together with
+        ``curved_column_ladder_orders``.
+        """
+        return self._config.curved_column_forcing_order
+
+    @curved_column_forcing_order.setter
+    def curved_column_forcing_order(self, value: int):
+        self._config.curved_column_forcing_order = value
+
+    @property
+    def curved_column_diffuse_rotation(self) -> bool:
+        """Whether ``CurvedColumn`` also gives the emitters of the diffuse
+        field their own solar zenith angle and azimuth (experimental).
+
+        ``False`` (the default) keeps the column's between scatterings.
+        ``True`` corrects for the difference to second order in the angle a
+        ray turns between the emitter and the receiving point, at the cost of
+        solving each column four times instead of once. Requires
+        ``curved_column_forcing_order`` > 0 (4 is recommended) and shares its
+        restrictions.
+        """
+        return self._config.curved_column_diffuse_rotation
+
+    @curved_column_diffuse_rotation.setter
+    def curved_column_diffuse_rotation(self, value: bool):
+        self._config.curved_column_diffuse_rotation = value
+
+    @property
     def curved_column_altitude_grid_m(self) -> np.ndarray | None:
         """Levels of the ``CurvedColumn`` source, in metres.
 

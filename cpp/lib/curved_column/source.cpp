@@ -51,6 +51,73 @@ namespace sasktran2::curved_column {
         constexpr double kLadderStep = kPi / 180.0;
         /** Ladder correction: sub-columns per column (offsets -1, 0, +1). */
         constexpr int kLadderSub = 3;
+        /** Shifted forcing: spacing in solar zenith angle of the solar
+         *  transmissions its polynomials are fitted to [rad]. */
+        constexpr double kForcingNodeStep = kPi / 180.0;
+        /** Diffuse rotation: solar zenith angle step of its central
+         *  differences [rad]. */
+        constexpr double kDiffuseShiftStep = kPi / 180.0;
+        /** Diffuse rotation: highest degree of the forcing polynomials of
+         *  the columns it differentiates (their forcing need not be as
+         *  accurate as the solution's). */
+        constexpr int kDiffuseForcingOrder = 2;
+
+        /** A least-squares polynomial in x = cos(SZA) about theta through
+         *  values at the angles nodes: the coefficient of x^i is
+         *  weights.row(i) . values + centre(i) * (value at theta), i = 0 ..
+         *  order.  pinned: it passes through the value at theta; otherwise
+         *  that value is not used (centre = 0).  The least-squares weights
+         *  fall smoothly to zero at forcing_half_width() from theta, so the
+         *  coefficients are smooth functions of theta. */
+        /** Towards an overhead sun, where x hardly changes with the angle and
+         *  the transmission is smooth, the range widens to that of the
+         *  longest flights (16 degrees), so that the polynomial is not
+         *  extrapolated. */
+        double forcing_half_width(int order, double theta) {
+            const double x = std::cos(theta);
+            return (0.5 + 1.5 * order) * (1.0 + 1.5 * x * x) * kPi / 180.0;
+        }
+        void fit_forcing(const Eigen::VectorXd& nodes, double theta, int order,
+                         bool pinned, Eigen::MatrixXd& weights,
+                         Eigen::VectorXd& centre) {
+            const double half_width = forcing_half_width(order, theta);
+            const double x0 = std::cos(theta);
+            const Eigen::ArrayXd offset = (nodes.array() - theta) / half_width;
+            const Eigen::ArrayXd weight =
+                (1.0 - offset.square()).max(0.0).pow(6.0);
+            Eigen::ArrayXd x = nodes.array().cos() - x0;
+            const double scale = (weight > 0.0).select(x.abs(), 0.0).maxCoeff();
+            x /= scale;
+            const int first = pinned ? 1 : 0;
+            Eigen::MatrixXd basis(nodes.size(), order + 1 - first);
+            for (int j = first; j <= order; ++j) {
+                basis.col(j - first) = weight * x.pow(j);
+            }
+            const Eigen::MatrixXd inverse =
+                basis.completeOrthogonalDecomposition().pseudoInverse() *
+                weight.matrix().asDiagonal();
+            // coefficients of ((x - x0) / scale)^j, then of x^i
+            Eigen::MatrixXd local =
+                Eigen::MatrixXd::Zero(order + 1, nodes.size());
+            local.bottomRows(order + 1 - first) = inverse;
+            Eigen::VectorXd local_centre = Eigen::VectorXd::Zero(order + 1);
+            if (pinned) {
+                local_centre = -local.rowwise().sum();
+                local_centre(0) = 1.0;
+            }
+            weights.setZero(order + 1, nodes.size());
+            centre.setZero(order + 1);
+            for (int j = 0; j <= order; ++j) {
+                double binomial = 1.0; // C(j, i)
+                for (int i = j; i >= 0; --i) {
+                    const double c =
+                        binomial * std::pow(-x0, j - i) / std::pow(scale, j);
+                    weights.row(i) += c * local.row(j);
+                    centre(i) += c * local_centre(j);
+                    binomial *= static_cast<double>(i) / (j - i + 1);
+                }
+            }
+        }
 
         /** Ladder correction: the solar geometry of one solve column (a
          *  sub-column) and the two directions its gradient is taken along:
@@ -227,6 +294,24 @@ namespace sasktran2::curved_column {
                         "curved_column_ladder_orders requires num_stokes = 1");
                 }
                 m_num_sub = m_ladder_orders > 0 ? kLadderSub : 1;
+                m_forcing_order = config.curved_column_forcing_order();
+                if (m_forcing_order < 0 ||
+                    m_forcing_order > ColumnOperator::kMaxForcingOrder) {
+                    throw std::invalid_argument(
+                        "curved_column_forcing_order must be from 0 to 4");
+                }
+                m_diffuse_rotation = config.curved_column_diffuse_rotation();
+                if (m_diffuse_rotation && m_forcing_order == 0) {
+                    throw std::invalid_argument(
+                        "curved_column_diffuse_rotation requires "
+                        "curved_column_forcing_order > 0");
+                }
+                if (m_forcing_order > 0 && m_ladder_orders > 0) {
+                    throw std::invalid_argument(
+                        "curved_column_forcing_order and "
+                        "curved_column_ladder_orders cannot be combined: the "
+                        "ladder already contains the forcing shift");
+                }
                 set_levels(config.curved_column_altitude_grid_m());
                 m_config = &config;
                 m_thread_storage.resize(config.num_threads());
@@ -257,6 +342,16 @@ namespace sasktran2::curved_column {
                     throw std::invalid_argument(
                         "curved_column multiple scatter source requires a "
                         "horizontally uniform surface albedo");
+                }
+                if (m_forcing_order > 0 && atmosphere.num_deriv() > 0) {
+                    throw std::invalid_argument(
+                        "curved_column_forcing_order does not support "
+                        "derivatives yet; construct the atmosphere with "
+                        "calculate_derivatives=False");
+                }
+                if (m_forcing_order > 0 && m_geometry_2d != nullptr) {
+                    throw std::invalid_argument(
+                        "curved_column_forcing_order requires Geometry1D");
                 }
                 if (m_ladder_orders > 0 && atmosphere.num_deriv() > 0) {
                     throw std::invalid_argument(
@@ -329,7 +424,7 @@ namespace sasktran2::curved_column {
             /** Every mode, except with the ladder (no derivatives). */
             bool supports_linearization(
                 sasktran2::LinearizationMode) const override {
-                return m_ladder_orders == 0;
+                return m_ladder_orders == 0 && m_forcing_order == 0;
             }
 
             void calculate_jvp(
@@ -721,6 +816,24 @@ namespace sasktran2::curved_column {
              *  column. */
             int m_ladder_orders = 0;
             int m_num_sub = 1;
+            /** Finite-rotation corrections
+             *  (Config::curved_column_forcing_order and
+             *  curved_column_diffuse_rotation).  With order > 0: the solar
+             *  zenith angles the forcing polynomials are fitted at, their
+             *  solar geometry (rows level + node * num_levels), and per
+             *  degree i the fits [node, column] and [column] (fit_forcing())
+             *  of the columns; with the diffuse rotation also those [node, 3
+             *  column + j] of its columns at m_diffuse_sza + (j - 1)
+             *  kDiffuseShiftStep. */
+            int m_forcing_order = 0;
+            bool m_diffuse_rotation = false;
+            Eigen::VectorXd m_shift_nodes;
+            Eigen::SparseMatrix<double, Eigen::RowMajor> m_shift_solar_matrix;
+            std::vector<bool> m_shift_solar_shadow;
+            std::vector<Eigen::MatrixXd> m_forcing_fit;
+            std::vector<Eigen::VectorXd> m_forcing_fit_centre;
+            Eigen::VectorXd m_diffuse_sza;
+            std::vector<Eigen::MatrixXd> m_diffuse_fit;
             Eigen::VectorXd m_sub_cos_sza;
             std::vector<LadderPoint> m_ladder_points;
             Eigen::VectorXd m_column_angle;
@@ -978,6 +1091,107 @@ namespace sasktran2::curved_column {
             m_solar_matrix.resize(num_points, m_geometry.size());
             m_solar_matrix.setFromTriplets(triplets.begin(), triplets.end());
 
+            // 4b. Finite-rotation corrections (1D): solar geometry on a
+            //     grid of solar zenith angles covering every fit, and the
+            //     fits.
+            m_shift_nodes.resize(0);
+            if (m_forcing_order > 0 && m_geometry_2d == nullptr) {
+                Eigen::VectorXd sza(num_columns);
+                for (int k = 0; k < num_columns; ++k) {
+                    sza(k) =
+                        std::acos(std::clamp(m_column_cos_sza(k), -1.0, 1.0));
+                }
+                // The correction is evaluated at least two steps from an
+                // overhead sun, where the solar azimuth is undefined; it is
+                // smooth and small there.
+                m_diffuse_sza = sza.array()
+                                    .max(2.0 * kDiffuseShiftStep)
+                                    .min(kPi - 2.0 * kDiffuseShiftStep);
+                double lowest = kPi;
+                double highest = 0.0;
+                auto cover = [&](double theta) {
+                    const double half_width =
+                        forcing_half_width(m_forcing_order, theta);
+                    lowest = std::min(lowest, theta - half_width);
+                    highest = std::max(highest, theta + half_width);
+                };
+                for (int k = 0; k < num_columns; ++k) {
+                    cover(sza(k));
+                    if (m_diffuse_rotation) {
+                        cover(m_diffuse_sza(k) - kDiffuseShiftStep);
+                        cover(m_diffuse_sza(k) + kDiffuseShiftStep);
+                    }
+                }
+                const int last_node =
+                    static_cast<int>(std::lround(kPi / kForcingNodeStep));
+                const int first = std::max(
+                    0, static_cast<int>(std::floor(lowest / kForcingNodeStep)));
+                const int last = std::min(
+                    last_node,
+                    static_cast<int>(std::ceil(highest / kForcingNodeStep)));
+                const int num_nodes = last - first + 1;
+                m_shift_nodes.resize(num_nodes);
+                for (int i = 0; i < num_nodes; ++i) {
+                    m_shift_nodes(i) = (first + i) * kForcingNodeStep;
+                }
+                const int num_shift = num_nodes * num_levels;
+                m_shift_solar_shadow.assign(num_shift, false);
+                std::vector<Eigen::Triplet<double>> shift_triplets;
+                for (int i = 0; i < num_shift; ++i) {
+                    ray_to_sun.observer.position =
+                        coordinates.solar_coordinate_vector(
+                            std::cos(m_shift_nodes(i / num_levels)), 0.0,
+                            altitudes(i % num_levels));
+                    m_raytracer->trace_ray(ray_to_sun, traced_ray, false);
+                    if (traced_ray.ground_is_hit) {
+                        m_shift_solar_shadow[i] = true;
+                        continue;
+                    }
+                    for (size_t l = 0; l < traced_ray.layers.size(); ++l) {
+                        const auto weights =
+                            traced_ray.optical_depth_weights(l);
+                        for (std::size_t q = 0; q < weights.size(); ++q) {
+                            shift_triplets.emplace_back(i, weights[q].first,
+                                                        weights[q].second);
+                        }
+                    }
+                }
+                m_shift_solar_matrix.resize(num_shift, m_geometry.size());
+                m_shift_solar_matrix.setFromTriplets(shift_triplets.begin(),
+                                                     shift_triplets.end());
+
+                const int num_sub_fits = m_diffuse_rotation ? 3 : 0;
+                m_forcing_fit.assign(m_forcing_order + 1,
+                                     Eigen::MatrixXd(num_nodes, num_columns));
+                m_forcing_fit_centre.assign(m_forcing_order + 1,
+                                            Eigen::VectorXd(num_columns));
+                const int sub_order =
+                    std::min(m_forcing_order, kDiffuseForcingOrder);
+                m_diffuse_fit.assign(
+                    sub_order + 1,
+                    Eigen::MatrixXd(num_nodes, num_sub_fits * num_columns));
+                Eigen::MatrixXd weights;
+                Eigen::VectorXd centre;
+                for (int k = 0; k < num_columns; ++k) {
+                    fit_forcing(m_shift_nodes, sza(k), m_forcing_order, true,
+                                weights, centre);
+                    for (int i = 0; i <= m_forcing_order; ++i) {
+                        m_forcing_fit[i].col(k) = weights.row(i).transpose();
+                        m_forcing_fit_centre[i](k) = centre(i);
+                    }
+                    for (int j = 0; j < num_sub_fits; ++j) {
+                        fit_forcing(m_shift_nodes,
+                                    m_diffuse_sza(k) +
+                                        (j - 1) * kDiffuseShiftStep,
+                                    sub_order, false, weights, centre);
+                        for (int i = 0; i <= sub_order; ++i) {
+                            m_diffuse_fit[i].col(3 * k + j) =
+                                weights.row(i).transpose();
+                        }
+                    }
+                }
+            }
+
             // 5. One sample per traced layer, with the same layer-mean
             //    quantities as DOSourceDiffuseStorage::geometry_interpolator
             //    (do_source_diffuse_storage.cpp:119-131).  The levels need
@@ -1167,6 +1381,11 @@ namespace sasktran2::curved_column {
                            storage.surface);
             optics.brdf = storage.surface.brdf;
             optics.brdf_solar = storage.surface.brdf_solar;
+            for (auto& brdf_solar : optics.brdf_solar) {
+                // expand_surface(): then come the nodes of the forcing fits
+                brdf_solar.conservativeResize(Eigen::NoChange,
+                                              m_column_cos_sza.size());
+            }
             storage.d_surface.resize(
                 m_atmosphere->num_deriv() > 0 ? surface.num_deriv() : 0);
             for (size_t d = 0; d < storage.d_surface.size(); ++d) {
@@ -1182,6 +1401,8 @@ namespace sasktran2::curved_column {
                     : 1);
             // tables for the derivative sweeps
             storage.op->set_derivatives(m_atmosphere->num_deriv() > 0);
+            storage.op->set_forcing_shift_order(m_forcing_order);
+            storage.op->set_diffuse_shift(m_diffuse_rotation);
             storage.op->build(optics);
             storage.num_legendre = storage.op->num_legendre();
             prepare_functions(storage);
@@ -1196,8 +1417,83 @@ namespace sasktran2::curved_column {
                         m_solar_shadow[row] ? 0.0 : std::exp(-solar_od(row));
                 }
             }
-            storage.op->solve(m_column_cos_sza, storage.transmission,
-                              storage.solutions);
+            if (m_forcing_order > 0) {
+                // transmission at the nodes of the fits [level, node]
+                const Eigen::VectorXd shift_od =
+                    m_shift_solar_matrix *
+                    atmosphere.total_extinction.col(wavelidx);
+                const int num_nodes = static_cast<int>(m_shift_nodes.size());
+                Eigen::MatrixXd nodes(num_levels, num_nodes);
+                for (int i = 0; i < num_nodes; ++i) {
+                    for (int j = 0; j < num_levels; ++j) {
+                        const int row = j + i * num_levels;
+                        nodes(j, i) = m_shift_solar_shadow[row]
+                                          ? 0.0
+                                          : std::exp(-shift_od(row));
+                    }
+                }
+                // and the direct beam reflected along every core ray, per
+                // surface mode [core ray, node], and at the columns
+                const auto& brdf_solar = storage.surface.brdf_solar;
+                const int num_modes = std::min(
+                    static_cast<int>(brdf_solar.size()), storage.num_legendre);
+                const int num_core = m_rays->num_core();
+                const Eigen::VectorXd beam_nodes =
+                    m_shift_nodes.array().cos().max(0.0) *
+                    nodes.row(0).transpose().array();
+                const Eigen::VectorXd beam =
+                    m_column_cos_sza.array().max(0.0) *
+                    storage.transmission.row(0).transpose().array();
+                std::vector<Eigen::MatrixXd> reflected_nodes(num_modes);
+                std::vector<Eigen::MatrixXd> reflected(num_modes);
+                for (int m = 0; m < num_modes; ++m) {
+                    // the sun's propagation azimuth is pi
+                    const double sign = m % 2 == 0 ? 1.0 : -1.0;
+                    reflected_nodes[m] = sign *
+                                         brdf_solar[m].rightCols(num_nodes) *
+                                         beam_nodes.asDiagonal();
+                    reflected[m] = sign * brdf_solar[m].leftCols(num_columns) *
+                                   beam.asDiagonal();
+                }
+                auto polynomial = [&](const std::vector<Eigen::MatrixXd>& fit) {
+                    ColumnOperator::ForcingShift out;
+                    out.transmission.resize(fit.size());
+                    out.ground.assign(
+                        num_modes,
+                        Eigen::MatrixXd(fit.size() * num_core, fit[0].cols()));
+                    for (size_t i = 0; i < fit.size(); ++i) {
+                        out.transmission[i].noalias() = nodes * fit[i];
+                        for (int m = 0; m < num_modes; ++m) {
+                            out.ground[m]
+                                .middleRows(i * num_core, num_core)
+                                .noalias() = reflected_nodes[m] * fit[i];
+                        }
+                    }
+                    return out;
+                };
+                ColumnOperator::ForcingShift shift = polynomial(m_forcing_fit);
+                for (int i = 0; i <= m_forcing_order; ++i) {
+                    shift.transmission[i] +=
+                        storage.transmission *
+                        m_forcing_fit_centre[i].asDiagonal();
+                    for (int m = 0; m < num_modes; ++m) {
+                        shift.ground[m].middleRows(i * num_core, num_core) +=
+                            reflected[m] * m_forcing_fit_centre[i].asDiagonal();
+                    }
+                }
+                ColumnOperator::DiffuseShift diffuse;
+                if (m_diffuse_rotation) {
+                    diffuse.sza = m_diffuse_sza;
+                    diffuse.step = kDiffuseShiftStep;
+                    diffuse.forcing = polynomial(m_diffuse_fit);
+                }
+                storage.op->solve_shifted(
+                    m_column_cos_sza, shift, storage.solutions,
+                    m_diffuse_rotation ? &diffuse : nullptr);
+            } else {
+                storage.op->solve(m_column_cos_sza, storage.transmission,
+                                  storage.solutions);
+            }
             storage.adjoint_work.build = -1;
             // c_l = ssa B_l psi_l, B_l = [[a1, b1, 0], [b1, a2, 0],
             // [0, 0, a3]]; mode 0 has no U.
@@ -2045,6 +2341,11 @@ namespace sasktran2::curved_column {
             storage.op->set_derivatives(false);
             static const std::vector<std::pair<int, double>> uniform;
             std::vector<ColumnOptics> group_optics(num_groups);
+            // Streaming carries mode m to m +- 1 between scatterings, so
+            // order n of the ladder passes through modes up to n / 2 above
+            // the highest that scatters (0 -> 1 -> 0 for an isotropic phase
+            // function at second order).  Keep them, with zero moments.
+            const int extra_modes = m_ladder_orders / 2;
             auto build = [&](int g) {
                 fill_optics(optics, wavelidx, num_used,
                             two_d ? &m_column_weights[g] : nullptr);
@@ -2053,6 +2354,23 @@ namespace sasktran2::curved_column {
                             Eigen::VectorXd(m_sub_cos_sza.segment(
                                 g * group_size * J, group_size * J)),
                             optics.brdf, optics.brdf_solar);
+                if (extra_modes > 0) {
+                    int active = 1;
+                    for (int l = 0; l < optics.legendre.rows(); ++l) {
+                        if (optics.legendre.row(l).cwiseAbs().maxCoeff() >
+                            1e-12) {
+                            active = l + 1;
+                        }
+                    }
+                    const int want = active + extra_modes;
+                    const auto have = static_cast<int>(optics.legendre.rows());
+                    if (have < want) {
+                        optics.legendre.conservativeResize(
+                            want, optics.legendre.cols());
+                        optics.legendre.bottomRows(want - have).setZero();
+                    }
+                    storage.op->set_min_legendre(want);
+                }
                 storage.op->build(optics);
             };
 
@@ -2386,8 +2704,13 @@ namespace sasktran2::curved_column {
             SurfaceExpansion& expansion) const {
             prepare_azimuth(storage, num_modes);
             static const std::vector<std::pair<int, double>> uniform;
-            expand_core(storage, wavelidx, deriv, num_modes, uniform,
-                        m_column_cos_sza, expansion.brdf, expansion.brdf_solar);
+            // the columns, and with the shifted forcing also the nodes its
+            // polynomials are fitted at
+            Eigen::VectorXd cos_sza(m_column_cos_sza.size() +
+                                    m_shift_nodes.size());
+            cos_sza << m_column_cos_sza, m_shift_nodes.array().cos().matrix();
+            expand_core(storage, wavelidx, deriv, num_modes, uniform, cos_sza,
+                        expansion.brdf, expansion.brdf_solar);
             expand_los(storage, wavelidx, deriv, num_modes, expansion.los);
         }
 

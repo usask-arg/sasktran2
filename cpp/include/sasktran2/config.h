@@ -536,6 +536,32 @@ namespace sasktran2 {
             m_curved_column_ladder_orders = orders;
         }
 
+        /** Forcing order of the curved-column source (experimental): 0 (the
+         *  default) uses each column's solar transmission for every emitter
+         *  of the first-order forcing; 1 to 4 gives every emitter its own
+         *  solar zenith angle, with the transmission a polynomial of that
+         *  degree in its cosine about each column (docs/specs/2026-12-16-
+         *  curved-column-shifted-forcing-design.md).  Geometry1D, radiance
+         *  only, not with curved_column_ladder_orders. */
+        int curved_column_forcing_order() const {
+            return m_curved_column_forcing_order;
+        }
+        void set_curved_column_forcing_order(int order) {
+            m_curved_column_forcing_order = order;
+        }
+
+        /** Whether the curved-column source also gives the emitters of the
+         *  diffuse field their own solar zenith angle and azimuth, to second
+         *  order in the angle the ray turns from emitter to receiving node
+         *  (experimental, default false).  Requires
+         *  curved_column_forcing_order > 0 and shares its restrictions. */
+        bool curved_column_diffuse_rotation() const {
+            return m_curved_column_diffuse_rotation;
+        }
+        void set_curved_column_diffuse_rotation(bool rotation) {
+            m_curved_column_diffuse_rotation = rotation;
+        }
+
         /** Levels of the curved-column source in metres: the altitudes its
          *  diffuse field is solved at and interpolated from.  Empty (the
          *  default) uses the atmosphere's altitude grid.  Otherwise strictly
@@ -895,6 +921,8 @@ namespace sasktran2 {
         double m_successive_orders_absolute_tolerance = 1.0e-12;
         int m_successive_orders_anderson_depth = 3;
         int m_curved_column_ladder_orders = 0;
+        int m_curved_column_forcing_order = 0;
+        bool m_curved_column_diffuse_rotation = false;
         std::vector<double> m_curved_column_altitude_grid_m;
         double m_successive_orders_damping = 1.0;
         bool m_successive_orders_reduced_horizon_quadrature = true;

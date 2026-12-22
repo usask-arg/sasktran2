@@ -792,6 +792,66 @@ impl Config {
         }
     }
 
+    pub fn curved_column_forcing_order(&self) -> Result<usize> {
+        let mut order = 0i32;
+        let error_code =
+            unsafe { ffi::sk_config_get_curved_column_forcing_order(self.config, &mut order) };
+
+        if error_code != 0 {
+            Err(anyhow!(
+                "Error getting curved-column forcing order: error code {}",
+                error_code
+            ))
+        } else {
+            Ok(order as usize)
+        }
+    }
+
+    pub fn with_curved_column_forcing_order(&mut self, order: usize) -> Result<&mut Self> {
+        if order > 4 {
+            return Err(anyhow!("Curved-column forcing order must be from 0 to 4"));
+        }
+        let error_code =
+            unsafe { ffi::sk_config_set_curved_column_forcing_order(self.config, order as i32) };
+
+        if error_code != 0 {
+            Err(anyhow!("Curved-column forcing order must be from 0 to 4"))
+        } else {
+            Ok(self)
+        }
+    }
+
+    pub fn curved_column_diffuse_rotation(&self) -> Result<bool> {
+        let mut rotation = 0i32;
+        let error_code = unsafe {
+            ffi::sk_config_get_curved_column_diffuse_rotation(self.config, &mut rotation)
+        };
+
+        if error_code != 0 {
+            Err(anyhow!(
+                "Error getting curved-column diffuse rotation: error code {}",
+                error_code
+            ))
+        } else {
+            Ok(rotation != 0)
+        }
+    }
+
+    pub fn with_curved_column_diffuse_rotation(&mut self, rotation: bool) -> Result<&mut Self> {
+        let error_code = unsafe {
+            ffi::sk_config_set_curved_column_diffuse_rotation(self.config, rotation as i32)
+        };
+
+        if error_code != 0 {
+            Err(anyhow!(
+                "Error setting curved-column diffuse rotation: error code {}",
+                error_code
+            ))
+        } else {
+            Ok(self)
+        }
+    }
+
     pub fn with_successive_orders_anderson_depth(&mut self, depth: usize) -> Result<&mut Self> {
         if depth > i32::MAX as usize {
             return Err(anyhow!("Successive-orders Anderson depth is too large"));
@@ -1710,6 +1770,13 @@ mod tests {
         assert_eq!(config.curved_column_ladder_orders().unwrap(), 0);
         config.with_curved_column_ladder_orders(2).unwrap();
         assert_eq!(config.curved_column_ladder_orders().unwrap(), 2);
+        assert_eq!(config.curved_column_forcing_order().unwrap(), 0);
+        config.with_curved_column_forcing_order(4).unwrap();
+        assert_eq!(config.curved_column_forcing_order().unwrap(), 4);
+        assert!(config.with_curved_column_forcing_order(5).is_err());
+        assert!(!config.curved_column_diffuse_rotation().unwrap());
+        config.with_curved_column_diffuse_rotation(true).unwrap();
+        assert!(config.curved_column_diffuse_rotation().unwrap());
         assert_eq!(
             config
                 .successive_orders_horizontal_angle_grid_radians()

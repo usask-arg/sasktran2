@@ -313,6 +313,17 @@ namespace sasktran2::curved_column {
                     const double f = m_sub_frac[q];
                     d_path +=
                         d_c[q - q0] * ((1.0 - f) * flat(e0) + f * flat(e1));
+                    if (d_extinction != nullptr) {
+                        // the source fraction's extinction dependence
+                        const int a = m_layer_ext_first[j0];
+                        const double* phi = m_sub_dfrac.data() +
+                                            static_cast<size_t>(q) * m_ext_sets;
+                        double d_f = 0.0;
+                        for (int x = 0; x < m_layer_ext_count[j0]; ++x) {
+                            d_f += phi[x] * (*d_extinction)(a + x);
+                        }
+                        d_path += m_sub_c[q] * d_f * (flat(e1) - flat(e0));
+                    }
                     if (d_sigma != nullptr) {
                         if (terms.isotropic) {
                             de0 = d_sigma->row(j0);
@@ -424,6 +435,14 @@ namespace sasktran2::curved_column {
                         const double upper = path_bar.dot(flat(e1));
                         const double f = m_sub_frac[q];
                         c_bar[q - q0] = (1.0 - f) * lower + f * upper;
+                        // the source fraction's extinction dependence
+                        const int a = m_layer_ext_first[j0];
+                        const double* phi = m_sub_dfrac.data() +
+                                            static_cast<size_t>(q) * m_ext_sets;
+                        const double f_bar = m_sub_c[q] * (upper - lower);
+                        for (int x = 0; x < m_layer_ext_count[j0]; ++x) {
+                            extinction_bar(a + x) += f_bar * phi[x];
+                        }
                         if (sigma_bar == nullptr) {
                             continue;
                         }

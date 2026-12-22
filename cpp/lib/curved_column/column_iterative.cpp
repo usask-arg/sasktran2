@@ -247,6 +247,14 @@ namespace sasktran2::curved_column {
                     iso[2 * t + 3] += g1 * hi;
                     g[t] += g0;
                     g[t + 1] += g1;
+                    // the source fraction's own extinction dependence
+                    const double c = m_sub_c[q];
+                    const double* phi =
+                        m_sub_dfrac.data() + static_cast<size_t>(q) * sets;
+                    for (int x = 0; x < sets; ++x) {
+                        iso[2 * x] -= c * phi[x];
+                        iso[2 * x + 1] += c * phi[x];
+                    }
                     before_lo += m_sub_lo[q];
                     before_hi += m_sub_hi[q];
                 }
@@ -273,7 +281,15 @@ namespace sasktran2::curved_column {
             m_table_orders.clear();
             m_segment_orders.clear();
             m_derivative_tables.clear();
+            m_shift_tables.clear();
             return;
+        }
+        // set_diffuse_shift(): two more sets of tables, weights times d and
+        // d^2
+        const bool displaced = m_diffuse_shift && !m_derivatives;
+        m_shift_tables.resize(displaced ? 2 : 0);
+        for (auto& tables : m_shift_tables) {
+            tables.resize(num_legendre);
         }
         // Without set_derivatives() the derivative tables are unused
         // (has_derivative_tables()); they keep their memory for the next
@@ -333,6 +349,9 @@ namespace sasktran2::curved_column {
                     tables[m].resize(static_cast<size_t>(num_segments) * kinds *
                                      ns);
                 }
+            }
+            for (auto& tables : m_shift_tables) {
+                tables[m].resize(m_tables[m].size());
             }
             m_segment_orders[m].assign(num_segments, 0);
             for (int s = 0; s < num_segments; ++s) {
@@ -411,23 +430,35 @@ namespace sasktran2::curved_column {
         // Set 0 has the weights (lo, hi); with derivatives set 1 + t has
         // their derivatives along the extinction k_t (the identity above:
         // a sub-step adds dt g (dc w v - set 0 so far) to the two sets it
-        // interpolates between).
-        const int num_sets = m_derivatives ? 1 + sets : 1;
+        // interpolates between); with displaced sets 1 and 2 have the
+        // weights times d and d^2, d the ray's angle to the segment's end.
+        const int num_sets = m_derivatives ? 1 + sets : (displaced ? 3 : 1);
         const size_t stride = static_cast<size_t>(end) * M;
         const size_t set_stride = kinds * stride;
         std::vector<double> acc(num_sets * set_stride);
         std::vector<double> minus_power(M + 3);
         std::vector<double> plus_power(M + 3);
-        auto run = [&](auto derivatives) {
-            // a type, not a constexpr local: MSVC rejects the latter in
+        // derivatives: a sub-step's source fraction depends on every
+        // extinction of its layer; those outside the two sets it
+        // interpolates between, as offsets into acc and coefficients c dfrac
+        std::vector<size_t> extra_offset(sets);
+        std::vector<double> extra_coefficient(sets);
+        auto run = [&](auto derivatives, auto displacements) {
+            // types, not constexpr locals: MSVC rejects the latter in
             // if constexpr within a generic lambda (C2131)
             using Deriv = decltype(derivatives);
-            const int nsets = Deriv::value ? num_sets : 1;
+            using Displaced = decltype(displacements);
+            const int nsets = num_sets;
+            auto table_set = [&](int set) -> std::vector<std::vector<double>>& {
+                return set == 0
+                           ? m_tables
+                           : (Displaced::value ? m_shift_tables[set - 1]
+                                               : m_derivative_tables[set - 1]);
+            };
             // segment s's tables of the modes from first_mode on are zero
             auto zero_modes = [&](int s, int first_mode) {
                 for (int set = 0; set < nsets; ++set) {
-                    std::vector<std::vector<double>>& tables =
-                        set == 0 ? m_tables : m_derivative_tables[set - 1];
+                    std::vector<std::vector<double>>& tables = table_set(set);
                     for (int m = first_mode; m < num_legendre; ++m) {
                         const size_t block =
                             static_cast<size_t>(kinds) * m_table_orders[m];
@@ -453,7 +484,18 @@ namespace sasktran2::curved_column {
                 }
                 const double dt = m_seg_dt[s];
                 const int q0 = m_seg_ptr[s];
+                const double impact =
+                    std::sqrt(std::max(m_rays.seg_p2()[s], 0.0));
+                const double alpha_end =
+                    std::atan2(m_rays.seg_t_to()[s], impact);
                 for (int q = q0; q < m_seg_ptr[s + 1]; ++q) {
+                    // displaced: the angle d to the segment's end
+                    double turn = 0.0;
+                    if constexpr (Displaced::value) {
+                        turn = alpha_end - std::atan2(m_rays.seg_t_from()[s] +
+                                                          (q - q0 + 0.5) * dt,
+                                                      impact);
+                    }
                     const double mu = m_sub_mu[q];
                     const double w_lo = m_sub_lo[q];
                     const double w_hi = m_sub_hi[q];
@@ -463,15 +505,32 @@ namespace sasktran2::curved_column {
                     double dc_hi = 0.0;
                     double g0 = 0.0;
                     double g1 = 0.0;
+                    // c d f / d k on the two sets, and the other sets
+                    double a0 = 0.0;
+                    double a1 = 0.0;
+                    int num_extra = 0;
                     size_t first_set = 0;
                     if constexpr (Deriv::value) {
                         const double f = m_sub_frac[q];
                         const double e = m_sub_efrac[q];
+                        const int t = m_sub_ext[q];
                         dc_lo = m_sub_dc[q] * (1.0 - f);
                         dc_hi = m_sub_dc[q] * f;
                         g0 = dt * (1.0 - e);
                         g1 = dt * e;
-                        first_set = (1 + m_sub_ext[q]) * set_stride;
+                        first_set = (1 + t) * set_stride;
+                        const double c = m_sub_c[q];
+                        const double* phi =
+                            m_sub_dfrac.data() + static_cast<size_t>(q) * sets;
+                        a0 = c * phi[t];
+                        a1 = c * phi[t + 1];
+                        for (int x = 0; x < sets; ++x) {
+                            if (x != t && x != t + 1 && phi[x] != 0.0) {
+                                extra_offset[num_extra] = (1 + x) * set_stride;
+                                extra_coefficient[num_extra] = c * phi[x];
+                                ++num_extra;
+                            }
+                        }
                     }
                     // value into rows (kind, kind + 1) of set 0 and, with
                     // derivatives, of the two sets of this sub-step
@@ -482,13 +541,27 @@ namespace sasktran2::curved_column {
                             const double hi = dc_hi * value - base[stride];
                             double* d0 = base + first_set;
                             double* d1 = d0 + set_stride;
-                            d0[0] += g0 * lo;
-                            d0[stride] += g0 * hi;
-                            d1[0] += g1 * lo;
-                            d1[stride] += g1 * hi;
+                            d0[0] += g0 * lo - a0 * value;
+                            d0[stride] += g0 * hi + a0 * value;
+                            d1[0] += g1 * lo - a1 * value;
+                            d1[stride] += g1 * hi + a1 * value;
+                            for (int x = 0; x < num_extra; ++x) {
+                                double* dx = base + extra_offset[x];
+                                dx[0] -= extra_coefficient[x] * value;
+                                dx[stride] += extra_coefficient[x] * value;
+                            }
                         }
                         base[0] += w_lo * value;
                         base[stride] += w_hi * value;
+                        if constexpr (Displaced::value) {
+                            const double by_turn = turn * value;
+                            double* d1 = base + set_stride;
+                            double* d2 = d1 + set_stride;
+                            d1[0] += w_lo * by_turn;
+                            d1[stride] += w_hi * by_turn;
+                            d2[0] += w_lo * turn * by_turn;
+                            d2[stride] += w_hi * turn * by_turn;
+                        }
                     };
                     const double sine = std::sqrt(std::max(0.0, 1.0 - mu * mu));
                     double* p0 = pbuffer.data();
@@ -523,17 +596,38 @@ namespace sasktran2::curved_column {
                                 const double v = p2[m];
                                 const double lo = dc_lo * v - out_lo[m];
                                 const double hi = dc_hi * v - out_hi[m];
-                                d0_lo[m] += g0 * lo;
-                                d0_hi[m] += g0 * hi;
-                                d1_lo[m] += g1 * lo;
-                                d1_hi[m] += g1 * hi;
+                                d0_lo[m] += g0 * lo - a0 * v;
+                                d0_hi[m] += g0 * hi + a0 * v;
+                                d1_lo[m] += g1 * lo - a1 * v;
+                                d1_hi[m] += g1 * hi + a1 * v;
                                 out_lo[m] += w_lo * v;
                                 out_hi[m] += w_hi * v;
+                            }
+                            for (int x = 0; x < num_extra; ++x) {
+                                double* dx_lo = out_lo + extra_offset[x];
+                                double* dx_hi = dx_lo + stride;
+                                const double a = extra_coefficient[x];
+                                for (int m = 0; m < count; ++m) {
+                                    dx_lo[m] -= a * p2[m];
+                                    dx_hi[m] += a * p2[m];
+                                }
                             }
                         } else {
                             for (int m = 0; m < count; ++m) {
                                 out_lo[m] += w_lo * p2[m];
                                 out_hi[m] += w_hi * p2[m];
+                            }
+                            if constexpr (Displaced::value) {
+                                double weight = 1.0;
+                                for (int set = 1; set < 3; ++set) {
+                                    weight *= turn;
+                                    double* lo = out_lo + set * set_stride;
+                                    double* hi = lo + stride;
+                                    for (int m = 0; m < count; ++m) {
+                                        lo[m] += w_lo * weight * p2[m];
+                                        hi[m] += w_hi * weight * p2[m];
+                                    }
+                                }
                             }
                         }
                         double* rotate = p0;
@@ -603,8 +697,7 @@ namespace sasktran2::curved_column {
                     }
                 }
                 for (int set = 0; set < nsets; ++set) {
-                    std::vector<std::vector<double>>& tables =
-                        set == 0 ? m_tables : m_derivative_tables[set - 1];
+                    std::vector<std::vector<double>>& tables = table_set(set);
                     for (int m = 0; m < modes; ++m) {
                         const int ns = m_table_orders[m];
                         double* table = tables[m].data() +
@@ -624,9 +717,11 @@ namespace sasktran2::curved_column {
             }
         };
         if (m_derivatives) {
-            run(std::true_type{});
+            run(std::true_type{}, std::false_type{});
+        } else if (displaced) {
+            run(std::false_type{}, std::true_type{});
         } else {
-            run(std::false_type{});
+            run(std::false_type{}, std::false_type{});
         }
     }
 
@@ -1034,6 +1129,71 @@ namespace sasktran2::curved_column {
         });
     }
 
+    void ColumnOperator::displaced_sweep(int m, const RowMatrix& sigma,
+                                         const RowMatrix& boundary,
+                                         RowMatrix& first,
+                                         RowMatrix& second) const {
+        const int components = num_components(m);
+        const int cols =
+            static_cast<int>(sigma.cols() > 0 ? sigma.cols() : boundary.cols());
+        const int width = components * cols;
+        const int ns = m_table_orders[m];
+        const int kinds = m_num_stokes == 3 ? 6 : 2;
+        const Eigen::Index per_level =
+            static_cast<Eigen::Index>(ns) * components * cols;
+        first.setZero(m_rays.num_nodes(), width);
+        second.setZero(m_rays.num_nodes(), width);
+        // path[i]: the integral with weights d^i
+        std::vector<double> path[3];
+        for (auto& p : path) {
+            p.assign(width, 0.0);
+        }
+        const double* tables[3] = {m_tables[m].data(),
+                                   m_shift_tables[0][m].data(),
+                                   m_shift_tables[1][m].data()};
+        const int num_rays = static_cast<int>(m_ray_start.size()) - 1;
+        for (int ray = 0; ray < num_rays; ++ray) {
+            for (auto& p : path) {
+                std::fill(p.begin(), p.end(), 0.0);
+            }
+            const int start_core =
+                m_ground_out_core[m_rays.seg_from()[m_ray_start[ray]]];
+            if (boundary.size() > 0 && start_core >= 0) {
+                for (int k = 0; k < cols; ++k) {
+                    path[0][k] = boundary(start_core, k);
+                }
+            }
+            for (int s = m_ray_start[ray]; s < m_ray_start[ray + 1]; ++s) {
+                // moving the receiver on by h turns every earlier emitter by
+                // h more
+                const double q = m_seg_trans[s];
+                const double h = m_seg_dalpha[s];
+                for (int i = 0; i < width; ++i) {
+                    path[2][i] = q * (path[2][i] + 2.0 * h * path[1][i] +
+                                      h * h * path[0][i]);
+                    path[1][i] = q * (path[1][i] + h * path[0][i]);
+                    path[0][i] *= q;
+                }
+                const int orders = m_segment_orders[m][s];
+                if (orders > 0) {
+                    const double* s0 =
+                        sigma.data() + m_rays.seg_layer()[s] * per_level;
+                    for (int i = 0; i < 3; ++i) {
+                        add_segment<0, 0>(components, cols, ns, orders,
+                                          tables[i] + static_cast<size_t>(s) *
+                                                          kinds * ns,
+                                          s0, s0 + per_level, path[i].data());
+                    }
+                }
+                const int slot = m_node_slot[m_rays.seg_to()[s]];
+                std::copy(path[1].begin(), path[1].end(),
+                          first.row(slot).data());
+                std::copy(path[2].begin(), path[2].end(),
+                          second.row(slot).data());
+            }
+        }
+    }
+
     void ColumnOperator::sweep_project_transpose(
         int m, const RowMatrix& y, int num_orders, RowMatrix& sigma_bar,
         RowMatrix* boundary_bar) const {
@@ -1328,7 +1488,8 @@ namespace sasktran2::curved_column {
     } // namespace
 
     Eigen::MatrixXd
-    ColumnOperator::iterative_inverse(int m, const Eigen::MatrixXd& rhs) const {
+    ColumnOperator::iterative_inverse(int m, const Eigen::MatrixXd& rhs,
+                                      double tolerance) const {
         const int n = m_rays.num_levels();
         const int lm = m_num_legendre - m;
         const int ns = num_source_orders(m);
@@ -1350,7 +1511,7 @@ namespace sasktran2::curved_column {
                 apply_kernel(m, v, ns, w);
                 w = v - w;
             },
-            b, x, m_tolerance, kRestart, kMaxApplications, converged);
+            b, x, tolerance, kRestart, kMaxApplications, converged);
         m_applications += applications;
         warn_not_converged(converged);
         if (ns == lm) {

@@ -404,6 +404,39 @@ int sk_config_set_curved_column_ladder_orders(Config* config, int orders) {
     return 0;
 }
 
+int sk_config_get_curved_column_forcing_order(Config* config, int* order) {
+    if (config == nullptr || order == nullptr) {
+        return -1;
+    }
+    *order = config->impl.curved_column_forcing_order();
+    return 0;
+}
+
+int sk_config_set_curved_column_forcing_order(Config* config, int order) {
+    if (config == nullptr || order < 0 || order > 4) {
+        return -1;
+    }
+    config->impl.set_curved_column_forcing_order(order);
+    return 0;
+}
+
+int sk_config_get_curved_column_diffuse_rotation(Config* config,
+                                                 int* rotation) {
+    if (config == nullptr || rotation == nullptr) {
+        return -1;
+    }
+    *rotation = config->impl.curved_column_diffuse_rotation() ? 1 : 0;
+    return 0;
+}
+
+int sk_config_set_curved_column_diffuse_rotation(Config* config, int rotation) {
+    if (config == nullptr || (rotation != 0 && rotation != 1)) {
+        return -1;
+    }
+    config->impl.set_curved_column_diffuse_rotation(rotation == 1);
+    return 0;
+}
+
 int sk_config_get_num_curved_column_altitudes(Config* config,
                                               int* num_altitudes) {
     if (config == nullptr || num_altitudes == nullptr) {
