@@ -15,8 +15,8 @@ the planet. It does so in two places, and one option corrects each:
 
 | Option | Corrects | Cost (section 5.4) |
 |---|---|---|
-| `curved_column_forcing_order` 1–4, default 0 | the direct sunlight that emitters scatter or the surface reflects (first-order forcing) | 1.6× |
-| `curved_column_diffuse_rotation`, default off; needs the first | the diffuse field that emitters scatter or the surface reflects | 5× |
+| `curved_column_forcing_order` 1–4, default 0 | the direct sunlight that emitters scatter or the surface reflects (first-order forcing) | 1.5× |
+| `curved_column_diffuse_rotation`, default off; needs the first | the diffuse field that emitters scatter or the surface reflects | 4.6× |
 
 Both keep the independent columns and azimuthal modes, the diffuse operator
 and its solve, and the tangent-ray geometry.
@@ -244,19 +244,21 @@ at azimuth 90, or 0.5 % at azimuth 0, should not be interpreted**, nor any at
 
 ms per wavelength, one thread, 1 km levels, 16 moments, five limb views; best of
 6 with all options interleaved, engine construction not included (relative to
-the default in the same row):
+the default in the same row), measured on 2026-12-23 after the speed-ups of
+section 6.1 of `2026-12-08-curved-column-multiple-scatter-design.md`:
 
 | Columns | | default | forcing 2 | forcing 4 | forcing 4 + diffuse | ladder 2 |
 |---|---|---|---|---|---|---|
-| 1 | radiance | 14 | 18 (1.3×) | 20 (1.5×) | 59 (4.3×) | 153 (11×) |
-| | Jacobian | 121 | 154 (1.3×) | 181 (1.5×) | – | – |
-| 9 | radiance | 56 | 74 (1.3×) | 88 (1.6×) | 289 (5.1×) | 921 (16×) |
-| | Jacobian | 465 | 611 (1.3×) | 764 (1.6×) | – | – |
+| 1 | radiance | 12 | 14 (1.2×) | 16 (1.3×) | 41 (3.5×) | 136 (12×) |
+| | Jacobian | 115 | 154 (1.3×) | 176 (1.5×) | – | – |
+| 9 | radiance | 32 | 43 (1.4×) | 48 (1.5×) | 145 (4.6×) | 667 (21×) |
+| | Jacobian | 413 | 548 (1.3×) | 693 (1.7×) | – | – |
 
 With 5 columns (`tools/curved_column/benchmark_derivatives.py`) and forcing 4, a
-JVP costs 1.6× and a VJP 1.5× that of the default; with `num_stokes = 3` all four
-are 1.4–1.6×. With `num_streams = 8` instead of 16 the diffuse solve is cheaper
-but the forcing is not, and all four are 1.8–2.2×.
+JVP costs 1.3× and a VJP 1.5× that of the default; with `num_stokes = 3` the
+radiance, JVP and VJP are 1.2–1.3× and the Jacobian 1.7×. With `num_streams = 8`
+instead of 16 the diffuse solve is cheaper but the forcing is not, and the ratios
+are 1.3–2.2×.
 
 The errors of 5.3 are for 250 m levels. At azimuth 0 with 9 columns, rms error at
 10–40 km (%, 450 / 750 nm) and the time of forcing 4 + diffuse:
@@ -298,9 +300,17 @@ columns has 4.0 / 5.1 % at SZA 80.
 
 ## 6. Limitations and next steps
 
-- **SZA above 85°.** Not compared with SO. The forcing alone follows the exact
-  rotation to SZA 88 and not beyond (5.1); a sampled finite rotation would be
-  needed at the terminator.
+- **SZA above 85°.** The forcing alone follows the exact rotation to SZA 88 and
+  not beyond (5.1); a sampled finite rotation would be needed at the
+  terminator. The source logs a warning when the forcing is used and the lowest
+  point of a line of sight is past 88°. Only a rough comparison with SO was made
+  there (azimuth 90, 194 directions, themselves good to about 5 %; 750 nm): at
+  SZA 90 the default is up to about 30 % low and forcing 4 within about 10 %; at
+  SZA 94 forcing 4 gives negative multiple scatter.
+- **Solar refraction.** Ignored by this source. In SO it raises the limb multiple
+  scatter at azimuth 90 (450 / 750 nm) by 0.2 / 0.3 % at SZA 80, 0.5 / 0.9 % at 85 and
+  1.2 / 2.4 % at 88, which from SZA 85 on is more than the error forcing 4 +
+  diffuse leaves.
 - **Non-Lambertian surface at azimuth 90: forcing not settled.** SO's result with a
   MODIS surface varies by several percent with the number of directions and
   drops by about 14 % at 2030 (750 nm), so it cannot serve as a reference. That

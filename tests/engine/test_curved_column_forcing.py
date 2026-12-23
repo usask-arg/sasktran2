@@ -168,6 +168,29 @@ def test_rotation_is_smooth_towards_an_overhead_sun(modis):
     assert np.max(np.abs(np.diff(change))) < 2e-4
 
 
+@pytest.mark.parametrize(
+    ("sza", "forcing_order", "warns"),
+    [(87.9, 4, False), (89.0, 4, True), (89.0, 0, False)],
+)
+def test_forcing_warns_past_its_range(sza, forcing_order, warns, capfd):
+    # Towards the sun the far end of a limb ray is several degrees further
+    # round than its tangent point; only the tangent point counts.
+    optics = scenes.rayleigh_optics([750.0])
+    c0 = np.cos(np.radians(sza))
+    rays = scenes.limb_rays(sza, 0.0)
+    scenes.run_engine(
+        optics, c0, rays, "cc", num_sza=3, num_threads=1, forcing_order=forcing_order
+    )
+    captured = capfd.readouterr()
+    # spdlog on Windows writes to the stdout handle cached at start-up,
+    # which capfd does not capture.
+    if sys.platform != "win32":
+        logged = "is not accurate for solar zenith angles above 88 degrees" in (
+            captured.out + captured.err
+        )
+        assert logged == warns
+
+
 def test_an_isotropic_brdf_rotates_as_a_lambertian_surface():
     # Several azimuthal modes and an azimuth quadrature against one mode.
     optics = scenes.add_aerosol(scenes.rayleigh_optics([750.0]))

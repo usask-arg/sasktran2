@@ -54,6 +54,11 @@ namespace sasktran2::curved_column {
         /** Shifted forcing: spacing in solar zenith angle of the solar
          *  transmissions its polynomials are fitted to [rad]. */
         constexpr double kForcingNodeStep = kPi / 180.0;
+        /** Shifted forcing: largest solar zenith angle at the lowest point of
+         *  a line of sight without a warning [rad].  Up to here degree 4 is
+         *  within 0.5 % of the exact rotation in limb views; further round
+         *  the transmission falls too steeply for a polynomial. */
+        constexpr double kMaxForcingSza = 88.0 * kPi / 180.0;
         /** Diffuse rotation: solar zenith angle step of its central
          *  differences [rad]. */
         constexpr double kDiffuseShiftStep = kPi / 180.0;
@@ -61,6 +66,30 @@ namespace sasktran2::curved_column {
          *  the columns it differentiates (their forcing need not be as
          *  accurate as the solution's). */
         constexpr int kDiffuseForcingOrder = 2;
+
+        /** The largest solar zenith angle at the lowest point (tangent point,
+         *  ground or observer) of any ray [rad], 0 without rays.  The ends of
+         *  a limb ray see the sun several degrees lower or higher. */
+        double largest_sza_at_lowest_point(
+            const std::vector<sasktran2::raytracing::TracedRay>& rays) {
+            double smallest_cos = 1.0;
+            for (const auto& ray : rays) {
+                double lowest = std::numeric_limits<double>::infinity();
+                double cos_sza = 1.0;
+                for (const auto& layer : ray.layers) {
+                    if (layer.entrance.radius() < lowest) {
+                        lowest = layer.entrance.radius();
+                        cos_sza = layer.cos_sza_entrance;
+                    }
+                    if (layer.exit.radius() < lowest) {
+                        lowest = layer.exit.radius();
+                        cos_sza = layer.cos_sza_exit;
+                    }
+                }
+                smallest_cos = std::min(smallest_cos, cos_sza);
+            }
+            return std::acos(std::max(smallest_cos, -1.0));
+        }
 
         /** A least-squares polynomial in x = cos(SZA) about theta through
          *  values at the angles nodes: the coefficient of x^i is
@@ -1069,6 +1098,15 @@ namespace sasktran2::curved_column {
             Eigen::VectorXd nodes;
             Eigen::VectorXd column_sza;
             if (m_forcing_order > 0 && m_geometry_2d == nullptr) {
+                const double lowest_sun = largest_sza_at_lowest_point(rays);
+                if (lowest_sun > kMaxForcingSza) {
+                    spdlog::warn(
+                        "curved_column_forcing_order > 0 is not accurate for "
+                        "solar zenith angles above {:.0f} degrees and can even "
+                        "give negative multiple scatter; at the lowest point "
+                        "of the lines of sight it is up to {:.1f} degrees",
+                        kMaxForcingSza * 180.0 / kPi, lowest_sun * 180.0 / kPi);
+                }
                 column_sza = m_column_cos_sza.array().max(-1.0).min(1.0).acos();
                 // The correction is evaluated at least two steps from an
                 // overhead sun, where the solar azimuth is undefined; it is

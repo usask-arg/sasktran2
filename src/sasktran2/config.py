@@ -627,7 +627,8 @@ class Config:
         polynomial of that degree in the cosine of the angle; 4 is within
         about 0.2 % of the exact rotation in limb views up to a solar zenith
         angle of 85 degrees and 0.5 % to 88, and should not be used beyond
-        that. The scattering angle stays exact. Derivatives are supported.
+        that (a warning is logged): it can even give negative multiple
+        scatter. The scattering angle stays exact. Derivatives are supported.
         ``Geometry1D`` only, and not together with
         ``curved_column_ladder_orders``.
         """
