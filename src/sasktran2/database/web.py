@@ -122,8 +122,23 @@ class StandardDatabase(CachedDatabase):
         """
         self._url = f"https://arg.usask.ca/sasktranfiles/sasktran2_db/v_{version}/"
 
+    def url(self, key: str) -> str:
+        """
+        URL from which the file ``key`` is downloaded.
+
+        Parameters
+        ----------
+        key : str
+            Path of the file relative to the database root
+
+        Returns
+        -------
+        str
+        """
+        return self._url + key
+
     def path(self, key: str, **kwargs) -> Path | None:
-        db = WebDatabase(self._url + key, rel_path=Path(key).parent)
+        db = WebDatabase(self.url(key), rel_path=Path(key).parent)
         db.load()
 
         return db.output_file()

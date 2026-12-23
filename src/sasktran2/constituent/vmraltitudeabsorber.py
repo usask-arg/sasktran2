@@ -47,6 +47,7 @@ class VMRAltitudeAbsorber(Constituent):
             vmr.astype(np.float64),
             out_of_bounds_mode,
         )
+        self._out_of_bounds_mode = out_of_bounds_mode
 
         self._temp = optical_property
 
@@ -57,6 +58,11 @@ class VMRAltitudeAbsorber(Constituent):
     @vmr.setter
     def vmr(self, vmr: np.array):
         self._constituent.vmr = vmr
+
+    @property
+    def out_of_bounds_mode(self) -> str:
+        """How the VMR is extended outside ``altitudes_m``: ``"zero"`` or ``"extend"``."""
+        return self._out_of_bounds_mode
 
     @property
     def altitudes_m(self):
