@@ -601,6 +601,7 @@ namespace sasktran2::curved_column {
 
         RowMatrix d_radiance;
         Eigen::MatrixXd rhs;
+        Eigen::VectorXd largest;
         Eigen::MatrixXd source;
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
@@ -669,7 +670,7 @@ namespace sasktran2::curved_column {
                                      d_forcing, d_radiance);
             }
             project(m, d_radiance, num_columns, rhs);
-            const Eigen::MatrixXd du = apply_inverse(m, rhs);
+            const Eigen::MatrixXd du = apply_inverse(m, rhs, &largest);
             for (int k = 0; k < num_columns; ++k) {
                 d_solutions[k].psi[m] =
                     Eigen::Map<const RowMatrix>(du.col(k).data(), n, per_level);

@@ -156,6 +156,25 @@ namespace {
         return total;
     }
 
+    /** Sum of the magnitudes of inner()'s terms: what its rounding goes by
+     *  when they cancel. */
+    double inner_size(const std::vector<ColumnSolution>& a,
+                      const std::vector<ColumnSolution>& b) {
+        double total = 0.0;
+        for (size_t k = 0; k < a.size(); ++k) {
+            for (size_t m = 0; m < a[k].psi.size(); ++m) {
+                total += a[k].psi[m].cwiseProduct(b[k].psi[m]).cwiseAbs().sum();
+            }
+            for (size_t m = 0; m < a[k].ground.size(); ++m) {
+                total += a[k].ground[m]
+                             .cwiseProduct(b[k].ground[m])
+                             .cwiseAbs()
+                             .sum();
+            }
+        }
+        return total;
+    }
+
     std::vector<ColumnSolution>
     random_like(const std::vector<ColumnSolution>& a, std::mt19937& rng) {
         std::uniform_real_distribution<double> u(-1.0, 1.0);
@@ -502,7 +521,7 @@ namespace {
                 INFO("set " << g << " forward " << forward << " reverse "
                             << reverse);
                 REQUIRE(std::abs(forward - reverse) <=
-                        1e-12 * std::max(std::abs(forward), 1e-300) + 1e-300);
+                        1e-13 * inner_size(tangent, sets[g]) + 1e-300);
             }
         }
     }

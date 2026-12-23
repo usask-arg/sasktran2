@@ -19,6 +19,9 @@ namespace sasktran2::curved_column {
         /** Relative residual of the solves the diffuse rotation only takes
          *  derivatives of: the correction is of order 1 % of the field. */
         constexpr double kDerivativeTolerance = 1e-7;
+        /** Phase function moments a level may be off by in the first-order
+         *  forcing, relative to the largest level's. */
+        constexpr double kMomentTolerance = 1e-14;
 
         /** cos^(n - j)(d) sin^j(d) = sum_k t[n][j][k] cos(k d) (j even) or
          *  sin(k d) (j odd), and cos^j(phi) = sum_p t[j][0][p] cos(p phi). */
@@ -61,27 +64,27 @@ namespace sasktran2::curved_column {
         constexpr int kLanes = kMaxOrder + 2;
         using Lanes = Eigen::Array<double, kLanes, 1>;
 
-        /** Adds sum_p cos(p phi) sum_k value[k * kLanes + p] {cos, sin}(k phi)
-         *  to modes[m], the coefficients of {cos, sin}(m phi), k and m <
-         *  num_modes: cos for I and Q, sin (sine) for U. */
+        /** Adds sum_p cos(p phi) sum_k value[p * num_modes + k] {cos,
+         *  sin}(k phi) to modes[m], the coefficients of {cos, sin}(m phi), k
+         *  and m < num_modes: cos for I and Q, sin (sine) for U. */
         void couple_modes(int num_modes, int num_p, bool sine,
                           const double* value, double* modes) {
             for (int p = 0; p < num_p; ++p) {
-                const double* v = value + p;
+                const double* v = value + p * num_modes;
                 for (int k = 0; k + p < num_modes; ++k) {
-                    modes[k + p] += 0.5 * v[k * kLanes];
+                    modes[k + p] += 0.5 * v[k];
                 }
                 for (int k = std::max(0, p - num_modes + 1);
                      k < std::min(p, num_modes); ++k) {
-                    modes[p - k] += (sine ? -0.5 : 0.5) * v[k * kLanes];
+                    modes[p - k] += (sine ? -0.5 : 0.5) * v[k];
                 }
-                for (int k = sine ? p + 1 : p; k < num_modes; ++k) {
-                    modes[k - p] += 0.5 * v[k * kLanes];
+                for (int m = sine ? 1 : 0; m + p < num_modes; ++m) {
+                    modes[m] += 0.5 * v[m + p];
                 }
             }
         }
 
-        /** Its transpose, setting value_bar. */
+        /** Its transpose, setting value_bar[k * kLanes + p]. */
         void couple_modes_transpose(int num_modes, int num_p, bool sine,
                                     const double* modes_bar,
                                     double* value_bar) {
@@ -427,19 +430,85 @@ namespace sasktran2::curved_column {
         const int num_p = plan.num_p;
         const int num_terms = static_cast<int>(plan.terms.size());
         const int channels = m_num_stokes == 3 ? 2 : 1;
-        const int width = channels * cols * L;
+        // The moments the sun scatters by, ssa a1_l and ssa b1_l, mix a few
+        // scatterers' over the levels: [b * L + l, level] = basis * weight
+        // with few basis vectors, whose path integrals are all it takes.
+        auto scattering = [&](const Eigen::VectorXd& ssa,
+                              const Eigen::MatrixXd& a1,
+                              const Eigen::MatrixXd& b1) {
+            const int n = m_rays.num_levels();
+            Eigen::MatrixXd out = Eigen::MatrixXd::Zero(channels * L, n);
+            for (int b = 0; b < channels; ++b) {
+                const Eigen::MatrixXd& moments = b == 0 ? a1 : b1;
+                const int rows = std::min(L, static_cast<int>(moments.rows()));
+                out.middleRows(b * L, rows) =
+                    moments.topRows(rows) * ssa.asDiagonal();
+            }
+            return out;
+        };
+        Eigen::MatrixXd rest = scattering(m_ssa, m_legendre, m_b1);
+        if (tangent) {
+            const Eigen::Index n = rest.cols();
+            rest.conservativeResize(Eigen::NoChange, 2 * n);
+            rest.rightCols(n) =
+                scattering(d_optics->ssa, m_legendre, m_b1) +
+                scattering(m_ssa, d_optics->legendre, d_optics->b1);
+        }
+        Eigen::MatrixXd basis;
+        Eigen::MatrixXd weight;
+        if (rest.allFinite()) {
+            const double largest = rest.colwise().norm().maxCoeff();
+            span_basis(rest, kMomentTolerance * largest, basis, weight);
+        } else { // every moment on its own, to where it scatters
+            basis.setIdentity(rest.rows(), rest.rows());
+            weight = rest;
+        }
+        const int rank = static_cast<int>(basis.cols());
+        const int width = cols * rank;
+        // [degree](level, c * rank + a)
         std::vector<RowMatrix> sources(num_p);
         std::vector<RowMatrix> d_sources(tangent ? num_p : 0);
         for (int i = 0; i <= order; ++i) {
             const Eigen::MatrixXd& t = shift.transmission[i];
-            sources[i] = forcing_sources(m_ssa, m_legendre, m_b1, t);
+            const int n = m_rays.num_levels();
+            sources[i].resize(n, width);
             if (tangent) {
-                d_sources[i] =
-                    forcing_sources(d_optics->ssa, m_legendre, m_b1, t) +
-                    forcing_sources(m_ssa, d_optics->legendre, d_optics->b1,
-                                    t) +
-                    forcing_sources(m_ssa, m_legendre, m_b1,
-                                    d_shift->transmission[i]);
+                d_sources[i].resize(n, width);
+            }
+            for (int j = 0; j < n; ++j) {
+                for (int c = 0; c < cols; ++c) {
+                    for (int a = 0; a < rank; ++a) {
+                        sources[i](j, c * rank + a) = weight(a, j) * t(j, c);
+                        if (tangent) {
+                            d_sources[i](j, c * rank + a) =
+                                weight(a, n + j) * t(j, c) +
+                                weight(a, j) * d_shift->transmission[i](j, c);
+                        }
+                    }
+                }
+            }
+        }
+        // the plan's coefficients for every basis vector
+        std::vector<double> coefficient(static_cast<size_t>(num_terms) * num_p *
+                                        width);
+        for (int i = 0; i < num_terms * num_p; ++i) {
+            for (int x = 0; x < width; ++x) {
+                coefficient[static_cast<size_t>(i) * width + x] =
+                    plan.coefficient[static_cast<size_t>(i) * cols + x / rank];
+            }
+        }
+        // [b][k](l - k, c * rank + a): the sun scatters into P_l(-mu0)
+        // (a1_l, b1_l, 0)
+        std::vector<Eigen::MatrixXd> phase[2];
+        for (int b = 0; b < channels; ++b) {
+            phase[b].resize(L);
+            for (int k = 0; k < L; ++k) {
+                phase[b][k].resize(L - k, width);
+                for (int x = 0; x < width; ++x) {
+                    phase[b][k].col(x) =
+                        plan.phase[k].row(x / rank).transpose().cwiseProduct(
+                            basis.col(x % rank).segment(b * L + k, L - k));
+                }
             }
         }
         radiance.resize(L);
@@ -447,58 +516,67 @@ namespace sasktran2::curved_column {
             radiance[m].setZero(m_rays.num_nodes(), num_components(m) * cols);
         }
 
-        // integral[p][g * L + l]: at one node, the forcing integrals (as
-        // isotropic_sweep(), channel and column g) of the part of the
-        // emitters' transmission on cos(p phi)
-        std::vector<double> integral(static_cast<size_t>(num_p) * width);
-        // the same of one column, [channel][l * kLanes + p]
-        std::vector<double> lanes(static_cast<size_t>(channels) * L * kLanes,
-                                  0.0);
-        // [s][k * kLanes + p]: the part of mode k's radiance on cos(p phi)
-        std::vector<double> value(static_cast<size_t>(m_num_stokes) * L *
-                                  kLanes);
+        // The nodes are evaluated a few at a time, consecutive ones of a ray
+        // (their slots are too).  integral[(i * num_p + p) * width + x]: at
+        // the i-th of them, the forcing integrals (as isotropic_sweep(),
+        // column and basis vector x) of the part of the emitters'
+        // transmission on cos(p phi)
+        constexpr int kNodes = 32;
+        std::vector<double> integral(static_cast<size_t>(kNodes) * num_p *
+                                     width);
+        // [s][(i * width + x) * L + k]: mode k's radiance per unit integral x
+        std::vector<double> response(static_cast<size_t>(m_num_stokes) *
+                                     kNodes * width * L);
+        std::vector<double> value(static_cast<size_t>(num_p) * L);
         std::vector<double> modes(L);
-        auto add_node = [&](int slot) {
-            for (int c = 0; c < cols; ++c) {
-                for (int b = 0; b < channels; ++b) {
-                    for (int p = 0; p < num_p; ++p) {
-                        const double* from = integral.data() +
-                                             static_cast<size_t>(p) * width +
-                                             (b * cols + c) * L;
-                        double* to = lanes.data() + b * L * kLanes + p;
-                        for (int l = 0; l < L; ++l) {
-                            to[l * kLanes] = from[l];
-                        }
-                    }
-                }
+        RowMatrix product;
+        auto add_nodes = [&](int first, int count) {
+            const size_t per_stokes = static_cast<size_t>(kNodes) * width * L;
+            auto evaluate = [&](const std::vector<RowMatrix>& functions, int b,
+                                int s, double sign) {
                 for (int k = 0; k < L; ++k) {
-                    const double* coefficients = plan.phase[k].row(c).data();
-                    // the sun scatters into P_l(-mu0) (a1_l, b1_l, 0)
-                    auto project_on = [&](const RowMatrix& function, int b,
-                                          int s, double sign) {
-                        const double* f = function.row(slot).data();
-                        const double* from =
-                            lanes.data() + (b * L + k) * kLanes;
-                        Lanes sum = Lanes::Zero();
-                        for (int l = 0; l < L - k; ++l) {
-                            sum += (f[l] * coefficients[l]) *
-                                   Eigen::Map<const Lanes>(from + l * kLanes);
-                        }
-                        Eigen::Map<Lanes>(value.data() + (s * L + k) * kLanes) =
-                            sign * sum;
-                    };
-                    project_on(m_node_pbar[k], 0, 0, 1.0);
-                    if (m_num_stokes == 3) {
-                        project_on(m_node_r[k], 1, 1, 1.0);
-                        project_on(m_node_t[k], 1, 2, -1.0); // 0 for k = 0
+                    product.noalias() =
+                        functions[k].block(first, 0, count, L - k) *
+                        phase[b][k];
+                    double* to = response.data() + s * per_stokes + k;
+                    for (int x = 0; x < count * width; ++x) {
+                        to[static_cast<size_t>(x) * L] =
+                            sign * product.data()[x];
                     }
                 }
-                for (int s = 0; s < m_num_stokes; ++s) {
-                    std::fill(modes.begin(), modes.end(), 0.0);
-                    couple_modes(L, num_p, s == 2,
-                                 value.data() + s * L * kLanes, modes.data());
-                    for (int m = s == 2 ? 1 : 0; m < L; ++m) {
-                        radiance[m](slot, s * cols + c) += modes[m];
+            };
+            evaluate(m_node_pbar, 0, 0, 1.0);
+            if (m_num_stokes == 3) {
+                evaluate(m_node_r, 1, 1, 1.0);
+                evaluate(m_node_t, 1, 2, -1.0); // 0 for k = 0
+            }
+            for (int i = 0; i < count; ++i) {
+                for (int c = 0; c < cols; ++c) {
+                    for (int s = 0; s < m_num_stokes; ++s) {
+                        std::fill(value.begin(), value.end(), 0.0);
+                        for (int a = 0; a < rank; ++a) {
+                            const int x = c * rank + a;
+                            const double* from =
+                                response.data() + s * per_stokes +
+                                (static_cast<size_t>(i) * width + x) * L;
+                            for (int p = 0; p < num_p; ++p) {
+                                const double f =
+                                    integral[(static_cast<size_t>(i) * num_p +
+                                              p) *
+                                                 width +
+                                             x];
+                                double* to = value.data() + p * L;
+                                for (int k = 0; k < L; ++k) {
+                                    to[k] += f * from[k];
+                                }
+                            }
+                        }
+                        std::fill(modes.begin(), modes.end(), 0.0);
+                        couple_modes(L, num_p, s == 2, value.data(),
+                                     modes.data());
+                        for (int m = s == 2 ? 1 : 0; m < L; ++m) {
+                            radiance[m](first + i, s * cols + c) += modes[m];
+                        }
                     }
                 }
             }
@@ -521,8 +599,14 @@ namespace sasktran2::curved_column {
         }
         double depth = 0.0; // tangent of the optical depth along the ray
         int previous = -1;
+        int first_node = 0; // slot of the first node not evaluated yet
+        int num_nodes = 0;
         for (int s = 0; s < m_rays.num_segments(); ++s) {
             const int j0 = m_rays.seg_layer()[s];
+            if (m_rays.seg_from()[s] != previous || num_nodes == kNodes) {
+                add_nodes(first_node, num_nodes);
+                num_nodes = 0;
+            }
             if (m_rays.seg_from()[s] != previous) {
                 std::fill(state.begin(), state.end(), 0.0);
                 std::fill(d_state.begin(), d_state.end(), 0.0);
@@ -552,7 +636,13 @@ namespace sasktran2::curved_column {
                 }
                 d_response(slot) = -m_ground_response(slot) * depth;
             }
-            std::fill(integral.begin(), integral.end(), 0.0);
+            if (num_nodes == 0) {
+                first_node = slot;
+            }
+            double* node_integral =
+                integral.data() +
+                static_cast<size_t>(num_nodes++) * num_p * width;
+            std::fill_n(node_integral, static_cast<size_t>(num_p) * width, 0.0);
             for (int i = 0; i < num_terms; ++i) {
                 const auto [degree, k] = plan.terms[i];
                 const ShiftWeights& w = weights[k];
@@ -601,20 +691,16 @@ namespace sasktran2::curved_column {
                     if (p % 2 != 0 && k == 0) {
                         continue; // sin(0 d)
                     }
-                    const double* from = p % 2 == 0 ? out_re : out_re + width;
-                    double* to =
-                        integral.data() + static_cast<size_t>(p) * width;
-                    const double* cp =
-                        plan.coefficient.data() +
-                        (static_cast<size_t>(i) * num_p + p) * cols;
-                    for (int g = 0; g < channels * cols; ++g) {
-                        Array(to + g * L, L) +=
-                            cp[g % cols] * ConstArray(from + g * L, L);
-                    }
+                    Array(node_integral + p * width, width) +=
+                        ConstArray(coefficient.data() +
+                                       (static_cast<size_t>(i) * num_p + p) *
+                                           width,
+                                   width) *
+                        ConstArray(p % 2 == 0 ? out_re : out_re + width, width);
                 }
             }
-            add_node(slot);
         }
+        add_nodes(first_node, num_nodes);
 
         // the direct beam reflected at the surface point of each upward ray
         if (m_surface_modes == 0) {
@@ -1012,21 +1098,9 @@ namespace sasktran2::curved_column {
         std::vector<RowMatrix> first;
         rotated_forcing(cos_sza, diffuse.forcing, first);
 
-        // target += weight times the columns s * cols + c of values
-        using Values = Eigen::ArrayXXd; // [slot, c]
-        auto add = [&](int m, int s, const Values& values) {
-            if (m >= 0 && m < L && s < num_components(m)) {
-                radiance[m].middleCols(s * cols, cols).array() += values;
-            }
-        };
-        const Eigen::RowVectorXd cot_row = cot.transpose();
-        const Eigen::RowVectorXd csc2_row = csc2.transpose();
-        auto times = [](const Values& v, const Eigen::RowVectorXd& row,
-                        double factor) -> Values {
-            return v.rowwise() * (factor * row).array();
-        };
-
         Eigen::MatrixXd rhs;
+        RowMatrix moment[2];
+        Eigen::VectorXd largest;
         for (int k = 0; k < L; ++k) {
             const int components = num_components(k);
             const int ns = num_source_orders(k);
@@ -1037,7 +1111,7 @@ namespace sasktran2::curved_column {
             project(k, first[k], 3 * cols, rhs);
             first[k].resize(0, 0);
             const Eigen::MatrixXd u =
-                apply_inverse(k, rhs, kDerivativeTolerance);
+                apply_inverse(k, rhs, &largest, kDerivativeTolerance);
             Eigen::MatrixXd x(source_rows(k), 3 * cols);
             for (int level = 0; level < n; ++level) {
                 x.middleRows(level * ns * components, ns * components) =
@@ -1050,7 +1124,6 @@ namespace sasktran2::curved_column {
             if (surface_rows(k) > 0) {
                 boundary = m_reflection[k] * u.bottomRows(surface_rows(k));
             }
-            RowMatrix moment[2];
             displaced_sweep(k, sigma, boundary, moment[0], moment[1]);
 
             // With F_k(SZA) the radiance integral of d^n times mode k's
@@ -1062,51 +1135,58 @@ namespace sasktran2::curved_column {
             // G F(1) + 1/2 G^2 F(2); G^2 passes through every mode, also
             // those that do not scatter.
             for (int s = 0; s < components; ++s) {
-                auto jet = [&](const RowMatrix& f, Values& f0, Values& f1,
-                               Values* f2) {
-                    f0.resize(f.rows(), cols);
-                    f1.resize(f.rows(), cols);
-                    if (f2 != nullptr) {
-                        f2->resize(f.rows(), cols);
-                    }
-                    for (int c = 0; c < cols; ++c) {
-                        const auto minus = f.col(s * 3 * cols + 3 * c).array();
-                        const auto centre =
-                            f.col(s * 3 * cols + 3 * c + 1).array();
-                        const auto plus =
-                            f.col(s * 3 * cols + 3 * c + 2).array();
-                        f0.col(c) = centre;
-                        f1.col(c) = (plus - minus) / (2.0 * h);
-                        if (f2 != nullptr) {
-                            f2->col(c) =
-                                (plus - 2.0 * centre + minus) / (h * h);
+                // of modes k - 2 to k + 2, or null where there is none
+                std::array<double*, 5> target;
+                for (int i = 0; i < 5; ++i) {
+                    const int m = k + i - 2;
+                    target[i] = m >= 0 && m < L && s < num_components(m)
+                                    ? radiance[m].data() + s * cols
+                                    : nullptr;
+                }
+                // mode 0 has no U: sin(0 phi) = 0
+                const bool down = k > 1 || (k == 1 && s < 2);
+                const double up = k == 0 ? 1.0 : 0.5;
+                for (int slot = 0; slot < m_rays.num_nodes(); ++slot) {
+                    const double* f = moment[0].row(slot).data() + s * 3 * cols;
+                    const double* g = moment[1].row(slot).data() + s * 3 * cols;
+                    for (int c = 0; c < cols; ++c, f += 3, g += 3) {
+                        std::array<double, 5> sum{};
+                        const double kc = k * cot(c);
+                        // G F(1)
+                        const double f1 = (f[2] - f[0]) / (2.0 * h);
+                        sum[3] += up * (f1 - kc * f[1]);
+                        sum[1] += 0.5 * (f1 + kc * f[1]);
+                        // G F(2), value and SZA derivative on the modes j = k
+                        // +- 1, then 1/2 G of it
+                        const double g1 = (g[2] - g[0]) / (2.0 * h);
+                        const double g2 = (g[2] - 2.0 * g[1] + g[0]) / (h * h);
+                        const double a = kc * g[1];
+                        const double da = kc * g1 - k * csc2(c) * g[1];
+                        {
+                            const double value = (k + 1) * cot(c) * (g1 - a);
+                            const double slope = g2 - da;
+                            sum[4] += 0.25 * up * (slope - value);
+                            sum[2] += 0.25 * up * (slope + value);
+                        }
+                        if (down) {
+                            const double value = (k - 1) * cot(c) * (g1 + a);
+                            const double slope = g2 + da;
+                            sum[2] += (k == 1 ? 0.25 : 0.125) * (slope - value);
+                            if (k > 1) {
+                                sum[0] += 0.125 * (slope + value);
+                            }
+                        }
+                        for (int i = 0; i < 5; ++i) {
+                            if (target[i] != nullptr) {
+                                target[i][c] += sum[i];
+                            }
                         }
                     }
-                };
-                Values f0, f1, f2;
-                jet(moment[0], f0, f1, nullptr);
-                const Values kcf = times(f0, cot_row, k);
-                add(k + 1, s, (k == 0 ? 1.0 : 0.5) * (f1 - kcf));
-                add(k - 1, s, 0.5 * (f1 + kcf));
-
-                jet(moment[1], f0, f1, &f2);
-                // the first application: value g and SZA derivative dg on
-                // mode j = k +- 1, then the second from there
-                auto second = [&](int j, const Values& g, const Values& dg) {
-                    const Values jcg = times(g, cot_row, j);
-                    add(j + 1, s, (j == 0 ? 0.5 : 0.25) * (dg - jcg));
-                    if (j > 0) {
-                        add(j - 1, s, 0.25 * (dg + jcg));
+                    for (int i = 0; i < 5; ++i) {
+                        if (target[i] != nullptr) {
+                            target[i] += radiance[k + i - 2].cols();
+                        }
                     }
-                };
-                const Values a = times(f0, cot_row, k);
-                const Values da =
-                    times(f1, cot_row, k) - times(f0, csc2_row, k);
-                const double up = k == 0 ? 1.0 : 0.5;
-                second(k + 1, up * (f1 - a), up * (f2 - da));
-                // mode 0 has no U: sin(0 phi) = 0
-                if (k > 1 || (k == 1 && s < 2)) {
-                    second(k - 1, 0.5 * (f1 + a), 0.5 * (f2 + da));
                 }
             }
         }
@@ -1133,10 +1213,11 @@ namespace sasktran2::curved_column {
             solutions[k].ground.resize(m_surface_modes);
         }
         Eigen::MatrixXd rhs;
+        Eigen::VectorXd largest;
         for (int m = 0; m < m_num_legendre; ++m) {
             const int per_level = (m_num_legendre - m) * num_components(m);
             project(m, radiance[m], cols, rhs);
-            const Eigen::MatrixXd u = apply_inverse(m, rhs);
+            const Eigen::MatrixXd u = apply_inverse(m, rhs, &largest);
             for (int k = 0; k < cols; ++k) {
                 solutions[k].psi[m] =
                     Eigen::Map<const RowMatrix>(u.col(k).data(), n, per_level);

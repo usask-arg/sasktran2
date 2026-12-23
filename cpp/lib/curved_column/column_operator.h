@@ -53,6 +53,13 @@ namespace sasktran2::curved_column {
     void set_lambertian(ColumnOptics& optics, double albedo, int num_core,
                         int num_columns);
 
+    /** Pivoted Gram-Schmidt: a = basis * weight + rest with orthonormal basis
+     *  vectors, as many as it takes until no column of the rest, which
+     *  replaces a, has a norm above limit.  Returns their number.  Columns
+     *  that are not finite stay so in weight and the rest. */
+    int span_basis(Eigen::MatrixXd& a, double limit, Eigen::MatrixXd& basis,
+                   Eigen::MatrixXd& weight);
+
     /** Diffuse field of one SZA column. */
     struct ColumnSolution {
         /** psi[m](level, (l - m) * S_m + s): moments of the diffuse radiance,
@@ -460,9 +467,9 @@ namespace sasktran2::curved_column {
         void set_solver(Solver solver) { m_solver = solver; }
         Solver solver() const { return m_solver; }
 
-        /** Relative residual at which the iterative solves stop, per mode
-         *  and column (default 1e-10).  Throws std::invalid_argument unless
-         *  positive. */
+        /** Residual at which the iterative solves stop, relative to the
+         *  largest right-hand side of the column over the modes so far
+         *  (default 1e-10).  Throws std::invalid_argument unless positive. */
         void set_tolerance(double tolerance);
         double tolerance() const { return m_tolerance; }
 
@@ -529,15 +536,12 @@ namespace sasktran2::curved_column {
         /** (w / 2) Pi^T projection of node radiances, rad[slot,
          *  s * cols + k], onto the moments of mode m, plus the surface rows
          *  (I at the ground_in nodes) of a mode with a surface: rhs[core +
-         *  surface_rows(m), cols].  With num_orders >= 0 only the orders m ..
-         *  m + num_orders - 1, rows (level * num_orders + li) * S + s
-         *  (surface last). */
+         *  surface_rows(m), cols]. */
         void project(int m, const RowMatrix& radiance, int num_columns,
-                     Eigen::MatrixXd& rhs, int num_orders = -1) const;
+                     Eigen::MatrixXd& rhs) const;
         /** Transpose of project(). */
         void project_transpose(int m, const Eigen::MatrixXd& moments,
-                               int num_columns, RowMatrix& radiance,
-                               int num_orders = -1) const;
+                               int num_columns, RowMatrix& radiance) const;
 
         // Iterative solver (column_iterative.cpp).  Mode m's source space
         // holds the orders below the cap, rows (level * ns + li) * S + s
@@ -565,15 +569,14 @@ namespace sasktran2::curved_column {
         void sweep_project_transpose(int m, const RowMatrix& y, int num_orders,
                                      RowMatrix& sigma_bar,
                                      RowMatrix* boundary_bar) const;
-        /** The moments (and surface rows) of the first-order radiance:
-         *  project() of add_forcing_radiance() plus the reflected direct
-         *  beam direct(c, k) leaving the surface along core ray c (may be
-         *  empty), one node at a time.  forcing as add_forcing_radiance(),
-         *  row-major. */
-        void first_order_moments(int m, const Eigen::MatrixXd& coefficients,
-                                 const RowMatrix& forcing,
-                                 const RowMatrix& direct,
-                                 Eigen::MatrixXd& rhs) const;
+        /** rhs[m]: the moments (and surface rows) of the first-order
+         *  radiance of every mode, project() of add_forcing_radiance() plus
+         *  the reflected direct beam, in one pass down the rays that stores
+         *  nothing per node. */
+        void first_order_moments(
+            const Eigen::Ref<const Eigen::VectorXd>& cos_sza,
+            const Eigen::Ref<const Eigen::MatrixXd>& transmission,
+            std::vector<Eigen::MatrixXd>& rhs) const;
         /** pi (1 + delta_m0) brdf(c, c') w_c' mu_c': reflection() for the
          *  cosine coefficients brdf of mode m (or their tangent). */
         Eigen::MatrixXd reflection_of(int m, const Eigen::MatrixXd& brdf) const;
@@ -643,14 +646,19 @@ namespace sasktran2::curved_column {
         void apply_kernel_transpose(int m, const Eigen::MatrixXd& y,
                                     int num_orders, Eigen::MatrixXd& out) const;
         Eigen::MatrixXd iterative_inverse(int m, const Eigen::MatrixXd& rhs,
-                                          double tolerance) const;
+                                          double tolerance,
+                                          Eigen::VectorXd* largest) const;
         Eigen::MatrixXd
         iterative_inverse_transpose(int m, const Eigen::MatrixXd& rhs) const;
         /** Rows of the source space of mode m. */
         int source_rows(int m) const;
         /** u = (I - K_m)^{-1} rhs, and its transpose.  A positive tolerance
-         *  replaces tolerance() in the iterative solver. */
+         *  replaces tolerance() in the iterative solver.  Modes solved in
+         *  turn, whose radiances add up, share largest (initially empty): the
+         *  largest norm of each column's right-hand sides so far, which the
+         *  tolerance is then relative to. */
         Eigen::MatrixXd apply_inverse(int m, const Eigen::MatrixXd& rhs,
+                                      Eigen::VectorXd* largest = nullptr,
                                       double tolerance = 0.0) const;
         Eigen::MatrixXd
         apply_inverse_transpose(int m, const Eigen::MatrixXd& rhs) const;
@@ -774,18 +782,16 @@ namespace sasktran2::curved_column {
          *  on, or -1: the surface radiance there is m_ground_response(slot)
          *  times that ray's boundary */
         std::vector<int> m_slot_ground_core;
-        /** Nodes grouped by level: slot of each node, and the first slot of
-         *  each level ([N + 1]).  Per-node arrays below are by slot. */
+        /** Slot of each node, in the order the sweeps reach the nodes: the
+         *  first m_num_visits are on a ray, along it one after the other.
+         *  Per-node arrays below are by slot. */
         std::vector<int> m_node_slot;
-        std::vector<int> m_level_ptr;
+        int m_num_visits = 0;
         std::vector<int> m_slot_level;      /**< [slot] */
         Eigen::VectorXd m_slot_half_weight; /**< [slot] node weight / 2 */
         std::vector<int> m_ground_in_slot;  /**< [core ray] */
         /** [slot] core ray whose last inbound node this is, or -1 */
         std::vector<int> m_slot_ground_in;
-        /** Slots in the order the sweep reaches them; nodes no ray reaches
-         *  are left out. */
-        std::vector<int> m_visit;
         /** m_node_pbar[m](slot, l - m) = pbar(l, m, mu_node) for
          *  l < m_table_legendre; m_node_r and m_node_t likewise hold R and T
          *  when num_stokes = 3.  Depend on the geometry only. */

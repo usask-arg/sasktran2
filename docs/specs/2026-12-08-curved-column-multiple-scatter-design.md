@@ -784,6 +784,43 @@ too.
   are consistent with its radiances.
 - The matrix-product assembly is a forward-only change.
 
+**Later speed-ups (2026-12-22).** Of the matrix-free solver that replaced the LU
+as the default (`2026-12-08-curved-column-polarisation-derivatives-design.md`):
+
+1. The solve works on the span of the SZA columns (`span_basis`,
+   `span_gmres`). Neighbouring columns are nearly dependent, so a pivoted
+   Gram-Schmidt leaves a few directions, and each is solved only as accurately
+   as its weight in the columns needs. The target of 1e-10 is relative to the
+   column's largest right-hand side over the modes so far, so high modes take
+   few applications or none.
+2. Kernels work on blocks of at most 8 columns, so that 9 or more use the
+   fixed-size code too (an application with 9 columns took 7.3 ms, and about 3 ms
+   after).
+3. Per-node arrays are stored in the order the sweeps visit the nodes, not by
+   level.
+4. The first-order forcing of all modes takes one pass down the rays, without a
+   table of the forcing at every node.
+5. `rotated_forcing` uses a low-rank form of the moments over the levels (rank 1
+   to 3, to 1e-14).
+
+ms per wavelength on one thread, one aerosol limb scene of Zawada et al. (2021),
+`num_stokes` = 3:
+
+| | 3 columns | 9 columns |
+|---|---|---|
+| Default | 145 → 111 | 368 → 205 |
+| Forcing 4 | 201 → 133 | 477 → 239 |
+| Forcing 4 + diffuse rotation | 681 → 379 | 1747 → 817 |
+| JVP / VJP | 398 → 308 / 494 → 430 | |
+| Full Jacobian, 80 lines of sight | 37.0 s → 25.4 s | |
+
+Over all 81 scenes and 11 wavelengths the radiances changed by at most 1.4e-10
+(5e-8 with the diffuse rotation, whose derivative solves stop at 1e-7) and the
+derivatives by 1.2e-10. Not worth it: a tolerance of 1e-8 (10 % faster, but
+finite-difference tests fail), an AVX2 build (nothing at 3 columns). Solving the
+adjoints of all lines of sight together would save at most about a quarter of
+the Jacobian's solves.
+
 ### 6.2 Delta-M
 
 With `delta_m_scaling` of order N = `num_streams` (applied when more moments are

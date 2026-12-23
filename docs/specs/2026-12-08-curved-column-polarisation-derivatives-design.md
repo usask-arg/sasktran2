@@ -530,7 +530,8 @@ from sharing the new solver.
     `num_stokes` = 3.
   - The solver is restarted GMRES over the SZA columns: restart 40, at most
     400 applications, relative residual 1e-10. It typically needs 4-9
-    applications per mode.
+    applications per mode. (Since 2026-12-22 over the span of the columns;
+    section 6.1 of the main design.)
   - The transposed solves use the same kernels, transposed.
   - The dense LU stays available as `ColumnOperator::Solver::dense` and is
     the reference in the C++ tests. The two solves agree to about 1e-10 of

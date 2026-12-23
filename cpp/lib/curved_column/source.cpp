@@ -2878,23 +2878,31 @@ namespace sasktran2::curved_column {
             int m, int lm, int components, const double* p, const double* r,
             const double* t, double cos_m, double sin_m,
             Eigen::Matrix<double, NSTOKES, 1>& value) {
+            // the coefficients c(level, li * components + s) of the sample's
+            // two levels side by side (a single one twice, weighted once)
+            using Pair = Eigen::Array2d;
+            const int upper = sample.num_alt - 1;
+            const Pair alt_weight(sample.alt_weight[0],
+                                  upper > 0 ? sample.alt_weight[upper] : 0.0);
+            auto levels = [&](const Eigen::MatrixXd& c) {
+                return [lower = c.data() + sample.alt_index[0],
+                        higher = c.data() + sample.alt_index[upper],
+                        rows = c.rows()](int col) {
+                    return Pair(lower[col * rows], higher[col * rows]);
+                };
+            };
             if constexpr (NSTOKES == 1) {
                 // sum over the sample's columns and levels of c(level, .) . p
                 auto mode_sum = [&](const Table& source) {
                     double mode = 0.0;
                     for (int ks = 0; ks < sample.num_sza; ++ks) {
-                        const Eigen::MatrixXd& c =
-                            source[sample.sza_index[ks]][m];
-                        const Eigen::Index rows = c.rows();
-                        for (int ka = 0; ka < sample.num_alt; ++ka) {
-                            const double* row = c.data() + sample.alt_index[ka];
-                            double dot = 0.0;
-                            for (int li = 0; li < lm; ++li) {
-                                dot += row[li * rows] * p[li];
-                            }
-                            mode += sample.sza_weight[ks] *
-                                    sample.alt_weight[ka] * dot;
+                        const auto c = levels(source[sample.sza_index[ks]][m]);
+                        Pair dot = Pair::Zero();
+                        for (int li = 0; li < lm; ++li) {
+                            dot += p[li] * c(li);
                         }
+                        mode +=
+                            sample.sza_weight[ks] * (alt_weight * dot).sum();
                     }
                     return mode;
                 };
@@ -2906,22 +2914,26 @@ namespace sasktran2::curved_column {
             } else {
                 Eigen::Vector3d mode = Eigen::Vector3d::Zero();
                 for (int ks = 0; ks < sample.num_sza; ++ks) {
-                    const Eigen::MatrixXd& c = table[sample.sza_index[ks]][m];
-                    for (int ka = 0; ka < sample.num_alt; ++ka) {
-                        const double weight =
-                            sample.sza_weight[ks] * sample.alt_weight[ka];
-                        const auto row = c.row(sample.alt_index[ka]);
-                        for (int li = 0; li < lm; ++li) {
-                            const int col = li * components;
-                            const double ci = row(col);
-                            const double cq = row(col + 1);
-                            const double cu =
-                                components == 3 ? row(col + 2) : 0.0;
-                            mode(0) += weight * p[li] * ci;
-                            mode(1) += weight * (r[li] * cq - t[li] * cu);
-                            mode(2) += weight * (r[li] * cu - t[li] * cq);
+                    const auto c = levels(table[sample.sza_index[ks]][m]);
+                    Pair i = Pair::Zero();
+                    Pair q = Pair::Zero();
+                    Pair u = Pair::Zero();
+                    for (int li = 0; li < lm; ++li) {
+                        const int col = li * components;
+                        const Pair cq = c(col + 1);
+                        i += p[li] * c(col);
+                        q += r[li] * cq;
+                        u -= t[li] * cq;
+                        if (components == 3) {
+                            const Pair cu = c(col + 2);
+                            q -= t[li] * cu;
+                            u += r[li] * cu;
                         }
                     }
+                    const Pair weight = sample.sza_weight[ks] * alt_weight;
+                    mode(0) += (weight * i).sum();
+                    mode(1) += (weight * q).sum();
+                    mode(2) += (weight * u).sum();
                 }
                 value(0) += cos_m * mode(0);
                 value(1) += cos_m * mode(1);
@@ -2970,19 +2982,21 @@ namespace sasktran2::curved_column {
                     if (bar == nullptr) {
                         continue;
                     }
-                    Eigen::MatrixXd& c_bar = *bar;
+                    const Eigen::Index rows = bar->rows();
                     for (int ka = 0; ka < sample.num_alt; ++ka) {
                         const double w =
                             sample.sza_weight[ks] * sample.alt_weight[ka];
-                        auto row = c_bar.row(sample.alt_index[ka]);
+                        const double wi = w * bar_i;
+                        const double wq = w * bar_q;
+                        const double wu = w * bar_u;
+                        double* row = bar->data() + sample.alt_index[ka];
                         for (int li = 0; li < lm; ++li) {
-                            const int col = li * components;
-                            row(col) += w * p[li] * bar_i;
-                            row(col + 1) += w * (r[li] * bar_q - t[li] * bar_u);
+                            row[0] += wi * p[li];
+                            row[rows] += wq * r[li] - wu * t[li];
                             if (components == 3) {
-                                row(col + 2) +=
-                                    w * (r[li] * bar_u - t[li] * bar_q);
+                                row[2 * rows] += wu * r[li] - wq * t[li];
                             }
+                            row += components * rows;
                         }
                     }
                 }

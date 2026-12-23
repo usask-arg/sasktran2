@@ -98,6 +98,7 @@ namespace sasktran2::curved_column {
             node_radiance->resize(num_legendre);
         }
         Eigen::MatrixXd rhs;
+        Eigen::VectorXd largest;
         RowMatrix radiance;
         for (int m = 0; m < num_legendre; ++m) {
             const int lm = num_legendre - m;
@@ -124,7 +125,7 @@ namespace sasktran2::curved_column {
             sweep(SweepTerms{m, lm, 1, false}, first, direct, nullptr, nullptr,
                   nullptr, &radiance, nullptr);
             project(m, radiance, cols, rhs);
-            const Eigen::MatrixXd u = apply_inverse(m, rhs);
+            const Eigen::MatrixXd u = apply_inverse(m, rhs, &largest);
             for (int k = 0; k < cols; ++k) {
                 solutions[k].psi[m] =
                     Eigen::Map<const RowMatrix>(u.col(k).data(), n, lm);
@@ -194,6 +195,7 @@ namespace sasktran2::curved_column {
         RowMatrix forced;
         RowMatrix scattered;
         Eigen::MatrixXd rhs;
+        Eigen::VectorXd largest;
         Eigen::RowVectorXd path(cols);
         for (int m = 0; m < modes; ++m) {
             const int lm = m_num_legendre - m;
@@ -213,7 +215,7 @@ namespace sasktran2::curved_column {
                 }
             }
             project(m, forced, cols, rhs);
-            const Eigen::MatrixXd u = apply_inverse(m, rhs);
+            const Eigen::MatrixXd u = apply_inverse(m, rhs, &largest);
             for (int k = 0; k < cols; ++k) {
                 solutions[k].psi[m] =
                     Eigen::Map<const RowMatrix>(u.col(k).data(), n, lm);
