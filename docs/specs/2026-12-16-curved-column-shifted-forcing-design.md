@@ -139,8 +139,9 @@ geometry, so the chain to the extinction is that of the columns' transmissions.
   `OrbitalPlaneEngine` structural signature.
 
 Rejected with an error: derivatives with the diffuse rotation
-(`NotImplementedError` in Python before the native call), `Geometry2D` (and so `OrbitalPlaneEngine`), and combination
-with `curved_column_ladder_orders`, which contains both rotations through its
+(`NotImplementedError` in Python before the native call), `Geometry2D` and
+`OrbitalPlaneEngine` (`NotImplementedError` when the engine is constructed),
+and combination with `curved_column_ladder_orders`, which contains both rotations through its
 own stencil and would count them twice. `num_stokes` 1 and 3 are supported.
 
 ## 4. Ladder: intermediate azimuthal modes

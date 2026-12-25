@@ -1024,6 +1024,15 @@ class OrbitalPlaneEngine(Engine):
                 "diffuse-ray refraction"
             )
             raise NotImplementedError(msg)
+        if (
+            config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
+            and config.curved_column_forcing_order > 0
+        ):
+            msg = (
+                "OrbitalPlaneEngine does not support curved_column_forcing_order; "
+                "for scalar radiances use curved_column_ladder_orders"
+            )
+            raise NotImplementedError(msg)
         if config.solar_refraction:
             msg = (
                 "OrbitalPlaneEngine supports line-of-sight refraction only; "

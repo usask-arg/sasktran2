@@ -165,6 +165,15 @@ class Engine:
                     "refraction"
                 )
                 raise NotImplementedError(msg)
+            if (
+                config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
+                and config.curved_column_forcing_order > 0
+            ):
+                msg = (
+                    "Geometry2D Engine does not support curved_column_forcing_order; "
+                    "for scalar radiances use curved_column_ladder_orders"
+                )
+                raise NotImplementedError(msg)
             horizontal_source_angles = (
                 config.successive_orders_horizontal_angle_grid_radians
             )

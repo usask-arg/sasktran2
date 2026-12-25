@@ -49,7 +49,13 @@ def _optics(h, front=0.8, width=0.05, g=0.7, ssa_aerosol=0.95):
 
 
 def _config(
-    source="cc", num_columns=15, ladder=0, num_stokes=1, num_threads=2, delta_m=False
+    source="cc",
+    num_columns=15,
+    ladder=0,
+    num_stokes=1,
+    num_threads=2,
+    delta_m=False,
+    forcing_order=0,
 ):
     config = sk.Config()
     config.num_stokes = num_stokes
@@ -61,6 +67,7 @@ def _config(
     if source == "cc":
         config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
         config.curved_column_ladder_orders = ladder
+        config.curved_column_forcing_order = forcing_order
     else:
         config.multiple_scatter_source = sk.MultipleScatterSource.NoSource
     config.num_sza = num_columns
@@ -224,6 +231,18 @@ def test_ladder_rejects_polarisation():
 ORBIT_TRACK = np.arange(-0.8, 0.8 + 1e-9, np.radians(0.5))
 ORBIT_START = np.datetime64("2026-01-01T00:00:00", "ns")
 OBSERVER_ALTITUDE = 700e3
+
+
+def test_shifted_forcing_requires_geometry1d():
+    # at construction, not at the first calculation
+    geometry = sk.Geometry2D(0.5, 0.0, scenes.RG, scenes.ALT, HORIZONTAL)
+    viewing = sk.ViewingGeometry()
+    for ray in _limb(0.5, 0.0, 0.0):
+        viewing.add_ray(ray)
+    with pytest.raises(NotImplementedError, match="curved_column_forcing_order"):
+        sk.Engine(_config(forcing_order=4), geometry, viewing)
+    with pytest.raises(NotImplementedError, match="curved_column_forcing_order"):
+        _orbital_engine(np.array([0.0, 0.0, 1.0]), (0.0,), forcing_order=4)
 
 
 def _orbital_engine(sun, slices, backward=False, **config):

@@ -91,6 +91,16 @@ namespace sasktran2::curved_column {
             return std::acos(std::max(smallest_cos, -1.0));
         }
 
+        /** Range in solar zenith angle either side of theta that a forcing
+         *  polynomial is fitted over [rad].  Towards an overhead sun, where
+         *  cos(SZA) hardly changes with the angle and the transmission is
+         *  smooth, it widens to that of the longest flights (16 degrees), so
+         *  that the polynomial is not extrapolated. */
+        double forcing_half_width(int order, double theta) {
+            const double x = std::cos(theta);
+            return (0.5 + 1.5 * order) * (1.0 + 1.5 * x * x) * kPi / 180.0;
+        }
+
         /** A least-squares polynomial in x = cos(SZA) about theta through
          *  values at the angles nodes: the coefficient of x^i is
          *  weights.row(i) . values + centre(i) * (value at theta), i = 0 ..
@@ -98,14 +108,6 @@ namespace sasktran2::curved_column {
          *  that value is not used (centre = 0).  The least-squares weights
          *  fall smoothly to zero at forcing_half_width() from theta, so the
          *  coefficients are smooth functions of theta. */
-        /** Towards an overhead sun, where x hardly changes with the angle and
-         *  the transmission is smooth, the range widens to that of the
-         *  longest flights (16 degrees), so that the polynomial is not
-         *  extrapolated. */
-        double forcing_half_width(int order, double theta) {
-            const double x = std::cos(theta);
-            return (0.5 + 1.5 * order) * (1.0 + 1.5 * x * x) * kPi / 180.0;
-        }
         void fit_forcing(const Eigen::VectorXd& nodes, double theta, int order,
                          bool pinned, Eigen::MatrixXd& weights,
                          Eigen::VectorXd& centre) {
@@ -333,6 +335,10 @@ namespace sasktran2::curved_column {
                     throw std::invalid_argument(
                         "curved_column_forcing_order must be from 0 to 4");
                 }
+                if (m_forcing_order > 0 && m_geometry_2d != nullptr) {
+                    throw std::invalid_argument(
+                        "curved_column_forcing_order requires Geometry1D");
+                }
                 m_diffuse_rotation = config.curved_column_diffuse_rotation();
                 if (m_diffuse_rotation && m_forcing_order == 0) {
                     throw std::invalid_argument(
@@ -381,10 +387,6 @@ namespace sasktran2::curved_column {
                         "curved_column_diffuse_rotation does not support "
                         "derivatives; construct the atmosphere with "
                         "calculate_derivatives=False");
-                }
-                if (m_forcing_order > 0 && m_geometry_2d != nullptr) {
-                    throw std::invalid_argument(
-                        "curved_column_forcing_order requires Geometry1D");
                 }
                 if (m_ladder_orders > 0 && atmosphere.num_deriv() > 0) {
                     throw std::invalid_argument(
