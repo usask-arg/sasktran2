@@ -168,6 +168,13 @@ def test_rotation_is_smooth_towards_an_overhead_sun(modis):
     assert np.max(np.abs(np.diff(change))) < 2e-4
 
 
+def _logged_range_warning(capfd):
+    captured = capfd.readouterr()
+    return "is not accurate for solar zenith angles above 88 degrees" in (
+        captured.out + captured.err
+    )
+
+
 @pytest.mark.parametrize(
     ("sza", "forcing_order", "warns"),
     [(87.9, 4, False), (89.0, 4, True), (89.0, 0, False)],
@@ -181,14 +188,21 @@ def test_forcing_warns_past_its_range(sza, forcing_order, warns, capfd):
     scenes.run_engine(
         optics, c0, rays, "cc", num_sza=3, num_threads=1, forcing_order=forcing_order
     )
-    captured = capfd.readouterr()
     # spdlog on Windows writes to the stdout handle cached at start-up,
     # which capfd does not capture.
     if sys.platform != "win32":
-        logged = "is not accurate for solar zenith angles above 88 degrees" in (
-            captured.out + captured.err
-        )
-        assert logged == warns
+        assert _logged_range_warning(capfd) == warns
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="capfd misses spdlog there")
+@pytest.mark.parametrize(("sza", "warns"), [(88.0, False), (88.04, True)])
+def test_forcing_range_includes_its_end(sza, warns, capfd):
+    # rounding puts the ground point of this view a little past 88 degrees
+    c0 = np.cos(np.radians(sza))
+    rays = [sk.GroundViewingSolar(c0, 0.7, 0.6, 200e3)]
+    optics = scenes.rayleigh_optics([750.0])
+    scenes.run_engine(optics, c0, rays, "cc", num_threads=1, forcing_order=4)
+    assert _logged_range_warning(capfd) == warns
 
 
 def test_an_isotropic_brdf_rotates_as_a_lambertian_surface():

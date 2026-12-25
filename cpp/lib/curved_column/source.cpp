@@ -1101,12 +1101,13 @@ namespace sasktran2::curved_column {
             Eigen::VectorXd column_sza;
             if (m_forcing_order > 0 && m_geometry_2d == nullptr) {
                 const double lowest_sun = largest_sza_at_lowest_point(rays);
-                if (lowest_sun > kMaxForcingSza) {
+                // the rays' angles are rounded: not at the limit itself
+                if (lowest_sun > kMaxForcingSza + 1e-6) {
                     spdlog::warn(
                         "curved_column_forcing_order > 0 is not accurate for "
                         "solar zenith angles above {:.0f} degrees and can even "
                         "give negative multiple scatter; at the lowest point "
-                        "of the lines of sight it is up to {:.1f} degrees",
+                        "of the lines of sight it is up to {:.2f} degrees",
                         kMaxForcingSza * 180.0 / kPi, lowest_sun * 180.0 / kPi);
                 }
                 column_sza = m_column_cos_sza.array().max(-1.0).min(1.0).acos();
