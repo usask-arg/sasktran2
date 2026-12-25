@@ -234,6 +234,22 @@ def test_native_products_match_jacobian_and_finite_differences(
     np.testing.assert_allclose(jvp.values, finite_difference, atol=2.0e-6 * scale)
 
 
+@pytest.mark.parametrize("scale", [1e-20, 1e16])
+@pytest.mark.parametrize("forcing_order", [0, 4])
+@pytest.mark.parametrize("num_stokes", [1, 3])
+def test_jvp_is_linear_in_the_tangent(num_stokes, forcing_order, scale):
+    # the size of a tangent depends on the parameter's units
+    _, _, _, linearization = _linearization(
+        num_stokes, False, forcing_order=forcing_order, cos_sza=0.17
+    )
+    tangent, _ = _tangent(linearization, num_stokes)
+    expected = linearization.jvp(tangent).to_numpy()
+    actual = linearization.jvp(tangent * scale).to_numpy() / scale
+    np.testing.assert_allclose(
+        actual, expected, rtol=0, atol=1e-10 * np.abs(expected).max()
+    )
+
+
 def test_raw_storage_changes_are_not_reused():
     """Raw storage changed in place leaves the revision at 0: the source
     must recompute rather than reuse the tables of the last calculation."""

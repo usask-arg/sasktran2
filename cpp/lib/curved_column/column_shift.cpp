@@ -447,12 +447,22 @@ namespace sasktran2::curved_column {
             return out;
         };
         Eigen::MatrixXd rest = scattering(m_ssa, m_legendre, m_b1);
+        // The tangent's moments are brought to the size of the moments: what
+        // the basis leaves out is then relative to either, and the result
+        // linear in the tangent however small it is.
+        double tangent_scale = 1.0;
         if (tangent) {
             const Eigen::Index n = rest.cols();
             rest.conservativeResize(Eigen::NoChange, 2 * n);
             rest.rightCols(n) =
                 scattering(d_optics->ssa, m_legendre, m_b1) +
                 scattering(m_ssa, d_optics->legendre, d_optics->b1);
+            const double ratio = rest.leftCols(n).colwise().norm().maxCoeff() /
+                                 rest.rightCols(n).colwise().norm().maxCoeff();
+            if (std::isfinite(ratio) && ratio > 0.0) {
+                tangent_scale = ratio;
+                rest.rightCols(n) *= ratio;
+            }
         }
         Eigen::MatrixXd basis;
         Eigen::MatrixXd weight;
@@ -462,6 +472,9 @@ namespace sasktran2::curved_column {
         } else { // every moment on its own, to where it scatters
             basis.setIdentity(rest.rows(), rest.rows());
             weight = rest;
+        }
+        if (tangent) {
+            weight.rightCols(weight.cols() / 2) /= tangent_scale;
         }
         const int rank = static_cast<int>(basis.cols());
         const int width = cols * rank;
