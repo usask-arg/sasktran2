@@ -784,6 +784,43 @@ too.
   are consistent with its radiances.
 - The matrix-product assembly is a forward-only change.
 
+**Later speed-ups (2026-12-22).** Of the matrix-free solver that replaced the LU
+as the default (`2026-12-08-curved-column-polarisation-derivatives-design.md`):
+
+1. The solve works on the span of the SZA columns (`span_basis`,
+   `span_gmres`). Neighbouring columns are nearly dependent, so a pivoted
+   Gram-Schmidt leaves a few directions, and each is solved only as accurately
+   as its weight in the columns needs. The target of 1e-10 is relative to the
+   column's largest right-hand side over the modes so far, so high modes take
+   few applications or none.
+2. Kernels work on blocks of at most 8 columns, so that 9 or more use the
+   fixed-size code too (an application with 9 columns took 7.3 ms, and about 3 ms
+   after).
+3. Per-node arrays are stored in the order the sweeps visit the nodes, not by
+   level.
+4. The first-order forcing of all modes takes one pass down the rays, without a
+   table of the forcing at every node.
+5. `rotated_forcing` uses a low-rank form of the moments over the levels (rank 1
+   to 3, to 1e-14).
+
+ms per wavelength on one thread, one aerosol limb scene of Zawada et al. (2021),
+`num_stokes` = 3:
+
+| | 3 columns | 9 columns |
+|---|---|---|
+| Default | 145 → 111 | 368 → 205 |
+| Forcing 4 | 201 → 133 | 477 → 239 |
+| Forcing 4 + diffuse rotation | 681 → 379 | 1747 → 817 |
+| JVP / VJP | 398 → 308 / 494 → 430 | |
+| Full Jacobian, 80 lines of sight | 37.0 s → 25.4 s | |
+
+Over all 81 scenes and 11 wavelengths the radiances changed by at most 1.4e-10
+(5e-8 with the diffuse rotation, whose derivative solves stop at 1e-7) and the
+derivatives by 1.2e-10. Not worth it: a tolerance of 1e-8 (10 % faster, but
+finite-difference tests fail), an AVX2 build (nothing at 3 columns). Solving the
+adjoints of all lines of sight together would save at most about a quarter of
+the Jacobian's solves.
+
 ### 6.2 Delta-M
 
 With `delta_m_scaling` of order N = `num_streams` (applied when more moments are
@@ -1017,10 +1054,51 @@ of the `num_sza` cost of successive orders. Not prototyped.
    Mie aerosol, both with aerosol optical depth 0.085, mostly in a 1.5 km
    scale-height boundary layer. Scaling the Mie extinction up gives 1.3 % at
    optical depth 0.26 and 6.3 % at 2.2 (ground-viewing rays, 450 nm). Discrete ordinates is converged in streams there, and the curved
-   column in `num_sza`. Not yet explained; the 1 km levels under a 1.5 km
-   scale-height boundary layer (source linear in altitude) are the first
-   suspect, but neither the cause nor which model is closer to the truth has
-   been checked.
+   column in `num_sza`.
+   **Diagnosed 2026-12-16** (`pp_residual.py`, `pp_forcing_interp.py` and
+   `pp_tau_interp.py` in `tools/curved_column/`; the sub-step scans needed a
+   patched build and are not kept; reference `do_full`, 32 streams, 25 m
+   layers in the boundary layer). Discrete
+   ordinates is within 0.07–0.08 % of the reference at 1 km layers; the curved
+   column is the model in error, from two effects of opposite sign:
+   - the multiple-scatter source linear in *altitude* between 1 km levels
+     under the 1.5 km boundary layer: −5.4 % mean (6.2 % max) at τ = 2.2,
+     falling roughly quadratically with level spacing (0.33 % at 250 m);
+     interpolating linearly in vertical optical depth instead cuts the 1 km
+     error about fivefold in the Python reference;
+   - 16 core rays: +0.2–0.5 % independent of τ (32 and 64 agree to 0.05 %).
+   At the original τ = 0.085 the two partly cancelled. Sub-step length,
+   sub-step optical depth, tangent stride and line-of-sight sampling change
+   the result by at most 0.003 % (0.2 % for line-of-sight sampling).
+   Remedies: 250 m levels below 6 km through `curved_column_altitude_grid_m`
+   (0.3 % at τ = 2.2, ~20 % more time), optical-depth interpolation in the
+   sub-step weights (derivative tables need the extinction dependence of the
+   fraction), and 32 core rays (to be re-checked on the limb gates).
+
+   **Changed 2026-12-17:** the sub-step source fraction is now linear in
+   vertical optical depth, f = τ(z_j → z) / τ(z_j → z_j+1) with the extinction
+   linear in altitude (`ColumnOperator::build_substeps`; a layer without
+   extinction keeps the altitude fraction). Its extinction dependence
+   d f / d k is in the derivative tables and both direct sweeps. Engine,
+   multiple scatter against discrete ordinates, 1 km levels:
+
+   | Aerosol τ | Altitude fraction | Optical-depth fraction |
+   |---|---|---|
+   | 0.085 | 0.31 % max (−0.18 % mean) | 0.24 % (−0.10 %) |
+   | 0.26 | 1.33 % (−0.77 %) | 1.06 % (−0.48 %) |
+   | 2.2 | 6.34 % (−5.63 %) | 1.66 % (−1.45 %) |
+
+   At τ = 2.2 it converges as before, −0.37 % at 500 m and +0.02 to +0.30 %
+   at 250 m levels (altitude: −1.8 % and −0.2 %): 1 km in optical depth is
+   about 500 m in altitude. Forward cost is unchanged. On the limb (aerosol
+   and Rayleigh, SZA 60/80, against SO with 1202 directions) it moves the
+   multiple scatter by 0 to +0.4 % of itself, within the reference's
+   accuracy: slightly further from SO where the error was already positive
+   (SZA 60, +0.1 pp), closer at SZA 80 relative azimuth 0. 32 core rays
+   did not help: they shift the plane-parallel vector scenes (aerosol
+   optical depth ≤ 0.26) by −0.15 to −0.4 %, from −0.3 to +0.16 % to −0.07
+   to −0.5 % against discrete ordinates, so 16 core rays' positive bias
+   offsets another negative error not yet identified; the count stays 16.
 
 Problems found and fixed (or noted) while implementing stage 1:
 

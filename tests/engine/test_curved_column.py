@@ -558,13 +558,13 @@ _VECTOR_SCENES = {
 def test_vector_matches_discrete_ordinates_in_the_plane_parallel_limit(scene, i_rtol):
     # As the scalar test above, with num_stokes = 3.  Spec gate P2: the
     # multiple-scatter Q and U within 2e-3 of the multiple-scatter I
-    # (measured at most 1.5e-3), and I within 3e-3 (measured 1.1-3.0e-3;
-    # 1.7e-3 with delta-M, so gate M2 holds for the vector source too).
-    # The Mie scene misses the I gate as written, 3.6e-3: the curved
-    # column's scalar plane-parallel residual is already 3.2e-3 there (it
-    # grows with the aerosol optical depth, to 1.3 % at 0.26 and 6 % at 2.2)
-    # and is not a polarisation error.  It gets 4e-3, and every scene's I is
-    # tested more closely through the polarisation correction below.
+    # (measured at most 1.5e-3), and I within 3e-3 (measured 1.3-2.2e-3;
+    # 1.2e-3 with delta-M, so gate M2 holds for the vector source too).
+    # The Mie scene is at 2.9e-3, the curved column's scalar plane-parallel
+    # residual (it grows with the aerosol optical depth, to 1.1 % at 0.26
+    # and 1.7 % at 2.2, test_thick_boundary_layer_...), not a polarisation
+    # error; it gets 4e-3, and every scene's I is tested more closely
+    # through the polarisation correction below.
     make_optics, albedo, delta_m_scaling = _VECTOR_SCENES[scene]
     optics = make_optics()
     c0 = 0.6
@@ -612,11 +612,26 @@ def test_vector_matches_discrete_ordinates_in_the_plane_parallel_limit(scene, i_
     assert error[:, 0].max() < i_rtol
 
     # Polarisation changes the multiple-scatter I by 5-21 % here; the
-    # curved column's change matches discrete ordinates' to at most 8.7e-4
-    # of I (measured), whatever its scalar residual.
+    # curved column's change matches discrete ordinates' to at most 1.08e-3
+    # of I (measured; 8.7e-4 with the source interpolated in altitude
+    # rather than optical depth), whatever its scalar residual.
     curved_scalar, discrete_scalar = both(1)
     correction = (curved[:, 0] - curved_scalar) - (discrete[:, 0] - discrete_scalar)
-    assert np.abs(correction / intensity).max() < 1e-3
+    assert np.abs(correction / intensity).max() < 1.2e-3
+
+
+def test_thick_boundary_layer_matches_discrete_ordinates_in_the_plane_parallel_limit():
+    # The Mie scene with its aerosol scaled to optical depth 2.2, mostly in
+    # a 1.5 km boundary layer under 1 km levels (tools/curved_column/
+    # pp_residual.py).  Discrete ordinates is within 0.08 % of a converged
+    # reference here.  The curved column interpolates its source linearly
+    # in vertical optical depth between levels: measured -0.9 to -1.7 %;
+    # linear in altitude it was -4.8 to -6.3 %.
+    import pp_residual
+
+    curved = pp_residual.ms(pp_residual.ALT1, 26.0, "cc")
+    discrete = pp_residual.ms(pp_residual.ALT1, 26.0, "do")
+    assert np.abs(curved / discrete - 1).max() < 0.025
 
 
 def test_delta_m_stays_close_to_the_full_phase_function():

@@ -28,16 +28,22 @@ config.single_scatter_source = sk.SingleScatterSource.NoSource
 ```
 
 ## Multiple Scatter Source Terms
-SASKTRAN2 contains two options to compute the multiple scatter source, the discrete ordinates technique,
+SASKTRAN2 contains three main options to compute the multiple scatter source, the discrete ordinates technique,
 
 ```{code-cell}
 config.multiple_scatter_source = sk.MultipleScatterSource.DiscreteOrdinates
 ```
 
-and then successive orders of scattering method
+the successive orders of scattering method,
 
 ```{code-cell}
 config.multiple_scatter_source = sk.MultipleScatterSource.SuccessiveOrders
+```
+
+and the curved column method, which solves spherical shells one solar zenith angle at a time
+
+```{code-cell}
+config.multiple_scatter_source = sk.MultipleScatterSource.CurvedColumn
 ```
 
 The default is to disable multiple scattering, which can be explicity set through
@@ -89,5 +95,6 @@ by using the {py:class}`sasktran2.constituent.ThermalEmission` and
    source_terms/discrete_ordinates
    source_terms/occultation
    source_terms/successive_orders
+   source_terms/curved_column
    source_terms/emission
 ```

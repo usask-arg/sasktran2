@@ -1,5 +1,6 @@
 """Derivatives of MultipleScatterSource.CurvedColumn (spec §5.8, gates D2 and
-D3): native JVP and VJP products and the weighting functions."""
+D3): native JVP and VJP products and the weighting functions, also with
+curved_column_forcing_order."""
 
 from __future__ import annotations
 
@@ -19,8 +20,11 @@ NUM_MOMENTS = 6
 COARSE_LEVELS_M = np.array([0.0, 6_000.0, 13_000.0, 22_000.0, 31_000.0, 40_000.0])
 
 
-def _config(num_stokes=1, delta_m_scaling=False, num_threads=1, levels=None):
+def _config(
+    num_stokes=1, delta_m_scaling=False, num_threads=1, levels=None, forcing_order=0
+):
     config = sk.Config()
+    config.curved_column_forcing_order = forcing_order
     if levels == "coarse":
         config.curved_column_altitude_grid_m = COARSE_LEVELS_M
     config.num_threads = num_threads
@@ -34,9 +38,9 @@ def _config(num_stokes=1, delta_m_scaling=False, num_threads=1, levels=None):
     return config
 
 
-def _geometry():
+def _geometry(cos_sza=0.55):
     return sk.Geometry1D(
-        cos_sza=0.55,
+        cos_sza=cos_sza,
         solar_azimuth=0.15,
         earth_radius_m=EARTH_RADIUS_M,
         altitude_grid_m=ALTITUDES_M,
@@ -45,11 +49,11 @@ def _geometry():
     )
 
 
-def _viewing_geometry():
+def _viewing_geometry(cos_sza=0.55):
     viewing = sk.ViewingGeometry()
     viewing.add_ray(
         sk.GroundViewingSolar(
-            cos_sza=0.55,
+            cos_sza=cos_sza,
             relative_azimuth=0.35,
             cos_viewing_zenith=0.72,
             observer_altitude_m=100_000.0,
@@ -60,7 +64,7 @@ def _viewing_geometry():
             tangent_altitude_m=11_000.0,
             relative_azimuth=-0.4,
             observer_altitude_m=100_000.0,
-            cos_sza=0.55,
+            cos_sza=cos_sza,
         )
     )
     return viewing
@@ -108,14 +112,20 @@ def _atmosphere(geometry, config, *, calculate_derivatives=False, shift=None):
 
 
 def _linearization(
-    num_stokes, delta_m_scaling, num_threads=1, threading_model=None, levels=None
+    num_stokes,
+    delta_m_scaling,
+    num_threads=1,
+    threading_model=None,
+    levels=None,
+    forcing_order=0,
+    cos_sza=0.55,
 ):
-    config = _config(num_stokes, delta_m_scaling, num_threads, levels)
+    config = _config(num_stokes, delta_m_scaling, num_threads, levels, forcing_order)
     if threading_model is not None:
         config.threading_model = threading_model
-    geometry = _geometry()
+    geometry = _geometry(cos_sza)
     atmosphere = _atmosphere(geometry, config, calculate_derivatives=True)
-    engine = sk.Engine(config, geometry, _viewing_geometry())
+    engine = sk.Engine(config, geometry, _viewing_geometry(cos_sza))
     return config, geometry, engine, engine.linearize(atmosphere)
 
 
@@ -156,14 +166,25 @@ def test_reports_native_linearization_backends():
     }
 
 
+# forcing_order and cos_sza: at 88 degrees some of the solar zenith angles the
+# forcing polynomials are fitted at are in the planet's shadow or below the
+# horizon
+SHIFTED = [(0, 0.55), (4, 0.55), (3, np.cos(np.radians(88.0)))]
+
+
+@pytest.mark.parametrize(("forcing_order", "cos_sza"), SHIFTED)
 @pytest.mark.parametrize("levels", [None, "coarse"])
 @pytest.mark.parametrize("delta_m_scaling", [False, True])
 @pytest.mark.parametrize("num_stokes", [1, 3])
 def test_native_products_match_jacobian_and_finite_differences(
-    num_stokes, delta_m_scaling, levels
+    num_stokes, delta_m_scaling, levels, forcing_order, cos_sza
 ):
     config, geometry, engine, linearization = _linearization(
-        num_stokes, delta_m_scaling, levels=levels
+        num_stokes,
+        delta_m_scaling,
+        levels=levels,
+        forcing_order=forcing_order,
+        cos_sza=cos_sza,
     )
     tangent, names = _tangent(linearization, num_stokes)
     jvp = linearization.jvp(tangent)
@@ -213,6 +234,22 @@ def test_native_products_match_jacobian_and_finite_differences(
     np.testing.assert_allclose(jvp.values, finite_difference, atol=2.0e-6 * scale)
 
 
+@pytest.mark.parametrize("scale", [1e-20, 1e16])
+@pytest.mark.parametrize("forcing_order", [0, 4])
+@pytest.mark.parametrize("num_stokes", [1, 3])
+def test_jvp_is_linear_in_the_tangent(num_stokes, forcing_order, scale):
+    # the size of a tangent depends on the parameter's units
+    _, _, _, linearization = _linearization(
+        num_stokes, False, forcing_order=forcing_order, cos_sza=0.17
+    )
+    tangent, _ = _tangent(linearization, num_stokes)
+    expected = linearization.jvp(tangent).to_numpy()
+    actual = linearization.jvp(tangent * scale).to_numpy() / scale
+    np.testing.assert_allclose(
+        actual, expected, rtol=0, atol=1e-10 * np.abs(expected).max()
+    )
+
+
 def test_raw_storage_changes_are_not_reused():
     """Raw storage changed in place leaves the revision at 0: the source
     must recompute rather than reuse the tables of the last calculation."""
@@ -235,10 +272,17 @@ def test_raw_storage_changes_are_not_reused():
     [sk.ThreadingModel.Wavelength, sk.ThreadingModel.Source],
 )
 @pytest.mark.parametrize("num_stokes", [1, 3])
-def test_threaded_native_products_match_one_thread(threading_model, num_stokes):
-    _, _, _, reference = _linearization(num_stokes, True)
+@pytest.mark.parametrize("forcing_order", [0, 4])
+def test_threaded_native_products_match_one_thread(
+    threading_model, num_stokes, forcing_order
+):
+    _, _, _, reference = _linearization(num_stokes, True, forcing_order=forcing_order)
     _, _, _, threaded = _linearization(
-        num_stokes, True, num_threads=2, threading_model=threading_model
+        num_stokes,
+        True,
+        num_threads=2,
+        threading_model=threading_model,
+        forcing_order=forcing_order,
     )
     tangent, names = _tangent(reference, num_stokes)
     xr.testing.assert_allclose(
@@ -248,16 +292,28 @@ def test_threaded_native_products_match_one_thread(threading_model, num_stokes):
     cotangent.data[:] = np.linspace(-0.4, 1.3, cotangent.size).reshape(cotangent.shape)
     expected = reference.vjp(cotangent, parameters=tuple(names))
     actual = threaded.vjp(cotangent, parameters=tuple(names))
+    # Source threads add up the lines of sight in a different order. With the
+    # forcing polynomial of degree 4 the terms nearly cancel at this solar
+    # zenith angle, which magnifies the rounding to 1e-12 of the largest value.
+    noise = 1.0e-10 if forcing_order else 0.0
     for name in names:
-        xr.testing.assert_allclose(actual[name], expected[name], rtol=1.0e-12, atol=0)
+        xr.testing.assert_allclose(
+            actual[name],
+            expected[name],
+            rtol=1.0e-12,
+            atol=noise * float(abs(expected[name]).max()),
+        )
 
 
+@pytest.mark.parametrize("forcing_order", [0, 4])
 @pytest.mark.parametrize("num_stokes", [1, 3])
-def test_prepared_linearization_matches_a_fresh_one(num_stokes):
+def test_prepared_linearization_matches_a_fresh_one(num_stokes, forcing_order):
     # A prepared linearization computes its value from a zero tangent, and
     # its VJP reuses that radiance (until the atmosphere changes; see
     # test_curved_column_2d_derivatives for a change).
-    config, geometry, engine, reference = _linearization(num_stokes, True)
+    config, geometry, engine, reference = _linearization(
+        num_stokes, True, forcing_order=forcing_order
+    )
     tangent, names = _tangent(reference, num_stokes)
     atmosphere = _atmosphere(geometry, config, calculate_derivatives=True)
     prepared = sk.Engine(config, geometry, _viewing_geometry()).linearize(
@@ -281,23 +337,27 @@ def _scalar_atmosphere_numeric(engine, atmosphere, values, wf_name, change):
     return result[wf_name], result[wf_name + "_numeric"]
 
 
+@pytest.mark.parametrize("forcing_order", [0, 4])
 @pytest.mark.parametrize("num_stokes", [1, 3])
-def test_weighting_functions_match_finite_differences(num_stokes):
-    config = _config(num_stokes)
+def test_weighting_functions_match_finite_differences(num_stokes, forcing_order):
+    config = _config(num_stokes, forcing_order=forcing_order)
     geometry = _geometry()
     atmosphere = sk.test_util.scenarios.default_pure_scattering_atmosphere(
         config, geometry, 0.8, albedo=0.3
     )
     engine = sk.Engine(config, geometry, _viewing_geometry())
 
+    # The coefficients of the forcing polynomials cancel, which leaves noise of
+    # 1e-12 in the radiance here: the steps in the small extinctions at the top
+    # must be larger (the differences' error falls with 1 / step).
     analytic, numeric = _scalar_atmosphere_numeric(
         engine,
         atmosphere,
         atmosphere.storage.total_extinction[:, 0],
         "wf_extinction",
-        1e-4,
+        1e-4 if forcing_order == 0 else 1e-3,
     )
-    validate_wf(analytic, numeric, decimal=5)
+    validate_wf(analytic, numeric, decimal=5 if forcing_order == 0 else 4)
 
     analytic, numeric = _scalar_atmosphere_numeric(
         engine, atmosphere, atmosphere.storage.ssa[:, 0], "wf_ssa", 1e-5
@@ -375,13 +435,14 @@ def test_constituent_weighting_functions(num_stokes, delta_m_scaling):
     )
 
 
+@pytest.mark.parametrize("forcing_order", [0, 4])
 @pytest.mark.parametrize("num_stokes", [1, 3])
-def test_brdf_weighting_functions(num_stokes):
+def test_brdf_weighting_functions(num_stokes, forcing_order):
     # Spec gate B4: a MODIS surface (all three kernels, not Lambertian), its
     # weighting functions, an atmospheric one through the reflected direct
     # beam, and the native products, which use the VJP path.
     wavelengths = np.array([500.0, 600.0])
-    config = _config(num_stokes)
+    config = _config(num_stokes, forcing_order=forcing_order)
     config.num_singlescatter_moments = 16
     config.num_streams = 8
     geometry = _geometry()
@@ -400,11 +461,14 @@ def test_brdf_weighting_functions(num_stokes):
         wavelengths_nm=wavelengths,
     )
     engine = sk.Engine(config, geometry, _viewing_geometry())
+    # larger steps with the forcing polynomials, as in
+    # test_weighting_functions_match_finite_differences
+    change = 1e-4 if forcing_order == 0 else 1e-2
 
     for kernel in ("isotropic", "volumetric", "geometric"):
         result = numeric_wf(
             getattr(atmosphere["surface"], kernel),
-            1e-4,
+            change,
             engine,
             atmosphere,
             f"wf_surface_{kernel}",
@@ -416,14 +480,14 @@ def test_brdf_weighting_functions(num_stokes):
             result[f"wf_surface_{kernel}"],
             result[f"wf_surface_{kernel}_numeric"],
             wf_dim="surface_wavelength",
-            decimal=7,
+            decimal=7 if forcing_order == 0 else 6,
         )
-    result = numeric_wf(extinction, 1e-4, engine, atmosphere, "wf_aerosol_extinction")
+    result = numeric_wf(extinction, change, engine, atmosphere, "wf_aerosol_extinction")
     validate_wf(
         result["wf_aerosol_extinction"],
         result["wf_aerosol_extinction_numeric"],
         wf_dim="aerosol_altitude",
-        decimal=5,
+        decimal=5 if forcing_order == 0 else 4,
     )
 
     linearization = engine.linearize(atmosphere)

@@ -145,6 +145,8 @@ def _structural_config_signature(config: sk.Config) -> tuple:
         "successive_orders_altitude_grid_m",
         "successive_orders_horizontal_angle_grid_radians",
         "curved_column_ladder_orders",
+        "curved_column_forcing_order",
+        "curved_column_diffuse_rotation",
         "curved_column_altitude_grid_m",
         "init_successive_orders_with_discrete_ordinates",
         "num_successive_order_points",
@@ -1020,6 +1022,15 @@ class OrbitalPlaneEngine(Engine):
             msg = (
                 "OrbitalPlaneEngine successive orders does not support "
                 "diffuse-ray refraction"
+            )
+            raise NotImplementedError(msg)
+        if (
+            config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
+            and config.curved_column_forcing_order > 0
+        ):
+            msg = (
+                "OrbitalPlaneEngine does not support curved_column_forcing_order; "
+                "for scalar radiances use curved_column_ladder_orders"
             )
             raise NotImplementedError(msg)
         if config.solar_refraction:

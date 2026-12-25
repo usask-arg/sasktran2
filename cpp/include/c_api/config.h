@@ -84,6 +84,10 @@ int sk_config_get_successive_orders_anderson_depth(Config* config, int* depth);
 int sk_config_set_successive_orders_anderson_depth(Config* config, int depth);
 int sk_config_get_curved_column_ladder_orders(Config* config, int* orders);
 int sk_config_set_curved_column_ladder_orders(Config* config, int orders);
+int sk_config_get_curved_column_forcing_order(Config* config, int* order);
+int sk_config_set_curved_column_forcing_order(Config* config, int order);
+int sk_config_get_curved_column_diffuse_rotation(Config* config, int* rotation);
+int sk_config_set_curved_column_diffuse_rotation(Config* config, int rotation);
 int sk_config_get_num_curved_column_altitudes(Config* config,
                                               int* num_altitudes);
 int sk_config_get_curved_column_altitude_grid_m(Config* config,

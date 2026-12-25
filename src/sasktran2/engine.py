@@ -165,6 +165,15 @@ class Engine:
                     "refraction"
                 )
                 raise NotImplementedError(msg)
+            if (
+                config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
+                and config.curved_column_forcing_order > 0
+            ):
+                msg = (
+                    "Geometry2D Engine does not support curved_column_forcing_order; "
+                    "for scalar radiances use curved_column_ladder_orders"
+                )
+                raise NotImplementedError(msg)
             horizontal_source_angles = (
                 config.successive_orders_horizontal_angle_grid_radians
             )
@@ -206,6 +215,10 @@ class Engine:
         self._curved_column_ladder = (
             config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
             and config.curved_column_ladder_orders > 0
+        )
+        self._curved_column_diffuse_rotation = (
+            config.multiple_scatter_source == sk.MultipleScatterSource.CurvedColumn
+            and config.curved_column_diffuse_rotation
         )
 
     def calculate_radiance(
@@ -690,6 +703,16 @@ class Engine:
                 "curved_column_ladder_orders computes radiance only: construct "
                 "the atmosphere with calculate_derivatives=False or set "
                 "curved_column_ladder_orders = 0"
+            )
+            raise NotImplementedError(msg)
+        if (
+            getattr(self, "_curved_column_diffuse_rotation", False)
+            and atmosphere.calculate_derivatives
+        ):
+            msg = (
+                "curved_column_diffuse_rotation computes radiance only: "
+                "construct the atmosphere with calculate_derivatives=False or "
+                "set curved_column_diffuse_rotation = False"
             )
             raise NotImplementedError(msg)
 

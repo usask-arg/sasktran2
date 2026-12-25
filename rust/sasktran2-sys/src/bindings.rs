@@ -886,6 +886,30 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sk_config_get_curved_column_forcing_order(
+        config: *mut Config,
+        order: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sk_config_set_curved_column_forcing_order(
+        config: *mut Config,
+        order: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sk_config_get_curved_column_diffuse_rotation(
+        config: *mut Config,
+        rotation: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sk_config_set_curved_column_diffuse_rotation(
+        config: *mut Config,
+        rotation: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sk_config_get_num_curved_column_altitudes(
         config: *mut Config,
         num_altitudes: *mut ::std::os::raw::c_int,

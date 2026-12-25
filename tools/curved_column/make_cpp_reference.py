@@ -2,13 +2,15 @@
 
 Run:  python tools/curved_column/make_cpp_reference.py
 The case is deliberately tiny (5 levels, 4 core rays, 3 Legendre moments) so the
-C++ port can be compared entry by entry.
+C++ port can be compared entry by entry.  The source is interpolated in vertical
+optical depth within a layer, as the C++ operator does.
 """
 
 from __future__ import annotations
 
 import curved_column as cc
 import numpy as np
+import pp_tau_interp
 
 RADIUS = 6372000.0
 ALTITUDES = np.array([0.0, 10e3, 20e3, 30e3, 40e3])
@@ -28,6 +30,7 @@ def cpp(name, values):
 
 if __name__ == "__main__":
     col = cc.Column(RADIUS, ALTITUDES, EXTINCTION, SSA, LEGENDRE, ALBEDO)
+    cc.build_rays = pp_tau_interp.build_rays_tau
     solver = cc.CurvedColumnSolver(col, n_core=N_CORE, max_step=MAX_STEP)
     rays = solver.rays
     transmission = cc.solar_transmission(col, COS_SZA, MAX_STEP)
