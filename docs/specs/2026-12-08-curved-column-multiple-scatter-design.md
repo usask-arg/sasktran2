@@ -1055,8 +1055,10 @@ of the `num_sza` cost of successive orders. Not prototyped.
    scale-height boundary layer. Scaling the Mie extinction up gives 1.3 % at
    optical depth 0.26 and 6.3 % at 2.2 (ground-viewing rays, 450 nm). Discrete ordinates is converged in streams there, and the curved
    column in `num_sza`.
-   **Diagnosed 2026-12-16** (`tools/curved_column/pp_*.py`; reference
-   `do_full`, 32 streams, 25 m layers in the boundary layer). Discrete
+   **Diagnosed 2026-12-16** (`pp_residual.py`, `pp_forcing_interp.py` and
+   `pp_tau_interp.py` in `tools/curved_column/`; the sub-step scans needed a
+   patched build and are not kept; reference `do_full`, 32 streams, 25 m
+   layers in the boundary layer). Discrete
    ordinates is within 0.07–0.08 % of the reference at 1 km layers; the curved
    column is the model in error, from two effects of opposite sign:
    - the multiple-scatter source linear in *altitude* between 1 km levels

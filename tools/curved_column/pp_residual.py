@@ -102,7 +102,6 @@ def run(
     num_sza=1,
     cc_levels=None,
     num_threads=8,
-    env=None,
 ):
     """Total radiance [ray] for optics opt on atmosphere grid alt."""
     config = sk.Config()
@@ -149,18 +148,7 @@ def run(
     atmosphere.leg_coeff.a1[:, :, 0] = 0.0
     atmosphere.leg_coeff.a1[: o["beta"].shape[1], :, 0] = o["beta"].T
     atmosphere.surface.albedo[:] = scenes.ALBEDO
-    old = {}
-    for key, value in (env or {}).items():
-        old[key] = os.environ.get(key)
-        os.environ[key] = str(value)
-    try:
-        rad = sk.Engine(config, geo, viewing).calculate_radiance(atmosphere)["radiance"]
-    finally:
-        for key, value in old.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    rad = sk.Engine(config, geo, viewing).calculate_radiance(atmosphere)["radiance"]
     return rad.to_numpy()[0, :, 0]
 
 
